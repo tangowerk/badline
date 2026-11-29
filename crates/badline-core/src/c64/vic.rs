@@ -1364,8 +1364,12 @@ impl Vic {
             }
             let mut hit = 0u8;
             let mut color = 0u8;
-            for n in (0..8).rev() {
+            // Only sprites that shift or may start here, highest number first.
+            let mut cand = self.sp_shifting | starts as u8;
+            while cand != 0 {
+                let n = 7 - cand.leading_zeros() as usize;
                 let bit = 1u8 << n;
+                cand &= !bit;
                 if starts & bit as u32 != 0 && (starts >> (8 + 3 * n)) & 7 == i {
                     self.sp_shift[n] = self.sp_data[n];
                     self.sp_pos[n] = 0;

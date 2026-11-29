@@ -97,11 +97,21 @@ pub struct Voice {
     gate_seen: bool,
     /// Envelope value of the previous cycle (ENV3 read latency).
     env_prev: u8,
+    // Cached decode of `ctrl` / state (hot path, see `update_sel`/`update_period`).
+    m_tri: u16,
+    m_saw: u16,
+    m_pulse: u16,
+    m_noise: u16,
+    ring_m: u32,
+    saw_combo: bool,
+    noise_combo: bool,
+    noise_cache: u16,
+    period: u16,
 }
 
 impl Default for Voice {
     fn default() -> Self {
-        Voice {
+        let mut v = Voice {
             freq: 0,
             pw: 0,
             ctrl: 0,
@@ -126,7 +136,18 @@ impl Default for Voice {
             gate_hist: 0,
             gate_seen: false,
             env_prev: 0,
-        }
+            m_tri: 0xFFF,
+            m_saw: 0xFFF,
+            m_pulse: 0xFFF,
+            m_noise: 0xFFF,
+            ring_m: 0,
+            saw_combo: false,
+            noise_combo: false,
+            noise_cache: 0,
+            period: RATE_PERIOD[0],
+        };
+        v.noise_cache = v.noise_out();
+        v
     }
 }
 
@@ -158,11 +179,10 @@ impl Voice {
     /// "noise lockup") – only while shifting (VICE noisewriteback readme).
     #[inline]
     fn noise_phase1(&mut self) {
-        let sel = self.ctrl & 0xF0;
         // Output lines pulled low by a combined waveform: they hold the tap bits low
         // both as shift source and as latched destination.
         let mut pull = 0u32;
-        if sel & NOISE != 0 && sel != NOISE {
+        if self.noise_combo {
             const MAP: [(u32, u32); 8] = [
                 (11, 20),
                 (10, 18),
@@ -196,8 +216,9 @@ impl Voice {
             self.noise_phase1();
             if self.test_cycles < NOISE_RESET_CYCLES {
                 self.test_cycles += 1;
-            } else {
+            } else if self.lfsr != 0x7F_FFFF {
                 self.lfsr = 0x7F_FFFF;
+                self.noise_cache = self.noise_out();
             }
             return;
         }
@@ -208,6 +229,7 @@ impl Voice {
             }
             2 => {
                 self.lfsr = self.noise_latch;
+                self.noise_cache = self.noise_out();
                 self.noise_pipe = 0;
             }
             _ => {}
@@ -222,8 +244,7 @@ impl Voice {
     /// pulls the accumulator MSB low (VICE osc_topbit).
     #[inline]
     fn clock_wave(&mut self, src_acc: u32) {
-        let sel = self.ctrl & 0xF0;
-        if sel == 0 {
+        if self.ctrl & 0xF0 == 0 {
             if self.wave0_cycles < WAVE0_FADE_CYCLES {
                 self.wave0_cycles += 1;
             } else {
@@ -232,33 +253,41 @@ impl Voice {
             return;
         }
         self.wave0_cycles = 0;
-        let mut v: u16 = 0xFFF;
-        if sel & TRI != 0 {
-            // Ring: MSB EOR NOT source MSB (VICE ringmod readme, real HW).
-            let msb = if self.ctrl & RING != 0 {
-                (self.acc ^ !src_acc) & 0x80_0000
-            } else {
-                self.acc & 0x80_0000
-            };
-            let a = if msb != 0 { !self.acc } else { self.acc };
-            v &= ((a >> 11) & 0xFFF) as u16;
-        }
-        if sel & SAW != 0 {
-            v &= (self.acc >> 12) as u16;
-        }
-        if sel & PULSE != 0 {
-            let high = self.ctrl & TEST != 0 || (self.acc >> 12) as u16 >= self.pw;
-            if !high {
-                v = 0;
-            }
-        }
-        if sel & NOISE != 0 {
-            v &= self.noise_out();
-        }
-        if sel & SAW != 0 && sel != SAW && v & 0x800 == 0 {
+        let acc = self.acc;
+        // Ring: MSB EOR NOT source MSB (VICE ringmod readme, real HW).
+        let msb = (acc ^ (!src_acc & self.ring_m)) >> 23 & 1;
+        let tri = (((acc ^ 0u32.wrapping_sub(msb)) >> 11) & 0xFFF) as u16;
+        let saw = (acc >> 12) as u16;
+        let pulse = if self.ctrl & TEST != 0 || saw >= self.pw {
+            0xFFF
+        } else {
+            0
+        };
+        let v = (tri | self.m_tri)
+            & (saw | self.m_saw)
+            & (pulse | self.m_pulse)
+            & (self.noise_cache | self.m_noise);
+        if self.saw_combo && v & 0x800 == 0 {
             self.acc &= !0x80_0000;
         }
         self.out = v;
+    }
+
+    /// Decode the waveform selection after a control register write.
+    fn update_sel(&mut self) {
+        let sel = self.ctrl & 0xF0;
+        let m = |bit: u8| if sel & bit != 0 { 0 } else { 0xFFF };
+        self.m_tri = m(TRI);
+        self.m_saw = m(SAW);
+        self.m_pulse = m(PULSE);
+        self.m_noise = m(NOISE);
+        self.ring_m = if self.ctrl & RING != 0 { 0x80_0000 } else { 0 };
+        self.saw_combo = sel & SAW != 0 && sel != SAW;
+        self.noise_combo = sel & NOISE != 0 && sel != NOISE;
+    }
+
+    fn update_period(&mut self) {
+        self.period = self.rate();
     }
 
     #[inline]
@@ -278,6 +307,7 @@ impl Voice {
             self.env = self.env.wrapping_add(1);
             if self.env == 0xFF {
                 self.state = EnvState::Decay;
+                self.update_period();
             }
         } else {
             self.exp_cnt = self.exp_cnt.wrapping_add(1);
@@ -325,10 +355,11 @@ impl Voice {
             } else {
                 self.state = EnvState::Release;
             }
+            self.update_period();
         }
         // Counts 0..=period (period + 1 cycles per step); a period lowered below the
         // counter makes it run through $7FFF and wrap first (ADSR delay bug).
-        if self.rate_cnt != self.rate() {
+        if self.rate_cnt != self.period {
             self.rate_cnt = (self.rate_cnt + 1) & 0x7FFF;
             return;
         }
@@ -339,6 +370,7 @@ impl Voice {
     fn write_ctrl(&mut self, v: u8) {
         let old = self.ctrl;
         self.ctrl = v;
+        self.update_sel();
         if v & TEST != 0 {
             self.acc = 0;
         } else if old & TEST != 0 {
@@ -355,6 +387,8 @@ pub struct Sid {
     pub fc: u16,
     pub res_filt: u8,
     pub mode_vol: u8,
+    /// Voice 3 off ($D418 bit 7) and not routed to the filter.
+    v3_mute: bool,
     pub profile: SidProfile,
     /// Cycle the chip has been clocked up to (exclusive).
     pub time: u64,
@@ -384,6 +418,7 @@ impl Sid {
             fc: 0,
             res_filt: 0,
             mode_vol: 0,
+            v3_mute: false,
             profile: SidProfile::DEFAULT_6581,
             time: 0,
             bus_value: 0,
@@ -429,9 +464,9 @@ impl Sid {
         std::mem::take(&mut self.samples)
     }
 
-    /// One φ2 cycle.
-    #[inline]
-    fn clock(&mut self) {
+    /// One φ2 cycle; `SAMPLE` = collect output samples.
+    #[inline(always)]
+    fn clock<const SAMPLE: bool>(&mut self) {
         // Oscillators.
         for v in &mut self.voices {
             if v.ctrl & TEST != 0 {
@@ -460,7 +495,7 @@ impl Sid {
             v.clock_wave(accs[(i + 2) % 3]);
             v.clock_env();
         }
-        if self.rate == 0 {
+        if !SAMPLE {
             return;
         }
         let out = self.mix();
@@ -471,7 +506,7 @@ impl Sid {
             self.phase -= CLOCK_HZ;
             let full =
                 3 * (0x800 + self.profile.voice_dc.abs()) * 255 + self.profile.mixer_dc.abs();
-            let x = self.sum as f64 / self.n as f64 / full as f64;
+            let x = self.sum as f64 / (self.n as f64 * 15.0 * full as f64);
             // Output coupling capacitor: first-order high-pass (placeholder for the
             // analog output stage, M6c; corner ~16 Hz, verify).
             self.hp_y = self.hp_a * (self.hp_y + x - self.hp_x);
@@ -482,27 +517,38 @@ impl Sid {
         }
     }
 
-    /// Current mixer output (wave × envelope units, before normalization).
-    #[inline]
+    /// Current mixer output × 15 (wave × envelope units × volume, before
+    /// normalization; the /15 of the volume DAC is applied per output sample).
+    #[inline(always)]
     fn mix(&self) -> i32 {
-        let mut sum = self.profile.mixer_dc;
-        for i in 0..3 {
-            let w = self.voices[i].out as i32;
-            if i == 2 && self.mode_vol & 0x80 != 0 && self.res_filt & 0x04 == 0 {
-                continue;
-            }
-            sum += (w - 0x800 + self.profile.voice_dc) * self.voices[i].env as i32;
+        let dc = self.profile.voice_dc - 0x800;
+        let v = &self.voices;
+        let mut sum = self.profile.mixer_dc
+            + (v[0].out as i32 + dc) * v[0].env as i32
+            + (v[1].out as i32 + dc) * v[1].env as i32;
+        if !self.v3_mute {
+            sum += (v[2].out as i32 + dc) * v[2].env as i32;
         }
-        sum * (self.mode_vol & 0x0F) as i32 / 15
+        sum * (self.mode_vol & 0x0F) as i32
     }
 
     /// Run all cycles before `now`.
     #[inline]
     pub fn clock_to(&mut self, now: u64) {
-        while self.time < now {
-            self.clock();
-            self.time += 1;
+        if self.time >= now {
+            return;
         }
+        let n = now - self.time;
+        if self.rate == 0 {
+            for _ in 0..n {
+                self.clock::<false>();
+            }
+        } else {
+            for _ in 0..n {
+                self.clock::<true>();
+            }
+        }
+        self.time = now;
     }
 
     fn read_reg(&mut self, reg: u8, now: u64) -> u8 {
@@ -564,8 +610,14 @@ impl Sid {
                 2 => v.pw = (v.pw & 0xF00) | value as u16,
                 3 => v.pw = (v.pw & 0x0FF) | ((value as u16 & 0x0F) << 8),
                 4 => v.write_ctrl(value),
-                5 => v.ad = value,
-                _ => v.sr = value,
+                5 => {
+                    v.ad = value;
+                    v.update_period();
+                }
+                _ => {
+                    v.sr = value;
+                    v.update_period();
+                }
             }
             return;
         }
@@ -575,6 +627,9 @@ impl Sid {
             0x17 => self.res_filt = value,
             0x18 => self.mode_vol = value,
             _ => {}
+        }
+        if reg == 0x17 || reg == 0x18 {
+            self.v3_mute = self.mode_vol & 0x80 != 0 && self.res_filt & 0x04 == 0;
         }
     }
 }
