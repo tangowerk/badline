@@ -14,7 +14,7 @@
 //! X(c−1, 4)..X(c, 3) (aligned to X ≡ 0 mod 8) after the CPU access; registers written
 //! in cycle c act from the window's first pixel (mode bits, CSEL, border compare)
 //! except: colors ($D020-$D02E) from its second pixel X(c−1, 5) (`colorsplit`,
-//! lp-trigger/test1), XSCROLL from X(c+1, 0) (hvborder1; two-window snapshot),
+//! lp-trigger/test1), XSCROLL from X(c, 4), the next window (border-bm-ysh2; one-window snapshot),
 //! sprite X/MSB, priority, multicolor and X expansion from
 //! X(c, 4) (spritex/testsuite, spritebug; one-window snapshot). Fetches, bad lines,
 //! BA, raster IRQ and the vertical border compare stay bound to cycle numbers (φ1).
@@ -298,13 +298,12 @@ pub struct Vic {
 
     /// Colors ($D020-$D02E, masked) as seen by pixel 0 (`col_a`) and pixels 1-7
     /// (`col_b`) of the current window, `col_split` = a color was written this cycle.
-    /// XSCROLL as seen by pixels 0-3 (`xs_a`) and 4-7 (`xs_b`); `snap_pend` counts the
-    /// window ends still to shift an XSCROLL write through.
+    /// XSCROLL as seen by the sequencer; `xs_pend` = written this cycle, taken over at
+    /// the window end.
     col_a: [u8; 16],
     col_b: [u8; 16],
-    xs_a: u8,
-    xs_b: u8,
-    snap_pend: u8,
+    xscroll: u8,
+    xs_pend: bool,
     col_split: bool,
 
     /// Light pen: input level (`true` = low), triggered this frame, latched X/2 and Y.
@@ -383,9 +382,8 @@ impl Vic {
             gfx_blank: true,
             col_a: [0; 16],
             col_b: [0; 16],
-            xs_a: 0,
-            xs_b: 0,
-            snap_pend: 0,
+            xscroll: 0,
+            xs_pend: false,
             col_split: false,
             lp_low: false,
             lp_triggered: false,
@@ -485,7 +483,7 @@ impl Vic {
             }
             0x16 => {
                 self.regs[r] = value;
-                self.snap_pend = 2;
+                self.xs_pend = true;
             }
             0x20..=0x2E => {
                 self.regs[r] = value;
@@ -822,15 +820,9 @@ impl Vic {
     fn draw(&mut self) {
         let ctrl1 = self.ctrl1();
         let ctrl2 = self.ctrl2();
-        // The shift register loads at the first pixel whose X & 7 equals XSCROLL as seen
-        // there (8 = no load in this window).
-        let load_at = if self.xs_a < 4 {
-            self.xs_a as usize
-        } else if self.xs_b >= 4 {
-            self.xs_b as usize
-        } else {
-            8
-        };
+        // The shift register loads at the pixel whose X & 7 equals XSCROLL (an XSCROLL
+        // write acts from the next window on, border-bm-ysh2).
+        let load_at = self.xscroll as usize;
         let mode = ((ctrl1 >> 4) & 0x06) | ((ctrl2 >> 4) & 0x01); // ECM BMM MCM
         let cols = if self.col_split {
             COLOR_CODES
@@ -907,8 +899,9 @@ impl Vic {
         if !self.gfetch.is_none() {
             self.glatch = std::mem::replace(&mut self.gfetch, GData::NONE);
         }
-        if self.snap_pend != 0 {
-            self.snapshot_step();
+        if self.xs_pend {
+            self.xs_pend = false;
+            self.xscroll = self.regs[0x16] & 7;
         }
         if self.sp_reg_pend {
             self.sprite_reg_step();
@@ -1022,16 +1015,6 @@ impl Vic {
         self.frame += 1;
         std::mem::swap(&mut self.fb, &mut self.last_frame);
         self.fb[..4].copy_from_slice(&px[4..]);
-    }
-
-    /// Shift an XSCROLL write through the snapshots at the end of a window: a write in
-    /// cycle c shows from pixel 4 of window c+1, i.e. X(c+1, 0) (hvborder1 –
-    /// `dec $d016` sets XSCROLL with CSEL).
-    #[cold]
-    fn snapshot_step(&mut self) {
-        self.xs_a = self.xs_b;
-        self.xs_b = self.regs[0x16] & 7;
-        self.snap_pend -= 1;
     }
 
     /// Sprite register writes reach the sequencers at the end of the window ($D01B-$D01D
