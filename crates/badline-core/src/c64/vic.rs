@@ -41,6 +41,13 @@ pub fn column_of_x(x: u16) -> usize {
 /// Light pen X latch: offset from the first pixel of the trigger cycle (verify).
 const LP_X_OFFSET: u16 = 8;
 
+/// Pixel of a cycle at which the CPU's bus access takes place: logic in pixels before
+/// it happens before the access, from it on after (collisions, border compare).
+const CPU_PIXEL: usize = 4;
+
+/// The right border edges (X = 335 / 344) lie in cycles 55 and 56 only.
+const _: () = assert!(BORDER_EDGES[0][55].1 < 8 && BORDER_EDGES[1][56].1 < 8);
+
 const BORDER_EDGES: [[(u8, u8); 64]; 2] = {
     const fn at(cycle: usize, x: u16) -> u8 {
         let x0 = (X_ORIGIN + (cycle as u16 - 1) * 8) % X_WRAP;
@@ -209,6 +216,8 @@ pub struct Vic {
     pub sp_dma: u8,
     pub sp_display: u8,
     sp_exp: u8,
+    /// Sprites crunched in this line's cycle 15 (no MCBASE increment in cycle 16).
+    sp_crunched: u8,
     sp_armed: u8,
     sp_shifting: u8,
     pub sp_mcbase: [u8; 8],
@@ -221,6 +230,12 @@ pub struct Vic {
     /// Collision registers $D01E (sprite-sprite) and $D01F (sprite-background).
     pub coll_ss: u8,
     pub coll_sb: u8,
+    /// Collisions not yet visible in $D01E/$D01F (sprite-sprite low byte, sprite-gfx
+    /// high byte): relative to the CPU, the collision logic runs 12 pixels behind our
+    /// pixel output – the access in cycle c sees collisions up to pixel 3 of cycle c-1
+    /// (sprite-sprite-collision-cycle). `[0]` latches after this cycle's CPU access,
+    /// `[1]` after the next one.
+    coll_pend: [u16; 2],
 
     // Graphics sequencer.
     /// g-access data of this cycle (pending until the X ≡ 0 mod 8 slot).
@@ -235,12 +250,22 @@ pub struct Vic {
 
     main_border: bool,
     vert_border: bool,
+    /// Vertical flip-flop as taken over at the left edge: blanks the sequencer output
+    /// to the background color for the line (visible where the main border is open);
+    /// c-data is not reloaded meanwhile, so the color of the last loaded c-data stays
+    /// (border-bm-idle vs border-bm-ysh).
+    gfx_blank: bool,
     /// Left border edge passed in the previous cycle, decision pending until the CPU
     /// access of that cycle is visible: first pixel of the edge (8 = none), the
     /// framebuffer offset of that cycle and its pixels without the border.
     left_pend: u8,
     left_pend_base: u32,
     left_pend_out: u64,
+    /// Framebuffer offset of a cycle with a possible right border edge (55/56), decided
+    /// after the CPU access of that cycle (0 = none).
+    right_pend: u32,
+    /// Border color of that cycle (color writes only show from the next cycle).
+    right_pend_color: u8,
 
     /// Light pen: input level (`true` = low), triggered this frame, latched X/2 and Y.
     lp_low: bool,
@@ -289,6 +314,7 @@ impl Vic {
             sp_dma: 0,
             sp_display: 0,
             sp_exp: 0xFF,
+            sp_crunched: 0,
             sp_armed: 0,
             sp_shifting: 0,
             sp_mcbase: [0; 8],
@@ -298,6 +324,7 @@ impl Vic {
             sp_pos: [0; 8],
             coll_ss: 0,
             coll_sb: 0,
+            coll_pend: [0; 2],
             gfetch: GData::NONE,
             glatch: GData::NONE,
             shifter: 0,
@@ -306,9 +333,12 @@ impl Vic {
             mc_pair: 0,
             main_border: true,
             vert_border: true,
+            gfx_blank: true,
             left_pend: 8,
             left_pend_base: 0,
             left_pend_out: 0,
+            right_pend: 0,
+            right_pend_color: 0,
             lp_low: false,
             lp_triggered: false,
             lpx: 0,
@@ -381,11 +411,18 @@ impl Vic {
             0x12 => self.raster_compare = (self.raster_compare & 0x100) | value as u16,
             0x19 => self.irq_latch &= !value & 0x0F,
             0x17 => {
+                let old = self.regs[r];
                 self.regs[r] = value;
+                // The flip-flop toggle of cycle 55 still sees MxYE written in that cycle
+                // (spritecrunch2): the φ1 toggle ran with the old value, redo it.
+                if self.cycle == 55 {
+                    self.sp_exp ^= value & !old;
+                }
                 // The expansion flip-flop is held set while MxYE is clear. Clearing MxYE
                 // in cycle 15 with the flip-flop reset crunches MCBASE.
                 let set = !value & !self.sp_exp;
                 if self.cycle == 15 {
+                    self.sp_crunched = set;
                     for n in 0..8 {
                         if set & (1 << n) != 0 {
                             self.sp_mcbase[n] = crunch(self.sp_mcbase[n], self.sp_mc[n]);
@@ -524,6 +561,12 @@ impl Vic {
 
     /// Second half of the cycle (after the CPU's access): c-access or s-access.
     pub fn phi2(&mut self, mem: &VicMem) {
+        if self.right_pend != 0 {
+            self.right_edge_resolve();
+        }
+        if self.coll_pend != [0; 2] {
+            self.collide();
+        }
         let c = self.cycle;
         let slot = SPRITE_SLOT[c as usize];
         if slot != NO_SPRITE {
@@ -623,6 +666,7 @@ impl Vic {
     /// sprites with the expansion flip-flop set).
     fn sprite_mcbase_step(&mut self, c: u8) {
         let step = self.sp_exp & self.sp_dma;
+        let crunched = std::mem::take(&mut self.sp_crunched);
         if step == 0 {
             return;
         }
@@ -632,7 +676,10 @@ impl Vic {
                 if c == 15 {
                     *mb = (*mb + 2) & 0x3F;
                 } else {
-                    *mb = (*mb + 1) & 0x3F;
+                    // A crunch in cycle 15 already produced the final MCBASE.
+                    if crunched & (1 << n) == 0 {
+                        *mb = (*mb + 1) & 0x3F;
+                    }
                     if *mb == 63 {
                         self.sp_dma &= !(1 << n);
                         self.sp_display &= !(1 << n);
@@ -653,9 +700,21 @@ impl Vic {
     }
 
     #[cold]
+    fn right_edge_resolve(&mut self) {
+        let base = std::mem::take(&mut self.right_pend) as usize;
+        let csel = (self.ctrl2() >> 3) as usize & 1;
+        let at = BORDER_EDGES[csel][self.cycle as usize].1 as usize;
+        if at < 8 {
+            self.main_border = true;
+            self.fb[base + at..base + 8].fill(self.right_pend_color);
+        }
+    }
+
+    #[cold]
     fn left_edge_resolve(&mut self) {
         let from = self.left_pend as usize;
         self.left_pend = 8;
+        self.gfx_blank = self.vert_border;
         if !self.vert_border {
             self.main_border = false;
             let base = self.left_pend_base as usize;
@@ -707,7 +766,15 @@ impl Vic {
 
         // Border edges inside this cycle (8 = none).
         let (left_at, right_at) = BORDER_EDGES[(ctrl2 >> 3) as usize & 1][self.cycle as usize];
-        let (left_at, right_at) = (left_at as usize, right_at as usize);
+        let (left_at, mut right_at) = (left_at as usize, right_at as usize);
+        // The right edges see CSEL as written by the CPU in their cycle (border-250:
+        // write in 56 still opens; hvborder1: write in 55 already closes at X = 335):
+        // decided in φ2.
+        if matches!(self.cycle, 55 | 56) && !self.main_border {
+            right_at = 8;
+            self.right_pend = base as u32;
+            self.right_pend_color = border;
+        }
 
         // Sprites starting or shifting in this cycle.
         let sp_starts = if self.sp_armed != 0 {
@@ -717,6 +784,7 @@ impl Vic {
         };
         let sprites = self.sp_shifting != 0 || sp_starts != 0;
 
+        let c_before = self.shift_c;
         // Whole cycle in the border: only advance the sequencer.
         if self.main_border && left_at == 8 && !sprites {
             self.fb[base..base + 8].fill(border);
@@ -737,7 +805,9 @@ impl Vic {
                         self.advance(load_at, true);
                     }
                     self.shifter = g;
-                    self.shift_c = c;
+                    if !self.gfx_blank {
+                        self.shift_c = c;
+                    }
                     self.mc_phase = false;
                     self.advance(8 - load_at, Self::multicolor(mode, c));
                 }
@@ -796,13 +866,25 @@ impl Vic {
         if load_at < ARM_AT {
             self.arm();
         }
+        if left_at < 8 {
+            self.gfx_blank = self.vert_border;
+        }
+        let fg = if self.gfx_blank {
+            // Blanked by the vertical border flip-flop: background color of the c-data
+            // that was in the sequencer before (visible where the main border is open).
+            self.shift_c = c_before;
+            out = pal0[0] as u64 * 0x0101_0101_0101_0101;
+            0
+        } else {
+            fg
+        };
         if sprites {
             out = self.draw_sprites(out, fg, sp_starts);
         }
 
         // Border flip-flops. At the left edge the main flip-flop stays set for now; the
         // next cycle clears it (and repaints these pixels) if the vertical one is clear.
-        if left_at < 8 || right_at < 8 {
+        if left_at < 8 || right_at < 8 || self.main_border {
             let mut mask = 0u64;
             for i in 0..8 {
                 if i == right_at {
@@ -868,8 +950,9 @@ impl Vic {
         for n in 0..8 {
             if self.sp_armed & (1 << n) != 0 {
                 let sx = self.regs[2 * n] as u16 | (((msb >> n) & 1) as u16) << 8;
+                // The PAL X counter never reaches $1F8-$1FF (sprite-sprite).
                 let off = (sx + X_WRAP - x0) % X_WRAP;
-                if off < 8 {
+                if off < 8 && sx < X_WRAP {
                     r |= 1 << n | (off as u32) << (8 + 3 * n);
                 }
             }
@@ -884,7 +967,8 @@ impl Vic {
         let mcm = self.regs[0x1C];
         let behind = self.regs[0x1B];
         let mm = [self.regs[0x25] & 0x0F, self.regs[0x26] & 0x0F];
-        let (ss0, sb0) = (self.coll_ss, self.coll_sb);
+        let mut early = 0u16;
+        let mut late = 0u16;
         for i in 0..8 {
             let mut hit = 0u8;
             let mut color = 0u8;
@@ -930,12 +1014,13 @@ impl Vic {
             if hit == 0 {
                 continue;
             }
-            if hit & (hit - 1) != 0 {
-                self.coll_ss |= hit;
-            }
+            let ss = if hit & (hit - 1) != 0 { hit } else { 0 };
             let fg_here = (fg >> i) & 1 != 0;
-            if fg_here {
-                self.coll_sb |= hit;
+            let sb = if fg_here { hit } else { 0 };
+            if i as usize >= CPU_PIXEL {
+                late |= ss as u16 | (sb as u16) << 8;
+            } else {
+                early |= ss as u16 | (sb as u16) << 8;
             }
             // Only the topmost sprite's priority bit counts.
             let top = hit & hit.wrapping_neg();
@@ -944,14 +1029,26 @@ impl Vic {
                 out = (out & !(0xFF << sh)) | (color as u64) << sh;
             }
         }
-        // Collision IRQs only for the first collision after the register was cleared.
-        if ss0 == 0 && self.coll_ss != 0 {
+        self.coll_pend[0] |= early;
+        self.coll_pend[1] |= late;
+        out
+    }
+
+    /// Latch the collisions that became visible after this cycle's CPU access; IRQs
+    /// only for the first collision after the register was cleared.
+    #[cold]
+    fn collide(&mut self) {
+        let now = self.coll_pend[0];
+        self.coll_pend = [self.coll_pend[1], 0];
+        let (ss, sb) = (now as u8, (now >> 8) as u8);
+        if self.coll_ss == 0 && ss != 0 {
             self.irq_latch |= 0x04;
         }
-        if sb0 == 0 && self.coll_sb != 0 {
+        if self.coll_sb == 0 && sb != 0 {
             self.irq_latch |= 0x02;
         }
-        out
+        self.coll_ss |= ss;
+        self.coll_sb |= sb;
     }
 
     /// Shift `n` (0..=8) pixels without output, same state as [`Self::shift_out`].
