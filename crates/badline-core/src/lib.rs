@@ -2,6 +2,7 @@
 //!
 //! Pure library: no I/O, no threads, deterministic. Every component is clocked per cycle.
 
+pub mod c64;
 pub mod cpu;
 pub mod machine;
 

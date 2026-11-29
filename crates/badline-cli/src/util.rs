@@ -2,7 +2,7 @@
 
 use badline_core::cpu::Cpu;
 use badline_core::cpu::disasm;
-use badline_core::machine::BareMachine;
+use badline_core::machine::Machine;
 
 /// Parse `$C000`, `0xC000`, `%1010` or decimal.
 pub fn parse_num(s: &str) -> Result<u32, String> {
@@ -29,7 +29,7 @@ pub fn parse_addr(s: &str) -> Result<u16, String> {
 /// Load a file into the machine. `.prg` files use their 2-byte load address unless
 /// `addr` is given. Returns (load address, length).
 pub fn load_file(
-    m: &mut BareMachine,
+    m: &mut dyn Machine,
     path: &str,
     addr: Option<u16>,
 ) -> Result<(u16, usize), String> {
@@ -67,21 +67,19 @@ pub fn regs_line(cpu: &Cpu) -> String {
     )
 }
 
-pub fn disasm_at(m: &BareMachine, pc: u16) -> (String, u16) {
-    disasm::disassemble(pc, |a| m.bus.mem[a as usize])
+pub fn disasm_at(m: &dyn Machine, pc: u16) -> (String, u16) {
+    disasm::disassemble(pc, |a| m.peek(a))
 }
 
-pub fn hex_dump(m: &BareMachine, addr: u16, len: usize) -> String {
+/// VICE-monitor-style hex dump; `read` supplies the bytes (CPU view or raw RAM).
+pub fn hex_dump(read: impl Fn(u16) -> u8, addr: u16, len: usize) -> String {
     let mut out = String::new();
     for row in (0..len).step_by(16) {
         let a = addr.wrapping_add(row as u16);
         out.push_str(&format!(">C:{a:04x} "));
         let n = (len - row).min(16);
         for i in 0..n {
-            out.push_str(&format!(
-                " {:02x}",
-                m.bus.mem[a.wrapping_add(i as u16) as usize]
-            ));
+            out.push_str(&format!(" {:02x}", read(a.wrapping_add(i as u16))));
         }
         out.push('\n');
     }

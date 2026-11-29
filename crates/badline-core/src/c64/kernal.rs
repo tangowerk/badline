@@ -1,0 +1,144 @@
+//! Helpers that rely on the stock KERNAL/BASIC (901227-03 / 901226-01) RAM layout:
+//! screen text, keyboard buffer injection, PRG loading. Used by headless runners and
+//! tests; they bypass the keyboard matrix (no CIA needed).
+
+use super::C64;
+
+/// Keyboard buffer ($0277) and its fill count.
+const KEYD: u16 = 0x0277;
+const NDX: u16 = 0x00C6;
+/// Maximum keyboard buffer size (XMAX at $0289, default 10).
+const XMAX: u16 = 0x0289;
+
+/// Convert ASCII text to PETSCII as typed on an unshifted keyboard.
+/// Lowercase letters become (unshifted) uppercase; `\n` becomes RETURN.
+pub fn ascii_to_petscii(text: &str) -> Vec<u8> {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' => Some(0x0D),
+            'a'..='z' => Some(c as u8 - 0x20),
+            ' '..='Z' => Some(c as u8),
+            '[' => Some(0x5B),
+            ']' => Some(0x5D),
+            '£' => Some(0x5C),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Screen code to a printable ASCII approximation (reverse video ignored).
+pub fn screen_code_to_ascii(code: u8) -> char {
+    match code & 0x7F {
+        0x00 => '@',
+        c @ 0x01..=0x1A => (b'A' + c - 1) as char,
+        0x1B => '[',
+        0x1C => '£',
+        0x1D => ']',
+        0x1E => '^',
+        0x1F => '<',
+        c @ 0x20..=0x3F => c as char,
+        _ => '#',
+    }
+}
+
+impl C64 {
+    /// Address of the text screen (VIC bank + $D018 video matrix base).
+    pub fn screen_address(&self) -> u16 {
+        let vm = ((self.bus.vic.regs[0x18] >> 4) as u16) << 10;
+        self.bus.vic_bank() | vm
+    }
+
+    /// The 40×25 text screen as lines of ASCII (trailing spaces trimmed).
+    pub fn screen_text(&self) -> Vec<String> {
+        let base = self.screen_address() as usize;
+        (0..25)
+            .map(|row| {
+                let line: String = (0..40)
+                    .map(|col| screen_code_to_ascii(self.bus.ram[(base + row * 40 + col) & 0xFFFF]))
+                    .collect();
+                line.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    /// True if the screen contains `needle` on some line.
+    pub fn screen_contains(&self, needle: &str) -> bool {
+        self.screen_text().iter().any(|l| l.contains(needle))
+    }
+
+    /// Append PETSCII bytes to the KERNAL keyboard buffer while there is room.
+    /// Returns how many bytes were queued.
+    pub fn queue_keys(&mut self, petscii: &[u8]) -> usize {
+        let max = (self.bus.ram[XMAX as usize] as usize).clamp(1, 10);
+        let mut n = self.bus.ram[NDX as usize] as usize;
+        let mut queued = 0;
+        for &b in petscii {
+            if n >= max {
+                break;
+            }
+            self.bus.ram[KEYD as usize + n] = b;
+            n += 1;
+            queued += 1;
+        }
+        self.bus.ram[NDX as usize] = n as u8;
+        queued
+    }
+
+    /// Type text by feeding the keyboard buffer, running the machine while it drains.
+    /// Gives up after `max_cycles`; returns false then.
+    pub fn type_text(&mut self, text: &str, max_cycles: u64) -> bool {
+        let keys = ascii_to_petscii(text);
+        let mut pos = 0;
+        let start = self.cpu.cycles;
+        while pos < keys.len() {
+            pos += self.queue_keys(&keys[pos..]);
+            self.run_cycles(20_000);
+            if self.cpu.cycles - start > max_cycles {
+                return false;
+            }
+        }
+        // Let the last chunk be consumed.
+        while self.bus.ram[NDX as usize] != 0 {
+            self.run_cycles(20_000);
+            if self.cpu.cycles - start > max_cycles {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Run until the screen shows `READY.` (BASIC idle) or `max_cycles` pass.
+    pub fn run_until_ready(&mut self, max_cycles: u64) -> bool {
+        let start = self.cpu.cycles;
+        while self.cpu.cycles - start < max_cycles {
+            self.run_cycles(20_000);
+            if self.screen_contains("READY.") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Load a PRG image (2-byte load address + data) into RAM like `LOAD"…",8,1`.
+    /// For BASIC programs at $0801 the BASIC end pointers are set so `RUN` works.
+    /// Returns (load address, end address exclusive).
+    pub fn load_prg(&mut self, prg: &[u8]) -> Result<(u16, u16), String> {
+        if prg.len() < 2 {
+            return Err("PRG too short".into());
+        }
+        let start = u16::from_le_bytes([prg[0], prg[1]]);
+        let body = &prg[2..];
+        if start as usize + body.len() > 0x10000 {
+            return Err("PRG does not fit into memory".into());
+        }
+        self.bus.ram[start as usize..start as usize + body.len()].copy_from_slice(body);
+        let end = start.wrapping_add(body.len() as u16);
+        let [lo, hi] = end.to_le_bytes();
+        // KERNAL load end address ($AE/$AF), BASIC VARTAB/ARYTAB/STREND.
+        for zp in [0xAE, 0x2D, 0x2F, 0x31] {
+            self.bus.ram[zp] = lo;
+            self.bus.ram[zp + 1] = hi;
+        }
+        Ok((start, end))
+    }
+}
