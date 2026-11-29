@@ -36,7 +36,7 @@ pub trait Bus {
 enum Seq {
     /// Normal instruction (or BRK).
     None,
-    /// Hardware interrupt (IRQ or NMI; vector chosen in cycle 6).
+    /// Hardware interrupt (IRQ or NMI; vector chosen in cycle 4).
     Interrupt,
     Reset,
 }
@@ -603,16 +603,20 @@ impl Cpu {
                     self.wr(bus, sp, v);
                 }
                 self.s = self.s.wrapping_sub(1);
+                if self.step == 3 {
+                    // The vector is chosen in cycle 4: an NMI pending by then hijacks
+                    // BRK/IRQ; a later one is taken after the sequence (Lorenz nmi).
+                    self.addr = if is_reset {
+                        0xFFFC
+                    } else if self.nmi_pending {
+                        self.nmi_pending = false;
+                        0xFFFA
+                    } else {
+                        0xFFFE
+                    };
+                }
             }
             5 => {
-                self.addr = if is_reset {
-                    0xFFFC
-                } else if self.nmi_pending {
-                    self.nmi_pending = false;
-                    0xFFFA
-                } else {
-                    0xFFFE
-                };
                 self.data = self.rd(bus, self.addr);
                 self.p |= I;
             }
@@ -621,6 +625,10 @@ impl Cpu {
                 self.pc = ((hi as u16) << 8) | self.data as u16;
                 self.seq = Seq::None;
                 self.done = true;
+                // The sequence does not poll: the handler's first instruction always
+                // runs before a further (late) NMI is taken (Lorenz nmi).
+                self.int_sample = false;
+                self.skip_poll = true;
             }
         }
     }

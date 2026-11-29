@@ -11,6 +11,10 @@ const SST_COMMIT: &str = "2f6980a2d95757486c7bee24355c360e40e2a224";
 /// Klaus Dormann's 6502 functional test (GPL-3.0, used as external test data only).
 const DORMANN_COMMIT: &str = "7954e2dbb49c469ea286070bf46cdd71aeb29e4b";
 const DORMANN_SHA256: &str = "fa12bfc761e6f9057e4cc01a665a7b800ff01ae91f598af1e39a1201d01953fd";
+/// Wolfgang Lorenz's C64 Emulator Test Suite 2.15 (public domain) from the VICE
+/// testprogs repository, pinned SVN revision (`!svn/bc/<rev>` URLs are immutable).
+const LORENZ_URL: &str =
+    "https://svn.code.sf.net/p/vice-emu/code/!svn/bc/46460/testprogs/general/Lorenz-2.15/src";
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -82,6 +86,25 @@ fn fetch() -> Result<(), String> {
         return Err(format!("dormann checksum mismatch: {got}"));
     }
     println!("Dormann functional test: ok");
+
+    // Lorenz suite: C64 PRGs only (skip the Plus/4, DTV and C128 variants).
+    let dir = td.join("lorenz");
+    let index = dir.join("index.html");
+    download(&[(format!("{LORENZ_URL}/"), index.clone())])?;
+    let html = std::fs::read_to_string(&index).map_err(|e| e.to_string())?;
+    let prgs: Vec<_> = html
+        .split("href=\"")
+        .skip(1)
+        .filter_map(|s| s.split('"').next())
+        .filter(|n| n.ends_with(".prg") && !n.contains("-plus4") && !n.contains("-dtv"))
+        .filter(|n| *n != "cpuport128.prg")
+        .map(|n| (format!("{LORENZ_URL}/{n}"), dir.join(n)))
+        .collect();
+    if prgs.len() < 250 {
+        return Err(format!("lorenz: only {} PRGs in index", prgs.len()));
+    }
+    download(&prgs)?;
+    println!("Lorenz suite: {} PRGs ok", prgs.len());
     Ok(())
 }
 

@@ -1,8 +1,8 @@
-//! Placeholder I/O chips until the real ones exist (CIA: M3, VIC-II: M4, SID: M6).
+//! Placeholder I/O chips until the real ones exist (VIC-II: M4, SID: M6).
 //!
 //! They implement just enough register behaviour for the KERNAL to boot to BASIC:
 //! a free-running PAL raster counter with raster compare latch (used by the KERNAL's
-//! PAL/NTSC detection) and plain register files for CIA/SID.
+//! PAL/NTSC detection) and a plain register file for the SID.
 
 /// PAL 6569: cycles per line and lines per frame.
 pub const PAL_CYCLES_PER_LINE: u16 = 63;
@@ -83,35 +83,6 @@ impl VicStub {
             0x2F..=0x3F => {}
             _ => self.regs[r] = value,
         }
-    }
-}
-
-/// Minimal CIA stand-in: register file; ports read back outputs, inputs pulled high.
-#[derive(Clone, Debug, Default)]
-pub struct CiaStub {
-    pub regs: [u8; 16],
-}
-
-impl CiaStub {
-    pub fn read(&self, reg: u8) -> u8 {
-        let r = (reg & 0x0F) as usize;
-        match r {
-            0x00 | 0x01 => {
-                let ddr = self.regs[r + 2];
-                (self.regs[r] & ddr) | !ddr
-            }
-            0x0D => 0,
-            _ => self.regs[r],
-        }
-    }
-
-    pub fn write(&mut self, reg: u8, value: u8) {
-        self.regs[(reg & 0x0F) as usize] = value;
-    }
-
-    /// Port A output level (inputs pulled high).
-    pub fn port_a(&self) -> u8 {
-        self.read(0)
     }
 }
 

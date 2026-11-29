@@ -1,8 +1,9 @@
 //! Helpers that rely on the stock KERNAL/BASIC (901227-03 / 901226-01) RAM layout:
 //! screen text, keyboard buffer injection, PRG loading. Used by headless runners and
-//! tests; they bypass the keyboard matrix (no CIA needed).
+//! tests. `type_text_buffered` bypasses the keyboard matrix; `type_text` goes through it.
 
 use super::C64;
+use super::input::{Typer, keys_for_char};
 
 /// Keyboard buffer ($0277) and its fill count.
 const KEYD: u16 = 0x0277;
@@ -84,9 +85,35 @@ impl C64 {
         queued
     }
 
-    /// Type text by feeding the keyboard buffer, running the machine while it drains.
-    /// Gives up after `max_cycles`; returns false then.
+    /// Queue text for typing through the keyboard matrix (see [`Typer`]); characters
+    /// without a key are skipped. Returns the number of characters queued.
+    pub fn type_keys(&mut self, text: &str) -> usize {
+        let chords: Vec<_> = text.chars().filter_map(keys_for_char).collect();
+        let n = chords.len();
+        match &mut self.typer {
+            Some(t) => t.extend(chords),
+            None => self.typer = Some(Typer::new(chords)),
+        }
+        n
+    }
+
+    /// Type text through the keyboard matrix and run until all keys were released.
+    /// Returns false if `max_cycles` pass first.
     pub fn type_text(&mut self, text: &str, max_cycles: u64) -> bool {
+        self.type_keys(text);
+        let start = self.cpu.cycles;
+        while self.typer.is_some() {
+            if self.cpu.cycles - start > max_cycles {
+                return false;
+            }
+            self.run_cycles(10_000);
+        }
+        true
+    }
+
+    /// Type text by feeding the KERNAL keyboard buffer, running the machine while it
+    /// drains. Fast; bypasses the matrix. Returns false if `max_cycles` pass first.
+    pub fn type_text_buffered(&mut self, text: &str, max_cycles: u64) -> bool {
         let keys = ascii_to_petscii(text);
         let mut pos = 0;
         let start = self.cpu.cycles;

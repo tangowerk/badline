@@ -2,16 +2,16 @@
 //!
 //! C64 wiring: P0 LORAM, P1 HIRAM, P2 CHAREN (all with external pull-ups),
 //! P3 cassette write, P4 cassette sense (pull-up; low = button pressed),
-//! P5 cassette motor. Bits 6/7 are not bonded out on the 6510; together with P3 and P5
-//! they have no pull-up and, when switched to input, keep their last driven level on
-//! the pin capacitance for a while before it decays to 0 (verify decay time and the
-//! exact set of floating bits with VICE testprogs `cpuport`).
+//! P5 cassette motor (the motor driver pulls it low: reads 0 as input; Lorenz cpuport).
+//! Bits 6/7 are not bonded out on the 6510; together with P3 they have no pull-up and,
+//! when switched to input, keep their last driven level on the pin capacitance for a
+//! while before it decays to 0 (Lorenz cpuport confirms the set; verify decay time).
 
 /// Cycles until a floating input bit decays to 0 (verify; order of magnitude only).
 pub const FLOAT_DECAY_CYCLES: u64 = 350_000;
 
-/// Bits without pull-up that float when configured as input (verify).
-const FLOATING: u8 = 0xE8;
+/// Bits without pull-up that float when configured as input.
+const FLOATING: u8 = 0xC8;
 /// Bits with external pull-ups (read 1 when configured as input).
 const PULLUP: u8 = 0x07;
 
