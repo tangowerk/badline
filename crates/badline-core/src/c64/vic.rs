@@ -489,7 +489,9 @@ impl Vic {
             self.regs[0x23] & 0x0F,
             self.regs[0x24] & 0x0F,
         ];
-        let mut out = [0u8; 8];
+        // The 8 pixels, pixel i in byte i: assembled in a register and stored once (a
+        // byte array read back as one word stalled store forwarding, ~1/3 of runtime).
+        let mut out = 0u64;
         if load_at >= ARM_AT {
             self.arm();
         }
@@ -510,14 +512,15 @@ impl Vic {
                 self.shifter = 0;
                 old
             };
-            for (i, px) in out.iter_mut().enumerate() {
+            for i in 0..8 {
                 let b = ((bits >> (7 - i)) & 1) as usize;
-                *px = if i < load_at { pal0[b] } else { pal1[b] };
+                let px = if i < load_at { pal0[b] } else { pal1[b] };
+                out |= (px as u64) << (8 * i);
             }
         } else {
-            self.shift_out(&mut out[..load_at], mc0, &pal0);
+            out = self.shift_out(0, load_at, mc0, &pal0);
             self.load_shifter();
-            self.shift_out(&mut out[load_at..], mc1, &pal1);
+            out |= self.shift_out(load_at, 8, mc1, &pal1);
         }
         if load_at < ARM_AT {
             self.arm();
@@ -530,7 +533,8 @@ impl Vic {
             } else {
                 (0x37, 0xF7)
             };
-            for (i, px) in out.iter_mut().enumerate() {
+            let mut mask = 0u64;
+            for i in 0..8 {
                 if i == right_at {
                     self.main_border = true;
                 } else if i == left_at {
@@ -544,11 +548,12 @@ impl Vic {
                     }
                 }
                 if self.main_border {
-                    *px = border;
+                    mask |= 0xFF << (8 * i);
                 }
             }
+            out = (out & !mask) | ((border as u64 * 0x0101_0101_0101_0101) & mask);
         }
-        self.fb[base..base + 8].copy_from_slice(&out);
+        self.fb[base..base + 8].copy_from_slice(&out.to_le_bytes());
     }
 
     /// Arm the byte fetched this cycle for the next shift register load.
@@ -559,27 +564,30 @@ impl Vic {
         }
     }
 
-    /// Shift out `out.len()` pixels through the color table `pal`.
+    /// Shift out pixels `from..to` through the color table `pal`; returns them as
+    /// bytes `from..to` of a word (pixel i in byte i).
     #[inline]
-    fn shift_out(&mut self, out: &mut [u8], mc: bool, pal: &[u8; 4]) {
+    fn shift_out(&mut self, from: usize, to: usize, mc: bool, pal: &[u8; 4]) -> u64 {
+        let mut out = 0u64;
         if mc {
-            for px in out {
+            for i in from..to {
                 if !self.mc_phase {
                     self.mc_pair = self.shifter >> 6;
                     self.shifter <<= 2;
                 }
                 self.mc_phase = !self.mc_phase;
-                *px = pal[self.mc_pair as usize];
+                out |= (pal[self.mc_pair as usize] as u64) << (8 * i);
             }
         } else {
             let mut sh = self.shifter;
-            for px in out.iter_mut() {
-                *px = pal[(sh >> 7) as usize];
+            for i in from..to {
+                out |= (pal[(sh >> 7) as usize] as u64) << (8 * i);
                 sh <<= 1;
             }
             self.shifter = sh;
-            self.mc_phase ^= out.len() & 1 != 0;
+            self.mc_phase ^= (to - from) & 1 != 0;
         }
+        out
     }
 
     /// Shift `n` (0..=8) pixels without output, same state as [`Self::shift_out`].
