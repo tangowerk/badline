@@ -9,3 +9,4 @@ publish = false
 badline-core = { workspace = true }
 badline-cli = { path = "../crates/badline-cli" }
 sha2 = "0.10"
+ureq = "3"

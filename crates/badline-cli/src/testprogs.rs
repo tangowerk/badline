@@ -21,7 +21,15 @@ use badline_core::c64::vic::{FB_WIDTH, VISIBLE_H, VISIBLE_W, VISIBLE_X, VISIBLE_
 pub const TESTLIST: &str = "testbench/c64-testlist.in";
 
 /// Top-level directories in scope; everything else is reported as unsupported.
-const SCOPE: &[&str] = &["VICII/", "CPU/", "CIA/", "interrupts/", "general/", "C64/"];
+const SCOPE: &[&str] = &[
+    "VICII/",
+    "CPU/",
+    "CIA/",
+    "interrupts/",
+    "general/",
+    "C64/",
+    "SID/",
+];
 
 /// Pepto's PAL palette as used by VICE for the reference screenshots (`pepto-pal.vpl`).
 pub const PEPTO: [[u8; 3]; 16] = [

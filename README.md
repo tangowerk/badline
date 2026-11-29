@@ -2,11 +2,12 @@
 
 A cycle-exact, modern C64 emulator written in Rust.
 
-> Status: **early development (milestone M5)** – the MOS 6510 CPU, the C64 memory
+> Status: **early development (milestone M6)** – the MOS 6510 CPU, the C64 memory
 > map, both CIAs and the VIC-II (incl. sprites) are done; the stock KERNAL boots to
 > BASIC `READY.` headless, passes Wolfgang Lorenz's complete test suite and most of
-> the in-scope VICE testprogs. SID is still a placeholder (no sound yet), and there is
-> no graphical frontend.
+> the in-scope VICE testprogs. The SID's digital part is in (oscillators, noise,
+> envelopes, WAV output); its filter and combined waveforms are still to come, and
+> there is no graphical frontend.
 
 ## Goals
 
@@ -43,11 +44,15 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
 - VIC-II 6569: cycle-stepped φ1/φ2 accesses, bad lines and BA/RDY stalls, all
   graphics modes incl. invalid ones, border flip-flops, sprites with priorities,
   expansion, crunch and collisions; raw 504×312 framebuffer, PNG screenshots.
+- SID 6581, digital part: oscillators with hard sync and ring modulation, 23-bit
+  noise LFSR with two-phase shifting and combined-waveform writeback, ADSR
+  envelopes incl. the rate-counter delay bug, OSC3/ENV3 readback, bus value; mono
+  output at a host-chosen sample rate (`badline c64 --wav out.wav`). Filter bypassed,
+  combined waveforms approximated (AND) for now.
 - VICE testprogs runner (`badline testprogs`): exit-code and screenshot tests,
   checked against a baseline of known failures; x64sc oracle tooling for state
   diffs (`cargo xtask oracle`).
-- ~250 MHz on a bare CPU, ~42× PAL realtime as a full C64 (stub SID) on a modern
-  desktop.
+- ~250 MHz on a bare CPU, ~35× PAL realtime as a full C64 on a modern desktop.
 
 ## Build & test
 
@@ -68,6 +73,17 @@ filters). With a local x64sc (VICE ≥ 3.6) as black-box oracle:
 cargo xtask oracle some.prg [--sync exit|<pc>[:hits]]   # diff regs/RAM/IO/frame vs x64sc
 cargo xtask vice-suite [--all] [filter…]                # tag baseline tests x64sc fails too
 ```
+
+An Ultimate 64 on the LAN serves as a second black-box oracle for the SID
+(`BADLINE_U64_HOST=<ip>`, optional `BADLINE_U64_PASSWORD`):
+
+```sh
+cargo xtask u64-oracle probe.prg --dump C000:512 [--audio 2] [--profile 6581]
+```
+
+The probe PRG signals completion by writing `$A5` to `$02` (`--done ADDR=VAL`); RAM
+ranges are compared against badline, the U64's audio stream (multicast) is saved as
+WAV. Configuration changes are volatile and reverted after each run.
 
 ## CLI
 

@@ -63,6 +63,12 @@ enum Cmd {
         scale: usize,
         #[arg(long)]
         roms: Option<PathBuf>,
+        /// Record the SID output of the final run (after load/typing) as a mono WAV.
+        #[arg(long)]
+        wav: Option<PathBuf>,
+        /// Sample rate for --wav.
+        #[arg(long, default_value_t = 48_000)]
+        rate: u32,
     },
     /// Show, or download, the C64 system ROMs.
     Roms {
@@ -158,20 +164,27 @@ fn main() -> ExitCode {
             crop,
             scale,
             roms,
-        } => c64(prg.as_deref(), text.as_deref(), cycles, roms.as_deref()).and_then(|m| {
-            match screenshot {
-                Some(path) => {
-                    let png = screenshot::png(
-                        &m.bus.vic.last_frame[..],
-                        screenshot::Crop::by_name(&crop)?,
-                        scale,
-                    )?;
-                    std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
-                    eprintln!("screenshot: {}", path.display());
-                    Ok(())
-                }
-                None => Ok(()),
+            wav,
+            rate,
+        } => c64(
+            prg.as_deref(),
+            text.as_deref(),
+            cycles,
+            roms.as_deref(),
+            wav.as_deref().map(|p| (p, rate)),
+        )
+        .and_then(|m| match screenshot {
+            Some(path) => {
+                let png = screenshot::png(
+                    &m.bus.vic.last_frame[..],
+                    screenshot::Crop::by_name(&crop)?,
+                    scale,
+                )?;
+                std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+                eprintln!("screenshot: {}", path.display());
+                Ok(())
             }
+            None => Ok(()),
         }),
         Cmd::Roms { action, dir } => {
             let dir = roms::resolve_dir(dir.as_deref());
@@ -271,6 +284,7 @@ fn c64(
     text: Option<&str>,
     cycles: u64,
     roms_dir: Option<&std::path::Path>,
+    wav: Option<(&std::path::Path, u32)>,
 ) -> Result<Box<C64>, String> {
     let roms = roms::load(&roms::resolve_dir(roms_dir))?;
     let mut m = Box::new(C64::new(roms));
@@ -292,7 +306,28 @@ fn c64(
     if !typed.is_empty() && !m.type_text(&typed, 50_000_000) {
         return Err("keyboard buffer not consumed (is BASIC waiting for input?)".into());
     }
-    m.run_cycles(cycles);
+    match wav {
+        None => m.run_cycles(cycles),
+        Some((path, rate)) => {
+            m.set_audio_rate(rate);
+            let mut samples = Vec::new();
+            let mut left = cycles;
+            while left > 0 {
+                let n = left.min(19_656);
+                m.run_cycles(n);
+                samples.extend(m.take_audio());
+                left -= n;
+            }
+            std::fs::write(path, badline_cli::audio::wav_f32(&samples, rate))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let (peak, rms) = badline_cli::audio::levels(&samples);
+            eprintln!(
+                "wav: {} ({} samples, peak {peak:.3}, rms {rms:.3})",
+                path.display(),
+                samples.len()
+            );
+        }
+    }
     for line in m.screen_text() {
         println!("{line}");
     }
@@ -308,7 +343,7 @@ fn bench_c64(cycles: u64, roms_dir: Option<&std::path::Path>) -> Result<(), Stri
     let secs = t.elapsed().as_secs_f64();
     let mhz = cycles as f64 / secs / 1e6;
     println!(
-        "{cycles} cycles in {secs:.3} s = {mhz:.1} MHz = {:.1}x PAL realtime (C64, stub SID)",
+        "{cycles} cycles in {secs:.3} s = {mhz:.1} MHz = {:.1}x PAL realtime (C64)",
         cycles as f64 / secs / PAL_CPU_HZ
     );
     if !m.screen_contains("READY.") {

@@ -724,6 +724,7 @@ dependencies = [
  "badline-cli",
  "badline-core",
  "sha2",
+ "ureq",
 ]
 
 [[package]]

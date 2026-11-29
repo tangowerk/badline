@@ -1,0 +1,411 @@
+//! `cargo xtask u64-oracle`: run a probe PRG on the Ultimate 64 (REST API) and on
+//! badline, wait for its done flag, and diff RAM ranges; optionally record the U64's
+//! UDP audio stream. The U64 is a black-box oracle only (SPEC "Decisions (M6 SID)"):
+//! its firmware/FPGA sources are never read, and data measured from its UltiSID stays
+//! local (`target/u64/`).
+//!
+//! Host from `BADLINE_U64_HOST`, optional `BADLINE_U64_PASSWORD` (X-Password header).
+//! Configuration changes are volatile: every run restores the flash config at the end;
+//! `save_to_flash` and `poweroff` are never used.
+
+use std::io::Read;
+use std::net::UdpSocket;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use badline_cli::testprogs as tp;
+use badline_core::c64::C64;
+use badline_core::machine::Machine;
+
+/// PAL audio stream rate (Fc × 16/9 × 15 / 77 / 32, from the U64 data-stream docs).
+pub const AUDIO_RATE: u32 = 47_983;
+const AUDIO_PORT: u16 = 11001;
+const AUDIO_GROUP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(239, 0, 1, 65);
+
+pub struct Client {
+    base: String,
+    password: Option<String>,
+}
+
+impl Client {
+    pub fn from_env() -> Result<Client, String> {
+        let host = std::env::var("BADLINE_U64_HOST")
+            .map_err(|_| "set BADLINE_U64_HOST to the Ultimate 64's address".to_string())?;
+        Ok(Client {
+            base: format!("http://{host}/v1"),
+            password: std::env::var("BADLINE_U64_PASSWORD").ok(),
+        })
+    }
+
+    pub fn host(&self) -> &str {
+        self.base
+            .trim_start_matches("http://")
+            .trim_end_matches("/v1")
+    }
+
+    fn auth<B>(&self, r: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        match &self.password {
+            Some(p) => r.header("X-Password", p),
+            None => r,
+        }
+    }
+
+    fn put(&self, path: &str) -> Result<(), String> {
+        self.auth(ureq::put(format!("{}/{path}", self.base)))
+            .send_empty()
+            .map_err(|e| format!("U64 PUT {path}: {e}"))?;
+        Ok(())
+    }
+
+    /// Reset, load and RUN a PRG (sent as the request body).
+    pub fn run_prg(&self, prg: &[u8]) -> Result<(), String> {
+        self.auth(ureq::post(format!("{}/runners:run_prg", self.base)))
+            .header("Content-Type", "application/octet-stream")
+            .send(prg)
+            .map_err(|e| format!("U64 run_prg: {e}"))?;
+        Ok(())
+    }
+
+    /// DMA write of up to 128 bytes.
+    pub fn write_mem(&self, addr: u16, data: &[u8]) -> Result<(), String> {
+        let hex: String = data.iter().map(|b| format!("{b:02X}")).collect();
+        self.put(&format!("machine:writemem?address={addr:04X}&data={hex}"))
+    }
+
+    pub fn read_mem(&self, addr: u16, len: usize) -> Result<Vec<u8>, String> {
+        if len == 0 || addr as usize + len > 0x10000 {
+            return Err(format!("bad range ${addr:04X}+{len}"));
+        }
+        let mut resp = self
+            .auth(ureq::get(format!(
+                "{}/machine:readmem?address={addr:04X}&length={len}",
+                self.base
+            )))
+            .call()
+            .map_err(|e| format!("U64 readmem: {e}"))?;
+        let mut out = Vec::with_capacity(len);
+        resp.body_mut()
+            .as_reader()
+            .read_to_end(&mut out)
+            .map_err(|e| e.to_string())?;
+        if out.len() != len {
+            return Err(format!("U64 readmem: got {} of {len} bytes", out.len()));
+        }
+        Ok(out)
+    }
+
+    /// Volatile config change: `category`, `item`, `value` (e.g. "UltiSID Configuration",
+    /// "UltiSID 1 Filter Curve", "6581").
+    pub fn set_config(&self, category: &str, item: &str, value: &str) -> Result<(), String> {
+        let enc = |s: &str| s.replace(' ', "%20");
+        self.put(&format!(
+            "configs/{}/{}?value={}",
+            enc(category),
+            enc(item),
+            enc(value)
+        ))
+    }
+
+    /// Back to the saved (flash) configuration.
+    pub fn restore_config(&self) -> Result<(), String> {
+        self.put("configs:load_from_flash")
+    }
+
+    /// Record `seconds` of the stereo audio stream (left/right i16 interleaved).
+    /// Lost packets are filled with silence and counted.
+    pub fn record_audio(&self, seconds: f64) -> Result<(Vec<i16>, u32), String> {
+        // Firmware 3.15a rejects unicast IPs ("Network Host Resolve Error"); multicast works.
+        let probe = UdpSocket::bind("0.0.0.0:0").map_err(|e| e.to_string())?;
+        probe
+            .connect((self.host(), 80))
+            .map_err(|e| e.to_string())?;
+        let std::net::IpAddr::V4(me) = probe.local_addr().map_err(|e| e.to_string())?.ip() else {
+            return Err("U64 audio: no IPv4 route".into());
+        };
+        let sock = UdpSocket::bind(("0.0.0.0", AUDIO_PORT)).map_err(|e| e.to_string())?;
+        sock.join_multicast_v4(&AUDIO_GROUP, &me)
+            .map_err(|e| e.to_string())?;
+        sock.set_read_timeout(Some(Duration::from_millis(500)))
+            .map_err(|e| e.to_string())?;
+        self.put(&format!(
+            "streams/audio:start?ip={AUDIO_GROUP}:{AUDIO_PORT}"
+        ))?;
+        let want = (seconds * AUDIO_RATE as f64) as usize * 2;
+        let mut samples = Vec::with_capacity(want);
+        let mut last: Option<u16> = None;
+        let mut lost = 0u32;
+        let mut buf = [0u8; 1024];
+        let deadline = Instant::now() + Duration::from_secs_f64(seconds + 5.0);
+        let result = loop {
+            if samples.len() >= want {
+                break Ok(());
+            }
+            if Instant::now() > deadline {
+                break Err("U64 audio: stream stalled".to_string());
+            }
+            let n = match sock.recv(&mut buf) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            if n != 770 {
+                continue;
+            }
+            let seq = u16::from_le_bytes([buf[0], buf[1]]);
+            if let Some(l) = last {
+                let gap = seq.wrapping_sub(l).wrapping_sub(1);
+                if gap > 0 && gap < 1000 {
+                    lost += gap as u32;
+                    samples.resize(samples.len() + gap as usize * 384, 0);
+                }
+            }
+            last = Some(seq);
+            samples.extend(
+                buf[2..770]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| i16::from_le_bytes(*c)),
+            );
+        };
+        let _ = self.put("streams/audio:stop");
+        result?;
+        samples.truncate(want);
+        Ok((samples, lost))
+    }
+}
+
+/// UltiSID settings that stand in for a 6581 until real chips arrive (SPEC M6).
+const PROFILES: &[(&str, &[(&str, &str)])] = &[
+    (
+        "6581",
+        &[
+            ("UltiSID 1 Filter Curve", "6581"),
+            ("UltiSID 1 Filter Resonance", "Low"),
+            ("UltiSID 1 Combined Waveforms", "6581"),
+        ],
+    ),
+    (
+        "6581alt",
+        &[
+            ("UltiSID 1 Filter Curve", "6581 Alt"),
+            ("UltiSID 1 Filter Resonance", "Low"),
+            ("UltiSID 1 Combined Waveforms", "6581"),
+        ],
+    ),
+    (
+        "6581hi",
+        &[
+            ("UltiSID 1 Filter Curve", "6581"),
+            ("UltiSID 1 Filter Resonance", "High"),
+            ("UltiSID 1 Combined Waveforms", "6581"),
+        ],
+    ),
+    (
+        "8580",
+        &[
+            ("UltiSID 1 Filter Curve", "8580 Lo"),
+            ("UltiSID 1 Filter Resonance", "Low"),
+            ("UltiSID 1 Combined Waveforms", "8580"),
+        ],
+    ),
+];
+
+pub struct Options {
+    pub prg: PathBuf,
+    /// RAM address and value the probe writes when it is done.
+    pub done: (u16, u8),
+    pub dumps: Vec<(u16, usize)>,
+    pub profile: Option<String>,
+    /// Seconds of audio to record after the start (0 = none).
+    pub audio: f64,
+    pub timeout: f64,
+    pub no_badline: bool,
+    pub out: PathBuf,
+}
+
+pub fn usage() -> &'static str {
+    "usage: cargo xtask u64-oracle <prg> [--done ADDR=VAL] [--dump ADDR:LEN]… \
+     [--profile 6581|6581alt|6581hi|8580] [--audio SECS] [--timeout SECS] [--no-badline] [--out DIR]"
+}
+
+fn parse_hex(s: &str) -> Result<u32, String> {
+    let t = s.trim_start_matches('$').trim_start_matches("0x");
+    u32::from_str_radix(t, 16).map_err(|e| format!("bad hex {s}: {e}"))
+}
+
+pub fn parse_args(args: &[String]) -> Result<Options, String> {
+    let mut o = Options {
+        prg: PathBuf::new(),
+        done: (0x02, 0xA5),
+        dumps: Vec::new(),
+        profile: Some("6581".into()),
+        audio: 0.0,
+        timeout: 30.0,
+        no_badline: false,
+        out: crate::root().join("target/u64"),
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{a} needs a value"))
+        };
+        match a.as_str() {
+            "--done" => {
+                let v = val()?;
+                let (addr, value) = v.split_once('=').ok_or("--done ADDR=VAL")?;
+                o.done = (parse_hex(addr)? as u16, parse_hex(value)? as u8);
+            }
+            "--dump" => {
+                let v = val()?;
+                let (addr, len) = v.split_once(':').ok_or("--dump ADDR:LEN")?;
+                let len = len.parse().map_err(|e| format!("bad length {len}: {e}"))?;
+                o.dumps.push((parse_hex(addr)? as u16, len));
+            }
+            "--profile" => {
+                let p = val()?;
+                o.profile = if p == "none" { None } else { Some(p) };
+            }
+            "--audio" => o.audio = val()?.parse().map_err(|e| format!("{e}"))?,
+            "--timeout" => o.timeout = val()?.parse().map_err(|e| format!("{e}"))?,
+            "--no-badline" => o.no_badline = true,
+            "--out" => o.out = PathBuf::from(val()?),
+            p if !p.starts_with("--") && o.prg.as_os_str().is_empty() => o.prg = PathBuf::from(p),
+            _ => return Err(usage().into()),
+        }
+    }
+    if o.prg.as_os_str().is_empty() {
+        return Err(usage().into());
+    }
+    if o.dumps.is_empty() {
+        o.dumps.push((0xC000, 0x1000));
+    }
+    Ok(o)
+}
+
+fn u64_side(o: &Options, prg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let u = Client::from_env()?;
+    if let Some(p) = &o.profile {
+        let (_, items) = PROFILES
+            .iter()
+            .find(|(n, _)| n == p)
+            .ok_or_else(|| format!("unknown profile {p}"))?;
+        for (item, value) in *items {
+            u.set_config("UltiSID Configuration", item, value)?;
+        }
+    }
+    let result = (|| {
+        // RAM survives the reset inside run_prg: clear a stale done flag first.
+        u.write_mem(o.done.0, &[!o.done.1])?;
+        u.run_prg(prg)?;
+        let audio = if o.audio > 0.0 {
+            Some(u.record_audio(o.audio)?)
+        } else {
+            None
+        };
+        let deadline = Instant::now() + Duration::from_secs_f64(o.timeout);
+        loop {
+            if u.read_mem(o.done.0, 1)?[0] == o.done.1 {
+                break;
+            }
+            if Instant::now() > deadline {
+                return Err(format!(
+                    "U64: done flag ${:04X}=${:02X} not seen",
+                    o.done.0, o.done.1
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let dumps = o
+            .dumps
+            .iter()
+            .map(|&(a, l)| u.read_mem(a, l))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((dumps, audio))
+    })();
+    let restore = u.restore_config();
+    let (dumps, audio) = result?;
+    restore?;
+    if let Some((samples, lost)) = audio {
+        let stem = o.prg.file_name().unwrap_or_default().to_string_lossy();
+        let path = o.out.join(format!("{stem}.u64.wav"));
+        std::fs::write(&path, badline_cli::audio::wav_i16(&samples, 2, AUDIO_RATE))
+            .map_err(|e| e.to_string())?;
+        println!(
+            "U64 audio: {:.1} s, {lost} packets lost → {}",
+            o.audio,
+            path.display()
+        );
+    }
+    Ok(dumps)
+}
+
+fn badline_side(o: &Options, prg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let roms = badline_cli::roms::load(&crate::root().join("roms"))?;
+    let mut m: C64 = tp::boot(roms)?;
+    m.load_prg(prg)?;
+    m.type_text_buffered("RUN\n", 1_000_000);
+    let limit = m.cpu.cycles + (o.timeout * 985_248.0) as u64;
+    while m.bus.peek(o.done.0) != o.done.1 {
+        if m.cpu.cycles >= limit {
+            return Err(format!(
+                "badline: done flag ${:04X}=${:02X} not seen",
+                o.done.0, o.done.1
+            ));
+        }
+        m.step();
+    }
+    Ok(o.dumps
+        .iter()
+        .map(|&(a, l)| {
+            (0..l)
+                .map(|i| m.bus.peek(a.wrapping_add(i as u16)))
+                .collect()
+        })
+        .collect())
+}
+
+pub fn run(o: &Options) -> Result<(), String> {
+    let prg = std::fs::read(&o.prg).map_err(|e| format!("{}: {e}", o.prg.display()))?;
+    std::fs::create_dir_all(&o.out).map_err(|e| e.to_string())?;
+    let stem = o.prg.file_name().unwrap_or_default().to_string_lossy();
+    let theirs = u64_side(o, &prg)?;
+    let ours = if o.no_badline {
+        None
+    } else {
+        Some(badline_side(o, &prg)?)
+    };
+    for (i, &(addr, len)) in o.dumps.iter().enumerate() {
+        std::fs::write(o.out.join(format!("{stem}.{addr:04x}.u64.bin")), &theirs[i])
+            .map_err(|e| e.to_string())?;
+        let Some(ours) = &ours else {
+            println!("${addr:04X}+{len}: saved");
+            continue;
+        };
+        std::fs::write(
+            o.out.join(format!("{stem}.{addr:04x}.badline.bin")),
+            &ours[i],
+        )
+        .map_err(|e| e.to_string())?;
+        let diffs: Vec<usize> = (0..len).filter(|&j| ours[i][j] != theirs[i][j]).collect();
+        if diffs.is_empty() {
+            println!("${addr:04X}+{len}: equal");
+            continue;
+        }
+        println!(
+            "${addr:04X}+{len}: {} bytes differ (badline/u64)",
+            diffs.len()
+        );
+        for &j in diffs.iter().take(24) {
+            println!(
+                "  ${:04X}: {:02X}/{:02X}",
+                addr as usize + j,
+                ours[i][j],
+                theirs[i][j]
+            );
+        }
+    }
+    println!("dumps in {}", o.out.display());
+    Ok(())
+}

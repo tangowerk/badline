@@ -1,6 +1,6 @@
 //! The C64 (PAL breadbin): 6510 + PLA memory map, color RAM and I/O dispatch.
 //!
-//! The SID is a placeholder until M6 (see [`stubs`]).
+//! SID: digital part in [`sid`] (M6a; filter bypassed until M6c).
 
 pub mod cia;
 pub mod input;
@@ -9,7 +9,7 @@ pub mod palette;
 pub mod pla;
 pub mod port;
 pub mod roms;
-pub mod stubs;
+pub mod sid;
 pub mod vic;
 
 use crate::cpu::{Bus, Cpu};
@@ -19,7 +19,7 @@ use input::{Input, Typer};
 use pla::{Lines, Map, Target};
 use port::CpuPort;
 pub use roms::Roms;
-use stubs::SidStub;
+use sid::Sid;
 use vic::{Vic, VicMem};
 
 /// PAL φ2 clock in Hz (17.734475 MHz / 18).
@@ -39,7 +39,7 @@ pub struct C64Bus {
     pub game: bool,
     pub exrom: bool,
     pub vic: Vic,
-    pub sid: SidStub,
+    pub sid: Sid,
     pub cia1: Cia,
     pub cia2: Cia,
     pub input: Input,
@@ -77,7 +77,7 @@ impl C64Bus {
             game: true,
             exrom: true,
             vic: Vic::new(),
-            sid: SidStub::default(),
+            sid: Sid::new(),
             cia1: Cia::new(CiaModel::Old),
             cia2: Cia::new(CiaModel::Old),
             input: Input::default(),
@@ -171,7 +171,7 @@ impl C64Bus {
         let reg = addr as u8;
         match (addr >> 8) & 0x0F {
             0x0..=0x3 => self.vic.peek(reg),
-            0x4..=0x7 => self.sid.read(reg),
+            0x4..=0x7 => self.sid.peek(reg, self.now),
             0x8..=0xB => (self.color[(addr & 0x3FF) as usize] & 0x0F) | (self.phi1_data & 0xF0),
             0xC => self.cia_port(1, reg).unwrap_or_else(|| self.cia1.peek(reg)),
             0xD => self.cia_port(2, reg).unwrap_or_else(|| self.cia2.peek(reg)),
@@ -188,7 +188,7 @@ impl C64Bus {
         }
         match (addr >> 8) & 0x0F {
             0x0..=0x3 => self.vic.write(reg, value),
-            0x4..=0x7 => self.sid.write(reg, value),
+            0x4..=0x7 => self.sid.write(reg, value, self.now),
             0x8..=0xB => self.color[(addr & 0x3FF) as usize] = value & 0x0F,
             0xC => self.cia1.write(reg, value),
             0xD => self.cia2.write(reg, value),
@@ -256,6 +256,9 @@ impl C64Bus {
     fn read_io(&mut self, addr: u16) -> u8 {
         if (0xD000..0xD400).contains(&addr) && self.map.read[0xD] == Target::Io {
             return self.vic.read(addr as u8);
+        }
+        if (0xD400..0xD800).contains(&addr) && self.map.read[0xD] == Target::Io {
+            return self.sid.read(addr as u8, self.now);
         }
         if (0xDC00..0xDE00).contains(&addr) && self.map.read[(addr >> 12) as usize] == Target::Io {
             let reg = addr as u8;
@@ -353,7 +356,7 @@ impl C64 {
         // The VIC-II has no reset input: it keeps running and keeps its registers.
         self.bus.cia1 = Cia::new(self.bus.cia1.model);
         self.bus.cia2 = Cia::new(self.bus.cia2.model);
-        self.bus.sid = SidStub::default();
+        self.bus.sid.reset();
     }
 
     #[inline]
@@ -384,6 +387,18 @@ impl C64 {
                 self.typer = None;
             }
         }
+    }
+
+    /// Start (rate > 0) or stop (0) collecting SID output samples at `rate` Hz.
+    pub fn set_audio_rate(&mut self, rate: u32) {
+        self.bus.sid.clock_to(self.cpu.cycles);
+        self.bus.sid.set_sample_rate(rate);
+    }
+
+    /// SID output samples (mono, -1..1) produced up to now; call regularly (per frame).
+    pub fn take_audio(&mut self) -> Vec<f32> {
+        self.bus.sid.clock_to(self.cpu.cycles);
+        self.bus.sid.take_samples()
     }
 
     /// Run `n` cycles.
