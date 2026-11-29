@@ -618,11 +618,11 @@ impl Vic {
         let slot = SPRITE_SLOT[c as usize];
         let n = (slot & 7) as usize;
         let dma = slot != NO_SPRITE && self.sp_dma & (1 << n) != 0;
-        if slot != NO_SPRITE && !dma {
-            // Without DMA the CPU has the bus in φ2; the sprite's data buffer latches
-            // its data bus (sbsprf24: first and third byte).
-            let shift = if slot & 8 != 0 { 0 } else { 16 };
-            self.sp_data[n] = (self.sp_data[n] & !(0xFF << shift)) | (mem.cpu_data as u32) << shift;
+        // Without DMA the CPU has the bus in φ2 and the sprite's data buffer latches its
+        // data bus instead (sbsprf24: first and third byte), at the same points.
+        let idle = slot != NO_SPRITE && !dma;
+        if idle && slot & 8 != 0 {
+            self.sp_data[n] = (self.sp_data[n] & !0xFF) | mem.cpu_data as u32;
         }
         if dma && slot & 8 != 0 {
             // The third byte completes the line's data: the sprite can start at an X
@@ -634,6 +634,8 @@ impl Vic {
         self.draw();
         if dma && slot & 8 == 0 {
             self.s_access(mem, n, 16);
+        } else if idle && slot & 8 == 0 {
+            self.sp_data[n] = (self.sp_data[n] & !0xFF_0000) | (mem.cpu_data as u32) << 16;
         }
         if self.bad_line && (15..=54).contains(&c) {
             let i = self.vmli as usize;
@@ -1080,8 +1082,10 @@ impl Vic {
                     // Display switched on in cycle 58: from X(58, 0) = $164 on.
                     (4, 8)
                 } else if gone & (1 << n) != 0 {
-                    // Display switched off in cycle 58: up to X(58, 0).
-                    (0, 4)
+                    // Display switched off in cycle 58: up to X(58, 0); sprite 0,
+                    // whose p-access runs in this cycle, only up to X = $161
+                    // (spritegap3, 6569 references and x64sc).
+                    (0, if n == 0 { 2 } else { 4 })
                 } else {
                     (0, 8)
                 };
@@ -1773,5 +1777,47 @@ mod tests {
         // is dropped with the display in cycle 58 (sbsprf24-164).
         assert_eq!(sprite3_lines(0x63), (61..82).collect::<Vec<_>>());
         assert_eq!(sprite3_lines(0x64), (60..81).collect::<Vec<_>>());
+    }
+
+    /// Last sprite X (sprite `n` at X, sprite `m` at X + 1, only row 20 set so they
+    /// overlap in the line after DMA end) that still collides.
+    fn last_colliding_x(n: usize, m: usize) -> u16 {
+        let mut mem = Mem::new();
+        mem.ram[0x07F8 + n] = 13;
+        mem.ram[0x07F8 + m] = 14;
+        mem.ram[0x0340 + 60] = 0x40;
+        mem.ram[0x0380 + 60] = 0x80;
+        let mut v = Vic::new();
+        v.write(0x11, 0x1B);
+        v.write(0x18, 0x14);
+        for k in 0..8 {
+            v.write(2 * k + 1, 0x80);
+        }
+        v.write(0x15, 1 << n | 1 << m);
+        let mut last = 0;
+        for x in 0x158u16..0x168 {
+            to(&mut v, &mem, 0xA2, 20);
+            v.write(2 * n as u8, x as u8);
+            v.write(2 * m as u8, (x + 1) as u8);
+            v.write(0x10, ((x >> 8) as u8) << n | (((x + 1) >> 8) as u8) << m);
+            to(&mut v, &mem, 0x90, 1);
+            v.read(0x1E);
+            to(&mut v, &mem, 0xA0, 1);
+            if v.read(0x1E) != 0 {
+                last = x;
+            }
+        }
+        last
+    }
+
+    #[test]
+    fn sprite_display_ends_in_cycle_58() {
+        // spritegap3 (6569): the row fetched in the line after DMA end still starts
+        // before X(58, 0) = $164 (collision pixel X + 1), sprite 0 (p-access in cycle
+        // 58) only up to X = $161.
+        assert_eq!(last_colliding_x(0, 1), 0x161);
+        assert_eq!(last_colliding_x(0, 5), 0x161);
+        assert_eq!(last_colliding_x(1, 2), 0x162);
+        assert_eq!(last_colliding_x(4, 7), 0x162);
     }
 }

@@ -203,6 +203,12 @@ pub fn run(o: &Options) -> Result<(), String> {
             println!("{name}: {} (badline/x64sc)", diffs.join(", "));
         }
     }
+    // Full RAM images for offline diffs (e.g. result tables a test logs to RAM).
+    std::fs::create_dir_all(&o.out).map_err(|e| e.to_string())?;
+    let stem = o.prg.file_name().unwrap_or_default().to_string_lossy();
+    for (side, ram) in [("badline", &ours.ram), ("x64sc", &vice.ram)] {
+        std::fs::write(o.out.join(format!("{stem}.{side}.ram")), ram).map_err(|e| e.to_string())?;
+    }
     match tp::compare(&ours.frame, &vice.frame) {
         None => println!("frame: equal"),
         Some(mm) => {

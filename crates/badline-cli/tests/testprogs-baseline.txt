@@ -120,8 +120,6 @@ VICII/spriteenable/spriteenable3.prg:screenshot+vicii-pal | vice-fails | 36 pixe
 VICII/spriteenable/spriteenable4.prg:screenshot+vicii-pal | vice-fails | 185 pixels differ, first at (246, 35)
 VICII/spriteenable/spriteenable5.prg:screenshot+vicii-pal | vice-fails | 36 pixels differ, first at (43, 36)
 VICII/spritefetchbug/test-136-2a.prg:screenshot+vicii-pal+vicii-old | vice-fails | 2395 pixels differ, first at (343, 40)
-VICII/spritegap/spritegap2.prg | fail | exit code $FF
-VICII/spritegap/spritegap3.prg | fail | exit code $FF
 VICII/spritesplit/ss-exp-unexp-hires.prg:screenshot+vicii-pal+vicii-old | vice-fails | 7392 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-exp-unexp-mc.prg:screenshot+vicii-pal+vicii-old | vice-fails | 12287 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-hires-color.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1067 pixels differ, first at (121, 16)
