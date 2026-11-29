@@ -255,6 +255,14 @@ impl Bus for C64Bus {
 impl C64Bus {
     #[inline]
     fn read_io(&mut self, addr: u16) -> u8 {
+        let t = self.map.read[(addr >> 12) as usize];
+        if t != Target::Io {
+            // Fast path: RAM/ROM (the port at $00/$01 lives in RAM's page).
+            if t == Target::Ram && addr > 1 {
+                return self.ram[addr as usize];
+            }
+            return self.peek(addr);
+        }
         if (0xD000..0xD400).contains(&addr) && self.map.read[0xD] == Target::Io {
             return self.vic.read(addr as u8);
         }
