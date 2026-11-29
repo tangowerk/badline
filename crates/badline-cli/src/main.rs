@@ -1,9 +1,8 @@
 //! `badline` – headless runner, benchmark and MCP server.
 
 mod mcp;
-mod roms;
-mod screenshot;
-mod util;
+
+use badline_cli::{roms, screenshot, util};
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -89,6 +88,37 @@ enum Cmd {
         #[arg(long)]
         roms: Option<PathBuf>,
     },
+    /// Run the VICE testprogs (`cargo xtask fetch` → testdata/testprogs) and report.
+    Testprogs {
+        /// Only tests whose id contains one of these substrings.
+        filter: Vec<String>,
+        /// testprogs checkout.
+        #[arg(long, default_value = "testdata/testprogs")]
+        root: PathBuf,
+        /// Baseline of expected failures (shown next to each result).
+        #[arg(
+            long,
+            default_value = "crates/badline-cli/tests/testprogs-baseline.txt"
+        )]
+        baseline: PathBuf,
+        /// Rewrite the baseline: failing tests become `fail` (existing tags and
+        /// reasons are kept), passing ones are removed. Only with no filter.
+        #[arg(long)]
+        update_baseline: bool,
+        /// Directory for screenshot diffs (ours | reference | difference).
+        #[arg(long, default_value = "target/testprogs")]
+        diff_dir: PathBuf,
+        /// Also list unsupported entries.
+        #[arg(long)]
+        unsupported: bool,
+        /// Print the screen of failing tests.
+        #[arg(short, long)]
+        verbose: bool,
+        #[arg(long)]
+        jobs: Option<usize>,
+        #[arg(long)]
+        roms: Option<PathBuf>,
+    },
     /// Serve the MCP endpoint (streamable HTTP).
     Mcp {
         #[arg(long, default_value = "127.0.0.1:6464")]
@@ -164,6 +194,27 @@ fn main() -> ExitCode {
                 bench(file.as_deref(), load, pc, cycles)
             }
         }
+        Cmd::Testprogs {
+            filter,
+            root,
+            baseline,
+            update_baseline,
+            diff_dir,
+            unsupported,
+            verbose,
+            jobs,
+            roms,
+        } => testprogs_cmd(&TestprogsArgs {
+            filter,
+            root,
+            baseline,
+            update_baseline,
+            diff_dir,
+            unsupported,
+            verbose,
+            jobs,
+            roms,
+        }),
         Cmd::Mcp { listen, roms } => mcp::serve(&listen, roms::resolve_dir(roms.as_deref())),
     };
     match result {
@@ -307,5 +358,124 @@ fn bench(
         "{done:.0} cycles in {secs:.3} s = {mhz:.1} MHz = {:.1}x PAL realtime (bare CPU)",
         done / secs / PAL_CPU_HZ
     );
+    Ok(())
+}
+
+struct TestprogsArgs {
+    filter: Vec<String>,
+    root: PathBuf,
+    baseline: PathBuf,
+    update_baseline: bool,
+    diff_dir: PathBuf,
+    unsupported: bool,
+    verbose: bool,
+    jobs: Option<usize>,
+    roms: Option<PathBuf>,
+}
+
+fn testprogs_cmd(a: &TestprogsArgs) -> Result<(), String> {
+    use badline_cli::testprogs::{self as tp, Tag};
+    use std::collections::BTreeMap;
+
+    if a.update_baseline && !a.filter.is_empty() {
+        return Err("--update-baseline needs the full suite (no filter)".into());
+    }
+    let entries = tp::load_list(&a.root)?;
+    let selected: Vec<_> = entries
+        .iter()
+        .filter(|e| a.filter.is_empty() || a.filter.iter().any(|f| e.id.contains(f.as_str())))
+        .collect();
+    let (runnable, skipped): (Vec<&tp::Entry>, Vec<&tp::Entry>) = selected
+        .into_iter()
+        .partition(|e| e.unsupported().is_none());
+    if a.unsupported {
+        let mut by_reason: BTreeMap<String, usize> = BTreeMap::new();
+        for e in &skipped {
+            let why = e.unsupported().unwrap();
+            println!("SKIP     {} ({why})", e.id);
+            *by_reason.entry(why).or_default() += 1;
+        }
+        println!("unsupported: {by_reason:?}");
+    }
+    let runnable: Vec<tp::Entry> = runnable.into_iter().cloned().collect();
+    let mut baseline = tp::Baseline::load(&a.baseline)?;
+    let booted = tp::boot(roms::load(&roms::resolve_dir(a.roms.as_deref()))?)?;
+    let workers = a
+        .jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let t = Instant::now();
+    eprintln!(
+        "running {} tests ({} unsupported) on {workers} threads…",
+        runnable.len(),
+        skipped.len()
+    );
+    let diff_dir = &a.diff_dir;
+    let base = &baseline;
+    let runs = tp::run_all(&booted, &a.root, &runnable, workers, |e, run| {
+        let known = base.entries.get(&e.id);
+        let mark = match (run.outcome.passed(), known) {
+            (true, Some(_)) => " [now passing]",
+            (false, None) => " [REGRESSION]",
+            (false, Some((Tag::ViceFails, _))) => " [vice-fails]",
+            _ => "",
+        };
+        if !run.outcome.passed() || known.is_some() || a.verbose {
+            println!(
+                "{:<8} {}{mark} {} [{:.1}M cycles]",
+                run.outcome.label(),
+                e.id,
+                tp::describe(run),
+                run.cycles as f64 / 1e6
+            );
+        }
+        if !run.outcome.passed() {
+            if let Some((ours, reference)) = &run.frames {
+                let name = e.id.replace(['/', ':', '+', '#'], "_");
+                let path = diff_dir.join(format!("{name}.png"));
+                let written = std::fs::create_dir_all(diff_dir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|_| tp::diff_png(ours, reference))
+                    .and_then(|png| std::fs::write(&path, png).map_err(|e| e.to_string()));
+                if let Err(err) = written {
+                    eprintln!("    diff png: {err}");
+                }
+            }
+            if a.verbose {
+                for line in run.screen.iter().filter(|l| !l.trim().is_empty()) {
+                    println!("    | {line}");
+                }
+            }
+        }
+    });
+    let pass = runs.iter().filter(|r| r.outcome.passed()).count();
+    let regressions = runnable
+        .iter()
+        .zip(&runs)
+        .filter(|(e, r)| !r.outcome.passed() && !baseline.entries.contains_key(&e.id))
+        .count();
+    println!(
+        "testprogs: {pass}/{} passed, {} failed ({regressions} not in baseline), {} unsupported, {:.1} s",
+        runs.len(),
+        runs.len() - pass,
+        skipped.len(),
+        t.elapsed().as_secs_f64()
+    );
+    if a.update_baseline {
+        let mut next = tp::Baseline::default();
+        for (e, r) in runnable.iter().zip(&runs) {
+            if !r.outcome.passed() {
+                let old = baseline.entries.remove(&e.id);
+                let entry = old.unwrap_or_else(|| (Tag::Fail, tp::describe(r).trim().to_string()));
+                next.entries.insert(e.id.clone(), entry);
+            }
+        }
+        std::fs::write(&a.baseline, next.render())
+            .map_err(|e| format!("{}: {e}", a.baseline.display()))?;
+        println!(
+            "baseline written: {} ({} entries)",
+            a.baseline.display(),
+            next.entries.len()
+        );
+    }
     Ok(())
 }

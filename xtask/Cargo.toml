@@ -6,4 +6,6 @@ license.workspace = true
 publish = false
 
 [dependencies]
+badline-core = { workspace = true }
+badline-cli = { path = "../crates/badline-cli" }
 sha2 = "0.10"

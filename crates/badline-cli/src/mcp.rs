@@ -13,7 +13,7 @@ use badline_core::machine::{BareMachine, Machine};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
 
-use crate::{roms, screenshot, util};
+use badline_cli::{roms, screenshot, util};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_RUN_CYCLES: u64 = 2_000_000_000;

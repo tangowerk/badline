@@ -158,6 +158,11 @@ impl C64Bus {
         }
     }
 
+    /// Side-effect-free read of the I/O area ($D000-$DFFF) regardless of banking.
+    pub fn io_peek(&self, addr: u16) -> u8 {
+        self.io_read(addr)
+    }
+
     fn io_read(&self, addr: u16) -> u8 {
         let reg = addr as u8;
         match (addr >> 8) & 0x0F {
