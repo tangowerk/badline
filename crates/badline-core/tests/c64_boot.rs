@@ -2,26 +2,10 @@
 //! Needs the original ROMs in `$BADLINE_ROMS` or `<repo>/roms` (see `badline roms fetch`);
 //! skipped otherwise.
 
-use std::path::PathBuf;
+mod common;
 
-use badline_core::c64::{C64, Roms};
-
-fn load_roms() -> Option<Roms> {
-    let dir = std::env::var_os("BADLINE_ROMS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../roms"));
-    let read = |names: &[&str]| names.iter().find_map(|n| std::fs::read(dir.join(n)).ok());
-    let basic = read(&["basic.901226-01.bin", "basic-901226-01.bin"]);
-    let kernal = read(&["kernal.901227-03.bin", "kernal-901227-03.bin"]);
-    let chargen = read(&["characters.901225-01.bin", "chargen-901225-01.bin"]);
-    match (basic, kernal, chargen) {
-        (Some(b), Some(k), Some(c)) => Some(Roms::new(&b, &k, &c).unwrap()),
-        _ => {
-            eprintln!("SKIPPED: C64 ROMs not found in {}", dir.display());
-            None
-        }
-    }
-}
+use badline_core::c64::C64;
+use common::load_roms;
 
 #[test]
 fn boots_to_ready_and_runs_basic() {

@@ -2,10 +2,10 @@
 
 A cycle-exact, modern C64 emulator written in Rust.
 
-> Status: **early development (milestone M2)** – the MOS 6510 CPU core and the C64
-> memory map are done; the stock KERNAL boots to BASIC `READY.` headless. VIC-II,
-> CIA and SID are still placeholders, so there is no video, sound or keyboard
-> matrix yet, and no graphical frontend.
+> Status: **early development (milestone M3)** – the MOS 6510 CPU, the C64 memory
+> map and both CIAs are done; the stock KERNAL boots to BASIC `READY.` headless and
+> passes Wolfgang Lorenz's complete test suite. VIC-II and SID are still
+> placeholders, so there is no video or sound yet, and no graphical frontend.
 
 ## Goals
 
@@ -32,8 +32,14 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
 - C64 memory map: 6510 I/O port ($00/$01), PLA banking for all 32
   LORAM/HIRAM/CHAREN/GAME/EXROM modes (incl. Ultimax), 4-bit color RAM, I/O
   mirrors, open bus.
-- ~170 MHz on a bare CPU, ~150 MHz as a C64 with stub I/O (≈150× PAL realtime)
-  on a modern desktop.
+- CIA 6526 (old) and 6526A/8521 (new), selectable: cycle-exact timers incl.
+  cascading, one-shot and PB6/PB7 output, ICR/IRQ/NMI timing, TOD clock with
+  alarm, serial shift register output; keyboard matrix, joysticks, RESTORE.
+- Passes all 307 programs of the
+  [Lorenz C64 Emulator Test Suite 2.15](https://sourceforge.net/p/vice-emu/code/HEAD/tree/testprogs/general/Lorenz-2.15/)
+  (CPU, CIA and CPU-port tests; old and new CIA variants).
+- ~170 MHz on a bare CPU, ~90 MHz as a C64 with real CIAs and stub VIC/SID
+  (≈90× PAL realtime) on a modern desktop.
 
 ## Build & test
 

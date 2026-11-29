@@ -6,6 +6,8 @@
 use std::path::PathBuf;
 
 use badline_core::c64::C64;
+use badline_core::c64::cia::CiaModel;
+use badline_core::c64::input::{JOY_DOWN, JOY_FIRE, JOY_LEFT, JOY_RIGHT, JOY_UP, Key, key_by_name};
 use badline_core::cpu::disasm;
 use badline_core::machine::{BareMachine, Machine};
 use serde_json::{Value, json};
@@ -165,9 +167,9 @@ impl State {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "badline M2: C64 (6510 + PLA memory map, stock ROMs; VIC/CIA/SID are stubs, \
-                no video yet) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
-                C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text. \
+                    "instructions": "badline M3: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, stock ROMs; \
+                VIC-II and SID are stubs, no video yet) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text; keys/joystick for direct input. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
             }
@@ -229,6 +231,14 @@ impl State {
                         if power_on {
                             self.m = Mach::C64(new_c64(&self.roms_dir)?);
                             out.push_str("C64 powered on\n");
+                        }
+                        match a.get("cia").and_then(Value::as_str) {
+                            None => {}
+                            Some("old") => self.m.c64()?.set_cia_model(CiaModel::Old),
+                            Some("new") => self.m.c64()?.set_cia_model(CiaModel::New),
+                            Some(c) => return Err(format!("unknown cia model: {c} (old or new)")),
+                        }
+                        if power_on {
                         } else {
                             self.m.c64()?.reset();
                             out.push_str("C64 reset (RAM kept)\n");
@@ -268,8 +278,19 @@ impl State {
                     .transpose()?
                     .unwrap_or(20_000_000);
                 let m = self.m.c64()?;
-                if !m.type_text(&text, max.min(MAX_RUN_CYCLES)) {
-                    return Err("keyboard buffer not consumed in time (is the program reading keys via the KERNAL?)".into());
+                let max = max.min(MAX_RUN_CYCLES);
+                match a.get("mode").and_then(Value::as_str).unwrap_or("matrix") {
+                    "matrix" => {
+                        if !m.type_text(&text, max) {
+                            return Err("typing did not finish within max_cycles".into());
+                        }
+                    }
+                    "buffer" => {
+                        if !m.type_text_buffered(&text, max) {
+                            return Err("keyboard buffer not consumed in time (is the program reading keys via the KERNAL?)".into());
+                        }
+                    }
+                    other => return Err(format!("unknown mode: {other} (matrix or buffer)")),
                 }
                 let settle = a
                     .get("settle_cycles")
@@ -292,7 +313,7 @@ impl State {
                         end.wrapping_sub(1)
                     ));
                     if flag("run") {
-                        if !m.type_text("RUN\n", 20_000_000) {
+                        if !m.type_text_buffered("RUN\n", 20_000_000) {
                             return Err("RUN not consumed – is BASIC at READY.?".into());
                         }
                         out.push_str("typed RUN\n");
@@ -307,6 +328,105 @@ impl State {
                 }
                 out.push_str(&util::regs_line(self.m.dynm().cpu()));
                 return Ok(out);
+            }
+            "keys" => {
+                let m = self.m.c64()?;
+                let names = |k: &str| -> Result<Vec<Key>, String> {
+                    a.get(k)
+                        .and_then(Value::as_array)
+                        .map(|v| {
+                            v.iter()
+                                .map(|n| {
+                                    let n = n.as_str().unwrap_or("");
+                                    key_by_name(n).ok_or_else(|| format!("unknown key: {n}"))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or(Ok(Vec::new()))
+                };
+                if flag("release_all") {
+                    m.bus.input.release_all();
+                    m.typer = None;
+                }
+                for k in names("release")? {
+                    m.bus.input.set_key(k, false);
+                }
+                for k in names("press")? {
+                    m.bus.input.set_key(k, true);
+                }
+                if let Some(r) = a.get("restore").and_then(Value::as_bool) {
+                    m.bus.input.restore = r;
+                }
+                let tap = names("tap")?;
+                if !tap.is_empty() {
+                    let hold = a
+                        .get("hold_cycles")
+                        .map(num)
+                        .transpose()?
+                        .unwrap_or(40_000)
+                        .min(MAX_RUN_CYCLES);
+                    for &k in &tap {
+                        m.bus.input.set_key(k, true);
+                    }
+                    m.run_cycles(hold);
+                    for &k in &tap {
+                        m.bus.input.set_key(k, false);
+                    }
+                    m.run_cycles(hold);
+                }
+                let held: Vec<String> = m
+                    .bus
+                    .input
+                    .matrix
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(col, &rows)| {
+                        (0..8)
+                            .filter(move |r| rows & (1 << r) != 0)
+                            .map(move |row| format!("{col}/{row}"))
+                    })
+                    .collect();
+                return Ok(format!(
+                    "held (col/row): [{}]{}\n{}",
+                    held.join(", "),
+                    if m.bus.input.restore { ", RESTORE" } else { "" },
+                    util::regs_line(&m.cpu)
+                ));
+            }
+            "joystick" => {
+                let m = self.m.c64()?;
+                let port = a.get("port").map(num).transpose()?.unwrap_or(2);
+                let mut bits = 0;
+                for (k, b) in [
+                    ("up", JOY_UP),
+                    ("down", JOY_DOWN),
+                    ("left", JOY_LEFT),
+                    ("right", JOY_RIGHT),
+                    ("fire", JOY_FIRE),
+                ] {
+                    if flag(k) {
+                        bits |= b;
+                    }
+                }
+                match port {
+                    1 => m.bus.input.joy1 = bits,
+                    2 => m.bus.input.joy2 = bits,
+                    p => return Err(format!("joystick port must be 1 or 2, got {p}")),
+                }
+                if let Some(c) = a.get("cycles").map(num).transpose()? {
+                    m.run_cycles(c.min(MAX_RUN_CYCLES));
+                    if flag("release") {
+                        if port == 1 {
+                            m.bus.input.joy1 = 0;
+                        } else {
+                            m.bus.input.joy2 = 0;
+                        }
+                    }
+                }
+                return Ok(format!(
+                    "joy1=${:02X} joy2=${:02X} (bits: up=1 down=2 left=4 right=8 fire=16)",
+                    m.bus.input.joy1, m.bus.input.joy2
+                ));
             }
             "read_memory" => {
                 let addr = addr_arg(a, "address")?;
@@ -494,13 +614,17 @@ fn tool_list() -> Value {
         json!({"type": ["string", "integer"], "description": "Address: $C000, 0xC000 or decimal"});
     json!([
         {"name":"machine_reset","description":"Reset or switch the machine (breakpoints are kept). machine: 'c64' (default if ROMs present) or 'bare'. C64: reset button (RAM kept), power_on=true for a cold start, boot=true runs to READY. and returns the screen. Bare: CPU registers cleared, PC=$0000; clear_memory; hardware_reset runs the 7-cycle reset sequence via $FFFC.",
-         "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
+         "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
         {"name":"load_file","description":"Load a binary or .prg from the local filesystem. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). Optionally set PC.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"}},"required":["path"]}},
         {"name":"screen_text","description":"C64: the 40x25 text screen as ASCII (screen codes decoded, reverse video ignored).",
          "inputSchema":{"type":"object","properties":{}}},
-        {"name":"type_text","description":"C64: type text via the KERNAL keyboard buffer ('\\n' or a newline = RETURN), run until consumed plus settle_cycles (default 200000), return the screen.",
-         "inputSchema":{"type":"object","properties":{"text":{"type":"string"},"max_cycles":{"type":["string","integer"]},"settle_cycles":{"type":["string","integer"]}},"required":["text"]}},
+        {"name":"type_text","description":"C64: type text ('\\n' or a newline = RETURN; letters of either case type the unshifted key), run until done plus settle_cycles (default 200000), return the screen. mode 'matrix' (default) presses keys in the keyboard matrix (~80k cycles per key, works with any program scanning the keyboard); 'buffer' fills the KERNAL keyboard buffer directly (fast, KERNAL input only).",
+         "inputSchema":{"type":"object","properties":{"text":{"type":"string"},"mode":{"type":"string","enum":["matrix","buffer"]},"max_cycles":{"type":["string","integer"]},"settle_cycles":{"type":["string","integer"]}},"required":["text"]}},
+        {"name":"keys","description":"C64 keyboard matrix: press/release keys (held until released), or tap (press, run hold_cycles (default 40000), release, run hold_cycles again). Names: A-Z, 0-9, + - . : @ , * ; = /, RETURN, SPACE, DEL, HOME, LSHIFT, RSHIFT, CTRL, CBM, RUNSTOP, F1 F3 F5 F7, CRSR_DOWN, CRSR_RIGHT, POUND, UP_ARROW, LEFT_ARROW. restore=true/false holds RESTORE (NMI). Returns held keys.",
+         "inputSchema":{"type":"object","properties":{"press":{"type":"array","items":{"type":"string"}},"release":{"type":"array","items":{"type":"string"}},"tap":{"type":"array","items":{"type":"string"}},"hold_cycles":{"type":["string","integer"]},"release_all":{"type":"boolean"},"restore":{"type":"boolean"}}}},
+        {"name":"joystick","description":"C64 joystick state for port 1 or 2 (default 2); directions not given are released. Optionally run `cycles`, then release=true lets go.",
+         "inputSchema":{"type":"object","properties":{"port":{"type":"integer","enum":[1,2]},"up":{"type":"boolean"},"down":{"type":"boolean"},"left":{"type":"boolean"},"right":{"type":"boolean"},"fire":{"type":"boolean"},"cycles":{"type":["string","integer"]},"release":{"type":"boolean"}}}},
         {"name":"write_memory","description":"Write bytes (hex string, e.g. 'A9 01 8D 00 04') through the CPU view (C64: RAM under ROMs, I/O registers when banked in).",
          "inputSchema":{"type":"object","properties":{"address":addr,"hex":{"type":"string"}},"required":["address","hex"]}},
         {"name":"read_memory","description":"Hex dump of memory (VICE monitor style), up to 4096 bytes. view: 'cpu' (default, current banking incl. ROM/I/O) or 'ram' (C64: underlying RAM).",

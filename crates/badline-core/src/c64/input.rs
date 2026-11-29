@@ -1,0 +1,290 @@
+//! Keyboard matrix, joysticks and scripted typing through the matrix.
+//!
+//! The matrix is 8 columns (CIA1 port A, driven low to select) × 8 rows (CIA1 port B,
+//! read back). RESTORE is not part of the matrix; it pulls the NMI line directly.
+
+use std::collections::VecDeque;
+
+/// A matrix key as (column = PA bit, row = PB bit).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+    pub col: u8,
+    pub row: u8,
+}
+
+const fn k(col: u8, row: u8) -> Key {
+    Key { col, row }
+}
+
+pub const LSHIFT: Key = k(1, 7);
+pub const RSHIFT: Key = k(6, 4);
+pub const RETURN: Key = k(0, 1);
+
+/// Key names → matrix positions (`[PA column][PB row]` of the C64 keyboard).
+const NAMES: &[(&str, Key)] = &[
+    ("DEL", k(0, 0)),
+    ("RETURN", k(0, 1)),
+    ("CRSR_RIGHT", k(0, 2)),
+    ("F7", k(0, 3)),
+    ("F1", k(0, 4)),
+    ("F3", k(0, 5)),
+    ("F5", k(0, 6)),
+    ("CRSR_DOWN", k(0, 7)),
+    ("3", k(1, 0)),
+    ("W", k(1, 1)),
+    ("A", k(1, 2)),
+    ("4", k(1, 3)),
+    ("Z", k(1, 4)),
+    ("S", k(1, 5)),
+    ("E", k(1, 6)),
+    ("LSHIFT", k(1, 7)),
+    ("5", k(2, 0)),
+    ("R", k(2, 1)),
+    ("D", k(2, 2)),
+    ("6", k(2, 3)),
+    ("C", k(2, 4)),
+    ("F", k(2, 5)),
+    ("T", k(2, 6)),
+    ("X", k(2, 7)),
+    ("7", k(3, 0)),
+    ("Y", k(3, 1)),
+    ("G", k(3, 2)),
+    ("8", k(3, 3)),
+    ("B", k(3, 4)),
+    ("H", k(3, 5)),
+    ("U", k(3, 6)),
+    ("V", k(3, 7)),
+    ("9", k(4, 0)),
+    ("I", k(4, 1)),
+    ("J", k(4, 2)),
+    ("0", k(4, 3)),
+    ("M", k(4, 4)),
+    ("K", k(4, 5)),
+    ("O", k(4, 6)),
+    ("N", k(4, 7)),
+    ("+", k(5, 0)),
+    ("P", k(5, 1)),
+    ("L", k(5, 2)),
+    ("-", k(5, 3)),
+    (".", k(5, 4)),
+    (":", k(5, 5)),
+    ("@", k(5, 6)),
+    (",", k(5, 7)),
+    ("POUND", k(6, 0)),
+    ("*", k(6, 1)),
+    (";", k(6, 2)),
+    ("HOME", k(6, 3)),
+    ("RSHIFT", k(6, 4)),
+    ("=", k(6, 5)),
+    ("UP_ARROW", k(6, 6)),
+    ("/", k(6, 7)),
+    ("1", k(7, 0)),
+    ("LEFT_ARROW", k(7, 1)),
+    ("CTRL", k(7, 2)),
+    ("2", k(7, 3)),
+    ("SPACE", k(7, 4)),
+    ("CBM", k(7, 5)),
+    ("Q", k(7, 6)),
+    ("RUNSTOP", k(7, 7)),
+];
+
+/// Look up a key by name (case-insensitive; single characters as on the keycap).
+pub fn key_by_name(name: &str) -> Option<Key> {
+    let up = name.to_ascii_uppercase();
+    let alias = match up.as_str() {
+        "ENTER" => "RETURN",
+        "STOP" | "RUN/STOP" => "RUNSTOP",
+        "C=" | "COMMODORE" => "CBM",
+        "SHIFT" => "LSHIFT",
+        "BACKSPACE" | "INST/DEL" => "DEL",
+        "CLR/HOME" => "HOME",
+        "" => return None,
+        s => s,
+    };
+    NAMES.iter().find(|(n, _)| *n == alias).map(|(_, k)| *k)
+}
+
+/// Keys needed to type an ASCII character on an unshifted (uppercase/graphics)
+/// keyboard: letters of either case map to the unshifted letter key.
+pub fn keys_for_char(c: char) -> Option<Vec<Key>> {
+    let shifted = |base: &str| Some(vec![LSHIFT, key_by_name(base)?]);
+    match c {
+        '\n' | '\r' => Some(vec![RETURN]),
+        ' ' => Some(vec![key_by_name("SPACE")?]),
+        'a'..='z' | 'A'..='Z' | '0'..='9' => {
+            Some(vec![key_by_name(&c.to_ascii_uppercase().to_string())?])
+        }
+        '+' | '-' | '.' | ':' | '@' | ',' | '*' | ';' | '=' | '/' => {
+            Some(vec![key_by_name(&c.to_string())?])
+        }
+        '£' => Some(vec![key_by_name("POUND")?]),
+        '^' => Some(vec![key_by_name("UP_ARROW")?]),
+        '!' => shifted("1"),
+        '"' => shifted("2"),
+        '#' => shifted("3"),
+        '$' => shifted("4"),
+        '%' => shifted("5"),
+        '&' => shifted("6"),
+        '\'' => shifted("7"),
+        '(' => shifted("8"),
+        ')' => shifted("9"),
+        '[' => shifted(":"),
+        ']' => shifted(";"),
+        '<' => shifted(","),
+        '>' => shifted("."),
+        '?' => shifted("/"),
+        _ => None,
+    }
+}
+
+/// Joystick bits (active high here; the port sees them inverted).
+pub const JOY_UP: u8 = 0x01;
+pub const JOY_DOWN: u8 = 0x02;
+pub const JOY_LEFT: u8 = 0x04;
+pub const JOY_RIGHT: u8 = 0x08;
+pub const JOY_FIRE: u8 = 0x10;
+
+/// Input state as seen by CIA1.
+#[derive(Clone, Debug, Default)]
+pub struct Input {
+    /// `matrix[col]` = bit mask of pressed rows.
+    pub matrix: [u8; 8],
+    /// Joystick in port 1 (CIA1 port B) and port 2 (CIA1 port A).
+    pub joy1: u8,
+    pub joy2: u8,
+    pub restore: bool,
+}
+
+impl Input {
+    pub fn set_key(&mut self, key: Key, down: bool) {
+        let bit = 1 << key.row;
+        if down {
+            self.matrix[key.col as usize] |= bit;
+        } else {
+            self.matrix[key.col as usize] &= !bit;
+        }
+    }
+
+    pub fn release_all(&mut self) {
+        self.matrix = [0; 8];
+    }
+
+    /// Resolve CIA1 port pin levels from the chip's driven levels `pa`, `pb`.
+    /// Pressed keys connect a column and a row line (wired-AND, one level deep;
+    /// no ghosting through multiple keys yet).
+    pub fn cia1_pins(&self, pa: u8, pb: u8) -> (u8, u8) {
+        let pa_drv = pa & !(self.joy2 & 0x1F);
+        let pb_drv = pb & !(self.joy1 & 0x1F);
+        let mut pa_pins = pa_drv;
+        let mut pb_pins = pb_drv;
+        for (col, &rows) in self.matrix.iter().enumerate() {
+            if rows == 0 {
+                continue;
+            }
+            if pa_drv & (1 << col) == 0 {
+                pb_pins &= !rows;
+            }
+            if rows & !pb_drv != 0 {
+                pa_pins &= !(1 << col);
+            }
+        }
+        (pa_pins, pb_pins)
+    }
+}
+
+/// Scripted typing: chords pressed for `hold` cycles, then released for `gap` cycles.
+#[derive(Clone, Debug)]
+pub struct Typer {
+    queue: VecDeque<Vec<Key>>,
+    current: Option<Vec<Key>>,
+    wait: u32,
+    pub hold: u32,
+    pub gap: u32,
+}
+
+/// Default timing: the KERNAL scans the keyboard every 1/60 s (~16.4k PAL cycles);
+/// hold and release each for more than two scans.
+pub const TYPE_HOLD: u32 = 40_000;
+pub const TYPE_GAP: u32 = 40_000;
+
+impl Typer {
+    pub fn new(chords: impl IntoIterator<Item = Vec<Key>>) -> Self {
+        Typer {
+            queue: chords.into_iter().collect(),
+            current: None,
+            wait: 0,
+            hold: TYPE_HOLD,
+            gap: TYPE_GAP,
+        }
+    }
+
+    /// Queue more chords behind the current ones.
+    pub fn extend(&mut self, chords: impl IntoIterator<Item = Vec<Key>>) {
+        self.queue.extend(chords);
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.queue.is_empty() && self.current.is_none() && self.wait == 0
+    }
+
+    /// Advance one cycle, pressing/releasing keys in `input`.
+    #[inline]
+    pub fn tick(&mut self, input: &mut Input) {
+        if self.wait > 0 {
+            self.wait -= 1;
+            return;
+        }
+        if let Some(chord) = self.current.take() {
+            for key in chord {
+                input.set_key(key, false);
+            }
+            self.wait = self.gap;
+        } else if let Some(chord) = self.queue.pop_front() {
+            for &key in &chord {
+                input.set_key(key, true);
+            }
+            self.current = Some(chord);
+            self.wait = self.hold;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_cover_full_matrix() {
+        let mut seen = [0u8; 8];
+        for (_, k) in NAMES {
+            seen[k.col as usize] |= 1 << k.row;
+        }
+        assert_eq!(seen, [0xFF; 8]);
+    }
+
+    #[test]
+    fn column_select_reads_row() {
+        let mut i = Input::default();
+        i.set_key(key_by_name("A").unwrap(), true); // col 1, row 2
+        assert_eq!(i.cia1_pins(0xFD, 0xFF).1, 0xFB);
+        assert_eq!(i.cia1_pins(0xFE, 0xFF).1, 0xFF);
+        // Reverse scan: drive rows, read columns.
+        assert_eq!(i.cia1_pins(0xFF, 0xFB).0, 0xFD);
+    }
+
+    #[test]
+    fn joystick_pulls_lines_low() {
+        let i = Input {
+            joy2: JOY_FIRE | JOY_UP,
+            ..Input::default()
+        };
+        assert_eq!(i.cia1_pins(0xFF, 0xFF), (0xEE, 0xFF));
+    }
+
+    #[test]
+    fn shifted_chars() {
+        assert_eq!(keys_for_char('"').unwrap(), vec![LSHIFT, k(7, 3)]);
+        assert_eq!(keys_for_char('r').unwrap(), vec![k(2, 1)]);
+        assert!(keys_for_char('~').is_none());
+    }
+}

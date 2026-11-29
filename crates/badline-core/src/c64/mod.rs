@@ -1,7 +1,9 @@
 //! The C64 (PAL breadbin): 6510 + PLA memory map, color RAM and I/O dispatch.
 //!
-//! I/O chips are placeholders until their milestones (see [`stubs`]).
+//! VIC-II and SID are placeholders until their milestones (see [`stubs`]).
 
+pub mod cia;
+pub mod input;
 pub mod kernal;
 pub mod pla;
 pub mod port;
@@ -10,12 +12,20 @@ pub mod stubs;
 
 use crate::cpu::{Bus, Cpu};
 use crate::machine::Machine;
+use cia::{Cia, CiaModel};
+use input::{Input, Typer};
 use pla::{Lines, Map, Target};
 use port::CpuPort;
 pub use roms::Roms;
-use stubs::{CiaStub, SidStub, VicStub};
+use stubs::{SidStub, VicStub};
+
+/// PAL φ2 clock in Hz (17.734475 MHz / 18).
+pub const PAL_CLOCK_HZ: u32 = 985_248;
+/// Power-line frequency feeding the CIA TOD pins on PAL machines.
+pub const PAL_TOD_HZ: u32 = 50;
 
 /// Everything on the CPU's side of the bus.
+#[derive(Clone)]
 pub struct C64Bus {
     pub ram: Box<[u8; 0x10000]>,
     /// 1K × 4 bit color RAM (upper nibble unused, stored as 0).
@@ -27,8 +37,12 @@ pub struct C64Bus {
     pub exrom: bool,
     pub vic: VicStub,
     pub sid: SidStub,
-    pub cia1: CiaStub,
-    pub cia2: CiaStub,
+    pub cia1: Cia,
+    pub cia2: Cia,
+    pub input: Input,
+    /// Last value written to $D7FF (VICE debug-cartridge exit code used by test
+    /// programs: $00 = pass, $FF = fail).
+    pub exit_code: Option<u8>,
     /// Value left on the data bus by the VIC's φ1 fetch; seen on reads of unmapped
     /// addresses (open bus) and in the upper nibble of color RAM reads.
     /// Constant until the VIC-II exists (M4).
@@ -59,8 +73,10 @@ impl C64Bus {
             exrom: true,
             vic: VicStub::new(),
             sid: SidStub::default(),
-            cia1: CiaStub::default(),
-            cia2: CiaStub::default(),
+            cia1: Cia::new(CiaModel::Old),
+            cia2: Cia::new(CiaModel::Old),
+            input: Input::default(),
+            exit_code: None,
             phi1_data: 0xFF,
             now: 0,
             map: pla::decode(Lines::from_mode(31)),
@@ -100,6 +116,34 @@ impl C64Bus {
         }
     }
 
+    /// CIA1 port pins: chip outputs combined with keyboard matrix and joysticks.
+    pub fn cia1_pins(&self) -> (u8, u8) {
+        self.input.cia1_pins(self.cia1.pa_out(), self.cia1.pb_out())
+    }
+
+    /// CIA2 port A pins: bits 3-5 drive ATN/CLK/DATA through inverters; bits 6/7
+    /// read CLK/DATA back. No serial devices yet, so only the C64 pulls the lines.
+    pub fn cia2_pa_pins(&self) -> u8 {
+        let out = self.cia2.pa_out();
+        let mut pins = out;
+        if out & 0x10 != 0 {
+            pins &= !0x40;
+        }
+        if out & 0x20 != 0 {
+            pins &= !0x80;
+        }
+        pins
+    }
+
+    fn cia_port(&self, cia: u8, reg: u8) -> Option<u8> {
+        match (cia, reg & 0x0F) {
+            (1, 0) => Some(self.cia1_pins().0),
+            (1, 1) => Some(self.cia1_pins().1),
+            (2, 0) => Some(self.cia2_pa_pins()),
+            _ => None,
+        }
+    }
+
     fn read_target(&self, t: Target, addr: u16) -> u8 {
         match t {
             Target::Ram => self.ram[addr as usize],
@@ -118,8 +162,8 @@ impl C64Bus {
             0x0..=0x3 => self.vic.read(reg),
             0x4..=0x7 => self.sid.read(reg),
             0x8..=0xB => (self.color[(addr & 0x3FF) as usize] & 0x0F) | (self.phi1_data & 0xF0),
-            0xC => self.cia1.read(reg),
-            0xD => self.cia2.read(reg),
+            0xC => self.cia_port(1, reg).unwrap_or_else(|| self.cia1.peek(reg)),
+            0xD => self.cia_port(2, reg).unwrap_or_else(|| self.cia2.peek(reg)),
             // I/O1, I/O2: cartridge area, open bus without a cartridge.
             _ => self.phi1_data,
         }
@@ -127,6 +171,10 @@ impl C64Bus {
 
     fn io_write(&mut self, addr: u16, value: u8) {
         let reg = addr as u8;
+        if addr == 0xD7FF {
+            // Last SID mirror byte; VICE's debug cartridge listens here.
+            self.exit_code = Some(value);
+        }
         match (addr >> 8) & 0x0F {
             0x0..=0x3 => self.vic.write(reg, value),
             0x4..=0x7 => self.sid.write(reg, value),
@@ -139,13 +187,25 @@ impl C64Bus {
 
     /// VIC bank base address (CIA2 PA0/PA1, inverted).
     pub fn vic_bank(&self) -> u16 {
-        ((!self.cia2.port_a() & 3) as u16) << 14
+        ((!self.cia2.pa_out() & 3) as u16) << 14
     }
 }
 
 impl Bus for C64Bus {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
+        if (0xDC00..0xDE00).contains(&addr) && self.map.read[(addr >> 12) as usize] == Target::Io {
+            let reg = addr as u8;
+            let cia = if addr < 0xDD00 { 1 } else { 2 };
+            if let Some(v) = self.cia_port(cia, reg) {
+                return v;
+            }
+            return if cia == 1 {
+                self.cia1.read(reg)
+            } else {
+                self.cia2.read(reg)
+            };
+        }
         self.peek(addr)
     }
 
@@ -173,10 +233,15 @@ impl Bus for C64Bus {
 }
 
 /// A complete C64.
+#[derive(Clone)]
 pub struct C64 {
     pub cpu: Cpu,
     pub bus: C64Bus,
     pub breakpoints: Vec<u16>,
+    /// Scripted typing through the keyboard matrix (see [`C64::type_keys`]).
+    pub typer: Option<Typer>,
+    /// TOD pulse phase accumulator (PAL_TOD_HZ per PAL_CLOCK_HZ).
+    tod_phase: u32,
 }
 
 impl C64 {
@@ -186,7 +251,15 @@ impl C64 {
             cpu: Cpu::new(),
             bus: C64Bus::new(roms),
             breakpoints: Vec::new(),
+            typer: None,
+            tod_phase: 0,
         }
+    }
+
+    /// Select the CIA revision of both chips (their register state is kept).
+    pub fn set_cia_model(&mut self, model: CiaModel) {
+        self.bus.cia1.model = model;
+        self.bus.cia2.model = model;
     }
 
     /// Reset button: CPU and port are reset, RAM is kept.
@@ -195,16 +268,31 @@ impl C64 {
         self.bus.port = CpuPort::new();
         self.bus.update_map();
         self.bus.vic = VicStub::new();
-        self.bus.cia1 = CiaStub::default();
-        self.bus.cia2 = CiaStub::default();
+        self.bus.cia1 = Cia::new(self.bus.cia1.model);
+        self.bus.cia2 = Cia::new(self.bus.cia2.model);
         self.bus.sid = SidStub::default();
     }
 
     #[inline]
     pub fn tick(&mut self) {
         self.bus.now = self.cpu.cycles;
-        self.cpu.irq = self.bus.vic.irq();
+        self.cpu.irq = self.bus.vic.irq() || self.bus.cia1.irq;
+        self.cpu.nmi = self.bus.cia2.irq || self.bus.input.restore;
         self.cpu.tick(&mut self.bus);
+        self.bus.cia1.tick();
+        self.bus.cia2.tick();
+        self.tod_phase += PAL_TOD_HZ;
+        if self.tod_phase >= PAL_CLOCK_HZ {
+            self.tod_phase -= PAL_CLOCK_HZ;
+            self.bus.cia1.tod_pulse();
+            self.bus.cia2.tod_pulse();
+        }
+        if let Some(t) = &mut self.typer {
+            t.tick(&mut self.bus.input);
+            if t.is_done() {
+                self.typer = None;
+            }
+        }
         self.bus.vic.tick();
     }
 
@@ -308,7 +396,7 @@ mod tests {
         m.poke(0xD3E0, 0x03); // VIC mirror of $D020
         assert_eq!(m.peek(0xD020), 0xF3);
         m.poke(0xDCF3, 0x7F); // CIA1 mirror of $DC03
-        assert_eq!(m.bus.cia1.regs[3], 0x7F);
+        assert_eq!(m.bus.cia1.ddrb, 0x7F);
     }
 
     #[test]

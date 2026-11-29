@@ -225,7 +225,7 @@ fn bench_c64(cycles: u64, roms_dir: Option<&std::path::Path>) -> Result<(), Stri
     let secs = t.elapsed().as_secs_f64();
     let mhz = cycles as f64 / secs / 1e6;
     println!(
-        "{cycles} cycles in {secs:.3} s = {mhz:.1} MHz = {:.1}x PAL realtime (C64, stub I/O)",
+        "{cycles} cycles in {secs:.3} s = {mhz:.1} MHz = {:.1}x PAL realtime (C64, stub VIC/SID)",
         cycles as f64 / secs / PAL_CPU_HZ
     );
     if !m.screen_contains("READY.") {
