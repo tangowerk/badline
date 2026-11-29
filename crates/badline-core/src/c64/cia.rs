@@ -260,8 +260,33 @@ pub struct Cia {
     pub imr: u8,
     /// IRQ output, `true` = asserted (pin low).
     pub irq: bool,
+    /// IRQ assertion due in the next tick.
     irq_next: bool,
+    /// ICR bit 7 as read. Mostly follows the pin, but an ICR read releases the pin
+    /// at once while bit 7 is only cleared a cycle later, and the new CIA sets it
+    /// before the pin when a flag is raised in a read cycle.
+    ir: bool,
+    /// Delayed read-clear: what a read in this / the previous cycle clears in the
+    /// tick after the next cycle's access (bit 7 = `ir`). New CIA: flags and bit 7
+    /// (dd0dtest 18: both back-to-back reads of `inc $dd0d,x` return $81); old CIA:
+    /// bit 7 only, flags clear at once (dd0dtest 0D/19: the second read sees $80).
+    clr_read: u8,
+    clr_due: u8,
+    /// Old CIA: an ICR read in the cycle the pin would go low cancels the pin, but
+    /// bit 7 is still set in that tick (dd0dtest 0C: the second read of
+    /// `inc $dd0d,x` returns $81 without an NMI).
+    ir_next: bool,
     imr_trigger: bool,
+    /// ICR was read in this cycle (old 6526 timer B flag loss, see `tick`).
+    icr_read: bool,
+    /// IMR written in clear mode (bit 7 = 0) in this cycle: on the old CIA, flags
+    /// raised in this tick set no IRQ, even if their mask bit stays set (dd0dtest
+    /// 11: `inc $dd0d,x` writes $00 in the underflow cycle – no NMI, no bit 7; a
+    /// set-mode $81 write there does trigger, cia-icr-test2-oneshot).
+    imr_clear_write: bool,
+    /// Any of the ICR pipeline fields above is set: `tick` has work beyond the
+    /// timers (keeps the common idle tick to one check).
+    pend: bool,
     /// CNT pin level (pulled high; driven by the shift register in output mode).
     pub cnt: bool,
     serial: Serial,
@@ -290,7 +315,14 @@ impl Cia {
             imr: 0,
             irq: false,
             irq_next: false,
+            ir: false,
+            clr_read: 0,
+            clr_due: 0,
+            ir_next: false,
             imr_trigger: false,
+            icr_read: false,
+            imr_clear_write: false,
+            pend: false,
             cnt: true,
             serial: Serial::default(),
         }
@@ -314,11 +346,26 @@ impl Cia {
     }
 
     fn raise(&mut self, flags: u8) {
+        self.raise_late(flags, false);
+    }
+
+    /// `late`: delay the IRQ output by one tick on the new CIA as well.
+    fn raise_late(&mut self, flags: u8, late: bool) {
         self.icr |= flags;
-        if self.icr & self.imr != 0 && !self.irq {
-            match self.model {
-                CiaModel::Old => self.irq_next = true,
-                CiaModel::New => self.irq = true,
+        // Only the newly raised flags trigger (an IMR write passes 0 and re-checks
+        // all): flags seen by a read stay in the ICR for one more cycle.
+        let hit = if flags == 0 { self.icr } else { flags };
+        if hit & self.imr != 0 && !self.irq {
+            if self.model == CiaModel::Old {
+                self.irq_next = true;
+                self.pend = true;
+            } else if late {
+                self.irq_next = true;
+                self.pend = true;
+                self.ir = true;
+            } else {
+                self.irq = true;
+                self.ir = true;
             }
         }
     }
@@ -362,9 +409,8 @@ impl Cia {
 
     /// Advance one φ2 cycle.
     pub fn tick(&mut self) {
-        if self.irq_next {
-            self.irq_next = false;
-            self.irq = true;
+        if self.pend {
+            self.icr_pipeline();
         }
 
         let ta_in = self.ta.cr & CR_START != 0 && self.ta.cr & 0x20 == 0;
@@ -387,14 +433,63 @@ impl Cia {
             flags |= ICR_SP;
         }
         if tb_uf {
-            flags |= ICR_TB;
+            if self.icr_read && self.model == CiaModel::Old {
+                // Old 6526: an ICR read in the cycle timer B underflows loses the TB
+                // flag, but the interrupt itself still fires (ciavarious cia3/3a/4/8
+                // old-CIA references vs interrupts/cia-int, whose handler fires there).
+                if self.imr & ICR_TB != 0 && !self.irq {
+                    self.irq_next = true;
+                    self.pend = true;
+                }
+            } else {
+                flags |= ICR_TB;
+            }
         }
+        // New 6526A: a flag raised in the cycle of an ICR read (the read returned 0)
+        // sets ICR bit 7 at once but drives the IRQ pin one tick late, so a read in
+        // the next cycle sees $8x and the pin never goes low (interrupts/cia-int-*-new
+        // tests 4/5: CPU polls in the cycle after the read; dd0dtest 17: the
+        // `inc $dd0d,x` dummy read).
         if flags != 0 {
-            self.raise(flags);
+            if self.imr_clear_write && self.model == CiaModel::Old {
+                self.icr |= flags;
+            } else {
+                self.raise_late(flags, self.icr_read);
+            }
         }
         if self.imr_trigger {
             self.imr_trigger = false;
             self.raise(0);
+        }
+        if self.pend {
+            // End of the cycle: the access flags expire.
+            self.icr_read = false;
+            self.imr_clear_write = false;
+            self.pend = self.irq_next || self.ir_next || self.clr_due | self.clr_read != 0;
+        }
+    }
+
+    /// Start of a tick with ICR work pending: delayed read-clear, delayed bit 7 and
+    /// IRQ assertion.
+    #[inline(never)]
+    fn icr_pipeline(&mut self) {
+        if self.clr_due != 0 {
+            let c = self.clr_due;
+            self.icr &= !c & 0x1F;
+            if c & 0x80 != 0 && !self.irq && !self.irq_next {
+                self.ir = false;
+            }
+        }
+        self.clr_due = self.clr_read;
+        self.clr_read = 0;
+        if self.ir_next {
+            self.ir_next = false;
+            self.ir = true;
+        }
+        if self.irq_next {
+            self.irq_next = false;
+            self.irq = true;
+            self.ir = true;
         }
     }
 
@@ -487,7 +582,7 @@ impl Cia {
             0x7 => (self.tb.counter >> 8) as u8,
             r @ 0x8..=0xB => self.tod.latch.unwrap_or(self.tod.time)[(r - 8) as usize],
             0xC => self.serial.sdr,
-            0xD => self.icr | if self.irq { 0x80 } else { 0 },
+            0xD => self.icr | if self.ir { 0x80 } else { 0 },
             0xE => self.ta.cr,
             _ => self.tb.cr,
         }
@@ -505,8 +600,20 @@ impl Cia {
                 }
             }
             0xD => {
-                self.icr = 0;
                 self.irq = false;
+                self.icr_read = true;
+                self.pend = true;
+                match self.model {
+                    // New CIA: flags and bit 7 are cleared a cycle late.
+                    CiaModel::New => self.clr_read |= v,
+                    // Old CIA: flags at once, bit 7 a cycle late; a pin due in this
+                    // tick is cancelled but bit 7 still comes up (dd0dtest 0C/0D).
+                    CiaModel::Old => {
+                        self.icr = 0;
+                        self.ir_next = self.irq_next;
+                        self.clr_read = 0x80;
+                    }
+                }
                 self.irq_next = false;
             }
             _ => {}
@@ -573,6 +680,8 @@ impl Cia {
                 }
             }
             0xD => {
+                self.imr_clear_write = v & 0x80 == 0;
+                self.pend = true;
                 if v & 0x80 != 0 {
                     self.imr |= v & 0x1F;
                 } else {
@@ -669,8 +778,10 @@ mod tests {
         assert_eq!(c.ta.cr & 1, 0);
         assert_eq!(c.ta.counter, 3);
         assert_eq!(c.read(0xD), 0x81);
-        assert_eq!(c.read(0xD), 0x00);
         assert!(!c.irq);
+        c.tick();
+        c.tick();
+        assert_eq!(c.read(0xD), 0x00);
     }
 
     #[test]
@@ -787,6 +898,101 @@ mod tests {
             }
         }
         panic!("no SP flag");
+    }
+
+    /// State one cycle before the tick that raises the TA flag (TA one-shot,
+    /// masked).
+    fn before_ta_flag(model: CiaModel) -> Cia {
+        let mut c = Cia::new(model);
+        c.write(0x4, 5);
+        c.write(0x5, 0);
+        c.write(0xD, 0x81);
+        write_tick(&mut c, 0xE, 0x19);
+        loop {
+            let mut d = c.clone();
+            d.tick();
+            if d.icr & ICR_TA != 0 {
+                return c;
+            }
+            c.tick();
+        }
+    }
+
+    /// One cycle: optional CPU access, then the tick. Returns the read value.
+    fn cycle(c: &mut Cia, read: bool) -> u8 {
+        let v = if read { c.read(0xD) } else { 0 };
+        c.tick();
+        v
+    }
+
+    #[test]
+    fn icr_read_around_the_flag_new_cia() {
+        // Read in the flag cycle: returns 0, bit 7 at once, pin one tick late; a
+        // read in the next cycle sees $81 and the pin never goes low.
+        let mut c = before_ta_flag(CiaModel::New);
+        assert_eq!(cycle(&mut c, true), 0x00);
+        assert!(!c.irq);
+        assert_eq!(cycle(&mut c, true), 0x81);
+        assert!(!c.irq);
+        assert_eq!(cycle(&mut c, true), 0x81);
+        assert_eq!(cycle(&mut c, true), 0x00);
+        // Flag a cycle earlier: two back-to-back reads both see $81 (late clear).
+        let mut c = before_ta_flag(CiaModel::New);
+        cycle(&mut c, false);
+        assert!(c.irq);
+        assert_eq!(cycle(&mut c, true), 0x81);
+        assert_eq!(cycle(&mut c, true), 0x81);
+        assert_eq!(cycle(&mut c, true), 0x00);
+    }
+
+    #[test]
+    fn icr_read_around_the_flag_old_cia() {
+        // Read in the pin cycle: returns $01, no pin, but bit 7 shows for one cycle.
+        let mut c = before_ta_flag(CiaModel::Old);
+        cycle(&mut c, false);
+        assert_eq!(cycle(&mut c, true), 0x01);
+        assert!(!c.irq);
+        assert_eq!(cycle(&mut c, true), 0x80);
+        assert_eq!(cycle(&mut c, true), 0x00);
+        // Pin already low: the flags clear at once, bit 7 a cycle later.
+        let mut c = before_ta_flag(CiaModel::Old);
+        cycle(&mut c, false);
+        cycle(&mut c, false);
+        assert!(c.irq);
+        assert_eq!(cycle(&mut c, true), 0x81);
+        assert_eq!(cycle(&mut c, true), 0x80);
+        assert_eq!(cycle(&mut c, true), 0x00);
+    }
+
+    #[test]
+    fn old_cia_clear_mode_imr_write_in_flag_cycle_blocks_irq() {
+        for (v, irq) in [(0x00, false), (0x81, true)] {
+            let mut c = before_ta_flag(CiaModel::Old);
+            write_tick(&mut c, 0xD, v);
+            c.tick();
+            assert_eq!(c.irq, irq, "write {v:02X}");
+            assert_eq!(c.read(0xD) & 0x7F, ICR_TA);
+        }
+    }
+
+    #[test]
+    fn old_cia_icr_read_in_tb_underflow_cycle_loses_flag_not_irq() {
+        let mut c = Cia::new(CiaModel::Old);
+        c.write(0x6, 5);
+        c.write(0x7, 0);
+        c.write(0xD, 0x82);
+        write_tick(&mut c, 0xF, 0x19);
+        while {
+            let mut d = c.clone();
+            d.tick();
+            d.icr & ICR_TB == 0
+        } {
+            c.tick();
+        }
+        assert_eq!(cycle(&mut c, true), 0x00);
+        assert_eq!(c.icr & ICR_TB, 0, "flag lost");
+        c.tick();
+        assert!(c.irq, "IRQ still fires");
     }
 
     #[test]

@@ -4,13 +4,6 @@
 C64/autostart/defaults/test.prg | vice-fails | exit code $FF
 C64/raminitpattern/darkstarbbstest.prg | fail | exit code $FF
 C64/raminitpattern/typicaltest.prg | fail | exit code $FF
-CIA/cia-timer/cia-timer-oldcias.prg+cia-old | fail | exit code $FF
-CIA/ciavarious/cia3.prg+cia-old | fail | exit code $FF
-CIA/ciavarious/cia3a.prg+cia-old | fail | exit code $FF
-CIA/ciavarious/cia4.prg+cia-old | fail | exit code $FF
-CIA/ciavarious/cia8.prg+cia-old | fail | exit code $FF
-CIA/dd0dtest/dd0dtest.prg+cia-new | fail | exit code $FF
-CIA/dd0dtest/dd0dtest.prg+cia-old | fail | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia1-sdr-icr-test2-0_7f.prg+cia-new | vice-fails | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia1-sdr-icr-test2-0_7f.prg+cia-old | vice-fails | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia2-sdr-icr-test2-0_7f.prg+cia-new | vice-fails | exit code $FF
@@ -32,5 +25,3 @@ VICII/vsp-tester/vsp-tester.prg+vicii-pal | vice-fails | no exit code
 general/fuxxortest/ef2-inst1.prg | fail | exit code $FF
 general/fuxxortest/ef2-inst4b.prg | vice-fails | exit code $FF
 general/fuxxortest/test-fuxxored.prg | vice-fails | no exit code
-interrupts/cia-int/cia-int-irq-new.prg+cia-new | fail | exit code $FF
-interrupts/cia-int/cia-int-nmi-new.prg+cia-new | fail | exit code $FF
