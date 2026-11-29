@@ -541,6 +541,10 @@ impl Vic {
         self.bad_line = self.den_latch
             && (0x30..=0xF7).contains(&self.raster_y)
             && self.raster_y & 7 == self.yscroll();
+        // A bad line ends idle state at once (c-accesses, RC), but the g-access of this
+        // cycle still runs in idle state: display logic sees it one cycle later
+        // (colorfetchbug: late bad line after cycle 14).
+        let g_display = self.display_state;
         if self.bad_line {
             self.display_state = true;
         }
@@ -593,7 +597,7 @@ impl Vic {
                 self.refresh = self.refresh.wrapping_sub(1);
                 v
             }
-            16..=55 => self.g_access(mem),
+            16..=55 => self.g_access(mem, g_display),
             _ => match SPRITE_SLOT[c as usize] {
                 NO_SPRITE => mem.read(0x3FFF),
                 slot if slot & 8 == 0 => {
@@ -674,11 +678,11 @@ impl Vic {
         }
     }
 
-    fn g_access(&mut self, mem: &VicMem) -> u8 {
+    fn g_access(&mut self, mem: &VicMem, display: bool) -> u8 {
         let ctrl1 = self.ctrl1();
         let ecm = ctrl1 & 0x40 != 0;
         let bmm = ctrl1 & 0x20 != 0;
-        let (data, c) = if self.display_state {
+        let (data, c) = if display {
             let c = self.vmatrix[self.vmli as usize];
             let mut addr = if bmm {
                 (((self.regs[0x18] & 0x08) as u16) << 10) | (self.vc << 3) | self.rc as u16
@@ -1486,6 +1490,22 @@ mod tests {
             v.phi2(&m.view());
         }
         assert_eq!(n, 25);
+    }
+
+    #[test]
+    fn late_bad_line_g_access_still_idle() {
+        let m = Mem::new();
+        let mut v = Vic::new();
+        v.write(0x11, 0x1B); // YSCROLL=3: line $32 is no bad line, VIC idle
+        to(&mut v, &m, 0x32, 16);
+        assert!(!v.display_state);
+        cycle_with_write(&mut v, &m, 0x11, 0x1A); // bad line from cycle 17
+        v.phi1(&m.view());
+        assert!(v.bad_line && v.display_state);
+        assert_eq!((v.vmli, v.vc), (0, 0), "g-access of cycle 17 is idle");
+        v.phi2(&m.view()); // c-access writes index 0
+        v.phi1(&m.view());
+        assert_eq!((v.vmli, v.vc), (1, 1), "display g-access from cycle 18");
     }
 
     #[test]
