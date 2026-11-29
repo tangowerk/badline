@@ -105,7 +105,6 @@ VICII/spritesplit/ss-hires-mc-exp.prg:screenshot+vicii-pal+vicii-old | vice-fail
 VICII/spritesplit/ss-hires-mc.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1001 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-mc-hires-exp.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1056 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-mc-hires.prg:screenshot+vicii-pal+vicii-old | vice-fails | 990 pixels differ, first at (121, 16)
-VICII/spritevssprite/spritevssprite.prg+vicii-pal | vice-fails | exit code $FF
 VICII/vicii_timing/vicii_reg_timing-a5.prg:screenshot+vicii-pal+vicii-old | vice-fails | 15043 pixels differ, first at (73, 28)
 VICII/vicii_timing/vicii_reg_timing-ff.prg:screenshot+vicii-pal+vicii-old | vice-fails | 15064 pixels differ, first at (73, 28)
 VICII/vicii_timing/vicii_reg_timing.prg:screenshot+vicii-pal+vicii-old | vice-fails | 15036 pixels differ, first at (73, 28)

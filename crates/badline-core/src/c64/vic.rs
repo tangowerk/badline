@@ -55,6 +55,9 @@ const LP_REARM_X: u16 = 0x1A2;
 /// sprite X/MSB (ss-pri*, spritebug-104/105/106).
 const SP_MODE_PIXEL: u32 = 6;
 
+/// Never matches a [`Vic::cycle_stamp`].
+const NO_STAMP: u32 = u32::MAX;
+
 /// X coordinate of the first pixel of cycle `c`'s window, X(c−1, 4).
 const fn window_x(c: usize) -> u16 {
     (X_ORIGIN + (c as u16 - 1) * 8 + X_WRAP - 4) % X_WRAP
@@ -276,6 +279,10 @@ pub struct Vic {
     /// Collision registers $D01E (sprite-sprite) and $D01F (sprite-background).
     pub coll_ss: u8,
     pub coll_sb: u8,
+    /// Cycle stamps of the last read of $D01E / $D01F and of the cycle after it: a
+    /// read also clears the collisions of the next 12 pixels, the window drawn in the
+    /// read cycle and the first half of the next one (spritevssprite, real-HW table).
+    coll_clr: [(u32, u32); 2],
 
     // Graphics sequencer.
     /// g-access data of this cycle (armed at the end of this cycle's window).
@@ -371,6 +378,7 @@ impl Vic {
             sp_xff: 0,
             coll_ss: 0,
             coll_sb: 0,
+            coll_clr: [(NO_STAMP, NO_STAMP); 2],
             gfetch: GData::NONE,
             glatch: GData::NONE,
             shifter: 0,
@@ -440,8 +448,14 @@ impl Vic {
     pub fn read(&mut self, reg: u8) -> u8 {
         let v = self.peek(reg);
         match reg & 0x3F {
-            0x1E => self.coll_ss = 0,
-            0x1F => self.coll_sb = 0,
+            0x1E => {
+                self.coll_ss = 0;
+                self.coll_clr[0] = self.clear_stamps();
+            }
+            0x1F => {
+                self.coll_sb = 0;
+                self.coll_clr[1] = self.clear_stamps();
+            }
             _ => {}
         }
         v
@@ -1021,6 +1035,27 @@ impl Vic {
         self.fb[..4].copy_from_slice(&px[4..]);
     }
 
+    /// Stamp of the current cycle (unique per cycle; only compared for equality).
+    #[inline]
+    fn cycle_stamp(&self) -> u32 {
+        (self.frame as u32) << 15 | (self.line as u32) << 6 | self.cycle as u32
+    }
+
+    /// Stamps of the current and the next cycle, for [`Self::coll_clr`].
+    #[cold]
+    fn clear_stamps(&self) -> (u32, u32) {
+        let now = self.cycle_stamp();
+        let next = if self.cycle < 63 {
+            now + 1
+        } else if self.line + 1 < LINES {
+            ((self.frame as u32) << 15 | (self.line as u32 + 1) << 6) + 1
+        } else {
+            // Line 0 cycle 1 still has the old frame number when sprites are drawn.
+            (self.frame as u32) << 15 | 1
+        };
+        (now, next)
+    }
+
     /// Sprite register writes reach the sequencers at the end of the window ($D01B-$D01D
     /// already from [`SP_MODE_PIXEL`] on in [`Self::draw_sprites`]).
     #[cold]
@@ -1135,8 +1170,9 @@ impl Vic {
         let mut mcm = self.sp_mcm;
         let mut behind = self.sp_pri;
         let mm = [cols[5], cols[6]];
-        let mut ss_all = 0u8;
-        let mut sb_all = 0u8;
+        // Collisions in pixels 0-3 and 4-7.
+        let mut ss_all = [0u8; 2];
+        let mut sb_all = [0u8; 2];
         for i in 0..8 {
             if i == SP_MODE_PIXEL && self.sp_reg_pend {
                 behind = self.regs[0x1B];
@@ -1194,11 +1230,11 @@ impl Vic {
                 continue;
             }
             if hit & (hit - 1) != 0 {
-                ss_all |= hit;
+                ss_all[i as usize >> 2] |= hit;
             }
             let fg_here = (fg >> i) & 1 != 0;
             if fg_here {
-                sb_all |= hit;
+                sb_all[i as usize >> 2] |= hit;
             }
             // Only the topmost sprite's priority bit counts.
             let top = hit & hit.wrapping_neg();
@@ -1207,7 +1243,7 @@ impl Vic {
                 out = (out & !(0xFF << sh)) | (color as u64) << sh;
             }
         }
-        if ss_all | sb_all != 0 {
+        if (ss_all[0] | ss_all[1] | sb_all[0] | sb_all[1]) != 0 {
             self.collide(ss_all, sb_all);
         }
         out
@@ -1216,7 +1252,20 @@ impl Vic {
     /// Latch collisions (seen by the next cycle's CPU access); IRQs only for the first
     /// collision after the register was cleared.
     #[cold]
-    fn collide(&mut self, ss: u8, sb: u8) {
+    fn collide(&mut self, ss: [u8; 2], sb: [u8; 2]) {
+        // Collisions a read in this or the previous cycle still clears.
+        let now = self.cycle_stamp();
+        let keep = |(read, next): (u32, u32), c: [u8; 2]| {
+            if now == read {
+                0
+            } else if now == next {
+                c[1]
+            } else {
+                c[0] | c[1]
+            }
+        };
+        let ss = keep(self.coll_clr[0], ss);
+        let sb = keep(self.coll_clr[1], sb);
         if self.coll_ss == 0 && ss != 0 {
             self.irq_latch |= 0x04;
         }
@@ -1863,6 +1912,44 @@ mod tests {
             }
         }
         last
+    }
+
+    #[test]
+    fn collision_read_also_clears_the_next_12_pixels() {
+        // Two identical one-pixel sprites at the same X: reads in cycles 30 and 40 of
+        // every line. Collisions are seen by one of the reads, except for the 12
+        // pixels after the clearing read's sample point (spritevssprite).
+        let mut mem = Mem::new();
+        mem.ram[0x07F8] = 13;
+        mem.ram[0x07F9] = 13;
+        mem.ram[0x0340 + 30] = 0x80;
+        let (x0, x1) = (window_x(30) - 8, window_x(40) - 8);
+        let mut lost = Vec::new();
+        for x in x0..x1 {
+            let mut v = Vic::new();
+            v.write(0x11, 0x1B);
+            v.write(0x18, 0x14);
+            for n in 0..2 {
+                v.write(2 * n, x as u8);
+                v.write(2 * n + 1, 0x80);
+            }
+            v.write(0x10, if x > 0xFF { 0x03 } else { 0 });
+            v.write(0x15, 0x03);
+            let mut seen = false;
+            for line in 0x80..0x9F {
+                for c in [30, 40] {
+                    to(&mut v, &mem, line, c);
+                    v.phi1(&mem.view());
+                    seen |= v.read(0x1E) != 0;
+                    v.phi2(&mem.view());
+                }
+            }
+            if !seen {
+                lost.push(x);
+            }
+        }
+        assert_eq!(lost.len(), 12, "{lost:x?}");
+        assert!(lost.windows(2).all(|w| w[1] == w[0] + 1), "{lost:x?}");
     }
 
     #[test]
