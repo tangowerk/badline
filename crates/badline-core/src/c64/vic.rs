@@ -376,129 +376,194 @@ impl Vic {
     }
 
     /// Render the 8 pixels of the current cycle into the framebuffer.
+    ///
+    /// Registers only change between cycles (CPU writes happen in φ2), so the mode,
+    /// colors and border edges are resolved once per cycle. `X_ORIGIN ≡ 4 (mod 8)` and
+    /// `X_WRAP ≡ 0 (mod 8)`, so pixel `i` of every cycle has `x & 7 == (i + 4) & 7`:
+    /// the fetched byte is armed at pixel 4 (x & 7 == 0) and loaded into the shift
+    /// register at pixel `(XSCROLL + 4) & 7`. The cycle is shifted out in two runs
+    /// around that load; the border is laid over the result.
     fn draw(&mut self) {
+        const ARM_AT: usize = 4;
         let ctrl1 = self.ctrl1();
         let ctrl2 = self.ctrl2();
-        let xscroll = ctrl2 & 7;
-        let csel = ctrl2 & 0x08 != 0;
-        let (left, right) = if csel { (24, 344) } else { (31, 335) };
-        let rsel = ctrl1 & 0x08 != 0;
-        let (top, bottom) = if rsel { (0x33, 0xFB) } else { (0x37, 0xF7) };
+        let load_at = ((ctrl2 & 7) as usize + 4) & 7;
         let mode = ((ctrl1 >> 4) & 0x06) | ((ctrl2 >> 4) & 0x01); // ECM BMM MCM
         let border = self.regs[0x20] & 0x0F;
+        let base = self.line as usize * FB_WIDTH + (self.cycle as usize - 1) * 8;
+
+        // Border edges inside this cycle (8 = none).
+        let x0 = (X_ORIGIN + (self.cycle as u16 - 1) * 8) % X_WRAP;
+        let (left, right) = if ctrl2 & 0x08 != 0 {
+            (24, 344)
+        } else {
+            (31, 335)
+        };
+        let edge_at = |t: u16| ((t + X_WRAP - x0) % X_WRAP).min(8) as usize;
+        let left_at = edge_at(left);
+        let right_at = edge_at(right);
+
+        // Whole cycle in the border: only advance the sequencer.
+        if self.main_border && left_at == 8 {
+            self.fb[base..base + 8].fill(border);
+            if self.gfetch.is_none() && self.glatch.is_none() && self.shifter == 0 {
+                // Nothing to shift: the phase is unchanged after 8 pixels, the pair empty.
+                if Self::multicolor(mode, self.shift_c) {
+                    self.mc_pair = 0;
+                }
+                return;
+            }
+            if load_at >= ARM_AT {
+                self.arm();
+            }
+            self.advance(load_at, Self::multicolor(mode, self.shift_c));
+            self.load_shifter();
+            self.advance(8 - load_at, Self::multicolor(mode, self.shift_c));
+            if load_at < ARM_AT {
+                self.arm();
+            }
+            return;
+        }
+
         let bg = [
             self.regs[0x21] & 0x0F,
             self.regs[0x22] & 0x0F,
             self.regs[0x23] & 0x0F,
             self.regs[0x24] & 0x0F,
         ];
-        let base = self.line as usize * FB_WIDTH + (self.cycle as usize - 1) * 8;
-        let x0 = X_ORIGIN + (self.cycle as u16 - 1) * 8;
+        let mut out = [0u8; 8];
+        if load_at >= ARM_AT {
+            self.arm();
+        }
+        let (pal, mc) = Self::colors(mode, self.shift_c, &bg);
+        self.shift_out(&mut out[..load_at], mc, &pal);
+        self.load_shifter();
+        let (pal, mc) = Self::colors(mode, self.shift_c, &bg);
+        self.shift_out(&mut out[load_at..], mc, &pal);
+        if load_at < ARM_AT {
+            self.arm();
+        }
 
-        for i in 0..8 {
-            let x = (x0 + i as u16) % X_WRAP;
-
-            // Graphics sequencer: arm the fetched byte at the char boundary, load the
-            // shift register at the XSCROLL position.
-            if x & 7 == 0
-                && let Some(f) = self.gfetch.take()
-            {
-                self.glatch = Some(f);
-            }
-            if x & 7 == xscroll as u16
-                && let Some((g, cd)) = self.glatch.take()
-            {
-                self.shifter = g;
-                self.shift_c = cd;
-                self.mc_phase = false;
-            }
-            let color = (self.shift_c >> 8) as u8 & 0x0F;
-            let ch = self.shift_c as u8;
-            let multicolor = match mode {
-                0b001 => color & 0x08 != 0,
-                0b011 => true,
-                _ => false,
+        // Border flip-flops.
+        if left_at < 8 || right_at < 8 {
+            let (top, bottom) = if ctrl1 & 0x08 != 0 {
+                (0x33, 0xFB)
+            } else {
+                (0x37, 0xF7)
             };
-            let bits = if multicolor {
+            for (i, px) in out.iter_mut().enumerate() {
+                if i == right_at {
+                    self.main_border = true;
+                } else if i == left_at {
+                    if self.raster_y == bottom {
+                        self.vert_border = true;
+                    } else if self.raster_y == top && ctrl1 & 0x10 != 0 {
+                        self.vert_border = false;
+                    }
+                    if !self.vert_border {
+                        self.main_border = false;
+                    }
+                }
+                if self.main_border {
+                    *px = border;
+                }
+            }
+        }
+        self.fb[base..base + 8].copy_from_slice(&out);
+    }
+
+    /// Arm the byte fetched this cycle for the next shift register load.
+    #[inline]
+    fn arm(&mut self) {
+        if let Some(f) = self.gfetch.take() {
+            self.glatch = Some(f);
+        }
+    }
+
+    /// Shift out `out.len()` pixels through the color table `pal`.
+    #[inline]
+    fn shift_out(&mut self, out: &mut [u8], mc: bool, pal: &[u8; 4]) {
+        if mc {
+            for px in out {
                 if !self.mc_phase {
                     self.mc_pair = self.shifter >> 6;
                     self.shifter <<= 2;
                 }
                 self.mc_phase = !self.mc_phase;
-                self.mc_pair
-            } else {
-                let b = self.shifter >> 7;
-                self.shifter <<= 1;
-                self.mc_phase = !self.mc_phase;
-                b
-            };
-            let gfx = match mode {
-                // Standard text.
-                0b000 => {
-                    if bits != 0 {
-                        color
-                    } else {
-                        bg[0]
-                    }
-                }
-                // Multicolor text.
-                0b001 => {
-                    if multicolor {
-                        match bits {
-                            0 => bg[0],
-                            1 => bg[1],
-                            2 => bg[2],
-                            _ => color & 0x07,
-                        }
-                    } else if bits != 0 {
-                        color & 0x07
-                    } else {
-                        bg[0]
-                    }
-                }
-                // Standard bitmap.
-                0b010 => {
-                    if bits != 0 {
-                        ch >> 4
-                    } else {
-                        ch & 0x0F
-                    }
-                }
-                // Multicolor bitmap.
-                0b011 => match bits {
-                    0 => bg[0],
-                    1 => ch >> 4,
-                    2 => ch & 0x0F,
-                    _ => color,
-                },
-                // ECM text.
-                0b100 => {
-                    if bits != 0 {
-                        color
-                    } else {
-                        bg[(ch >> 6) as usize]
-                    }
-                }
-                // Invalid modes: black.
-                _ => 0,
-            };
-
-            // Border flip-flops.
-            if x == right {
-                self.main_border = true;
+                *px = pal[self.mc_pair as usize];
             }
-            if x == left {
-                if self.raster_y == bottom {
-                    self.vert_border = true;
-                } else if self.raster_y == top && ctrl1 & 0x10 != 0 {
-                    self.vert_border = false;
-                }
-                if !self.vert_border {
-                    self.main_border = false;
-                }
+        } else {
+            let mut sh = self.shifter;
+            for px in out.iter_mut() {
+                *px = pal[(sh >> 7) as usize];
+                sh <<= 1;
             }
+            self.shifter = sh;
+            self.mc_phase ^= out.len() & 1 != 0;
+        }
+    }
 
-            self.fb[base + i] = if self.main_border { border } else { gfx };
+    /// Shift `n` (0..=8) pixels without output, same state as [`Self::shift_out`].
+    #[inline]
+    fn advance(&mut self, n: usize, mc: bool) {
+        if mc {
+            // A new pair every pixel with phase false.
+            let pairs = if self.mc_phase { n / 2 } else { n.div_ceil(2) };
+            if pairs > 0 {
+                let sh = self.shifter as u32;
+                self.mc_pair = ((sh << (2 * (pairs - 1))) >> 6) as u8 & 3;
+                self.shifter = (sh << (2 * pairs)) as u8;
+            }
+        } else {
+            self.shifter = ((self.shifter as u32) << n) as u8;
+        }
+        self.mc_phase ^= n & 1 != 0;
+    }
+
+    /// Load the armed g-data into the shift register; `false` if nothing was armed.
+    #[inline]
+    fn load_shifter(&mut self) -> bool {
+        match self.glatch.take() {
+            Some((g, cd)) => {
+                self.shifter = g;
+                self.shift_c = cd;
+                self.mc_phase = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether `mode` (ECM BMM MCM) shifts bit pairs for this c-data.
+    #[inline]
+    fn multicolor(mode: u8, c: u16) -> bool {
+        match mode {
+            0b001 => c & 0x0800 != 0,
+            0b011 => true,
+            _ => false,
+        }
+    }
+
+    /// Pixel colors indexed by the shifted bits, and the multicolor flag, for the
+    /// c-data `c` (char/bitmap byte | color nibble << 8).
+    #[inline]
+    fn colors(mode: u8, c: u16, bg: &[u8; 4]) -> ([u8; 4], bool) {
+        let color = (c >> 8) as u8 & 0x0F;
+        let ch = c as u8;
+        match mode {
+            // Standard text.
+            0b000 => ([bg[0], color, 0, 0], false),
+            // Multicolor text: color bit 3 selects multicolor per character.
+            0b001 if color & 0x08 != 0 => ([bg[0], bg[1], bg[2], color & 0x07], true),
+            0b001 => ([bg[0], color & 0x07, 0, 0], false),
+            // Standard bitmap.
+            0b010 => ([ch & 0x0F, ch >> 4, 0, 0], false),
+            // Multicolor bitmap.
+            0b011 => ([bg[0], ch >> 4, ch & 0x0F, color], true),
+            // ECM text.
+            0b100 => ([bg[(ch >> 6) as usize], color, 0, 0], false),
+            // Invalid modes: black.
+            _ => ([0; 4], false),
         }
     }
 }

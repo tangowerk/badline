@@ -166,7 +166,8 @@ impl Cpu {
         self.nmi_prev = self.nmi;
         self.cycles += 1;
 
-        let snapshot = *self;
+        // Only a stalled read (RDY low) rolls the cycle back.
+        let snapshot = if self.rdy { None } else { Some(*self) };
         self.stalled = false;
         self.done = false;
         self.skip_poll = false;
@@ -179,7 +180,9 @@ impl Cpu {
             self.execute(bus);
         }
 
-        if self.stalled {
+        if let Some(snapshot) = snapshot
+            && self.stalled
+        {
             // RDY low during a read: the cycle did not happen; retry next tick.
             *self = snapshot;
             return;
