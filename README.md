@@ -2,10 +2,11 @@
 
 A cycle-exact, modern C64 emulator written in Rust.
 
-> Status: **early development (milestone M3)** – the MOS 6510 CPU, the C64 memory
-> map and both CIAs are done; the stock KERNAL boots to BASIC `READY.` headless and
-> passes Wolfgang Lorenz's complete test suite. VIC-II and SID are still
-> placeholders, so there is no video or sound yet, and no graphical frontend.
+> Status: **early development (milestone M5)** – the MOS 6510 CPU, the C64 memory
+> map, both CIAs and the VIC-II (incl. sprites) are done; the stock KERNAL boots to
+> BASIC `READY.` headless, passes Wolfgang Lorenz's complete test suite and most of
+> the in-scope VICE testprogs. SID is still a placeholder (no sound yet), and there is
+> no graphical frontend.
 
 ## Goals
 
@@ -38,8 +39,14 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
 - Passes all 307 programs of the
   [Lorenz C64 Emulator Test Suite 2.15](https://sourceforge.net/p/vice-emu/code/HEAD/tree/testprogs/general/Lorenz-2.15/)
   (CPU, CIA and CPU-port tests; old and new CIA variants).
-- ~170 MHz on a bare CPU, ~90 MHz as a C64 with real CIAs and stub VIC/SID
-  (≈90× PAL realtime) on a modern desktop.
+- VIC-II 6569: cycle-stepped φ1/φ2 accesses, bad lines and BA/RDY stalls, all
+  graphics modes incl. invalid ones, border flip-flops, sprites with priorities,
+  expansion, crunch and collisions; raw 504×312 framebuffer, PNG screenshots.
+- VICE testprogs runner (`badline testprogs`): exit-code and screenshot tests,
+  checked against a baseline of known failures; x64sc oracle tooling for state
+  diffs (`cargo xtask oracle`).
+- ~250 MHz on a bare CPU, ~42× PAL realtime as a full C64 (stub SID) on a modern
+  desktop.
 
 ## Build & test
 
@@ -51,6 +58,16 @@ cargo test --workspace
 
 Test data is never committed; `xtask fetch` pins upstream commits and checksums.
 
+The VICE testprogs run as part of `cargo test` (needs ROMs in `roms/`) against
+`crates/badline-cli/tests/testprogs-baseline.txt`: only tests outside the baseline
+run by default (`BADLINE_TESTPROGS_ALL=1` runs all, `BADLINE_TESTPROGS=<substr>`
+filters). With a local x64sc (VICE ≥ 3.6) as black-box oracle:
+
+```sh
+cargo xtask oracle some.prg [--sync exit|<pc>[:hits]]   # diff regs/RAM/IO/frame vs x64sc
+cargo xtask vice-suite [--all] [filter…]                # tag baseline tests x64sc fails too
+```
+
 ## CLI
 
 ```sh
@@ -59,6 +76,7 @@ badline c64 --type 'PRINT 6*7\n'                             # boot, type, print
 badline c64 --prg hello.prg                                  # boot, load, RUN
 badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
 badline bench [--c64]                                        # speed vs PAL realtime
+badline testprogs [filter…] [-v]                             # VICE testprogs vs baseline
 badline mcp                                                  # MCP server on 127.0.0.1:6464/mcp
 ```
 

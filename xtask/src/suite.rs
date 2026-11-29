@@ -1,0 +1,129 @@
+//! `cargo xtask vice-suite`: run testprogs entries on x64sc (command line, debug
+//! cartridge, cycle limit, exit screenshot) and tag the baseline entries x64sc fails
+//! too as `vice-fails`.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use badline_cli::testprogs::{self as tp, Expect, Kind, Tag};
+
+use crate::vice;
+
+/// x64sc verdict for one entry.
+fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
+    let mut args = vice::base_args(e.cia_model() == badline_core::c64::cia::CiaModel::New);
+    args.extend([
+        "-debugcart".into(),
+        "-limitcycles".into(),
+        e.timeout.to_string(),
+    ]);
+    if e.kind == Kind::Screenshot {
+        let _ = std::fs::remove_file(shot);
+        args.extend([
+            "-exitscreenshot".into(),
+            shot.to_string_lossy().into_owned(),
+        ]);
+    }
+    args.extend([
+        "-autostart".into(),
+        e.prg_path(root).to_string_lossy().into_owned(),
+    ]);
+    let status = Command::new("x64sc")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| format!("x64sc: {e}"))?;
+    // Exit status: the $D7FF value, or 1 when the cycle limit was reached.
+    let code = status.code().unwrap_or(-1);
+    Ok(match e.kind {
+        Kind::Screenshot => {
+            let ours = tp::load_reference(shot)?;
+            let reference = tp::load_reference(&e.reference_path(root))?;
+            let equal = tp::compare(&ours, &reference).is_none();
+            equal != (e.expect == Expect::Error)
+        }
+        _ => match e.expect {
+            Expect::Pass => code == 0,
+            Expect::Error => code != 0 && code != 1,
+            Expect::Timeout => code == 1,
+        },
+    })
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let all = args.iter().any(|a| a == "--all");
+    let filter: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let repo = crate::root();
+    let root = repo.join("testdata/testprogs");
+    let baseline_path = repo.join("crates/badline-cli/tests/testprogs-baseline.txt");
+    let mut baseline = tp::Baseline::load(&baseline_path)?;
+    let entries: Vec<tp::Entry> = tp::load_list(&root)?
+        .into_iter()
+        .filter(|e| e.unsupported().is_none())
+        .filter(|e| all || baseline.entries.contains_key(&e.id))
+        .filter(|e| filter.is_empty() || filter.iter().any(|f| e.id.contains(f.as_str())))
+        .collect();
+    let tmp = repo.join("target/vice-suite");
+    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    eprintln!(
+        "running {} tests on x64sc ({workers} at a time)…",
+        entries.len()
+    );
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, Result<bool, String>)>> = Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for w in 0..workers {
+            let (next, results, entries, root, tmp) = (&next, &results, &entries, &root, &tmp);
+            s.spawn(move || {
+                let shot: PathBuf = tmp.join(format!("shot{w}.png"));
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(e) = entries.get(i) else { break };
+                    let r = run_vice(root, e, &shot);
+                    let label = match &r {
+                        Ok(true) => "pass".to_string(),
+                        Ok(false) => "FAIL".to_string(),
+                        Err(err) => format!("ERROR {err}"),
+                    };
+                    println!("x64sc {label:<5} {}", e.id);
+                    results.lock().unwrap().push((i, r));
+                }
+            });
+        }
+    });
+    let results = results.into_inner().unwrap();
+    let (mut vice_fail, mut vice_pass) = (0, 0);
+    for (i, r) in &results {
+        let id = &entries[*i].id;
+        let Some(entry) = baseline.entries.get_mut(id) else {
+            if matches!(r, Ok(false)) {
+                println!("note: x64sc fails {id}, badline passes it");
+            }
+            continue;
+        };
+        match r {
+            Ok(false) => {
+                vice_fail += 1;
+                entry.0 = Tag::ViceFails;
+            }
+            Ok(true) => {
+                vice_pass += 1;
+                if entry.0 == Tag::ViceFails {
+                    entry.0 = Tag::Fail;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    std::fs::write(&baseline_path, baseline.render()).map_err(|e| e.to_string())?;
+    println!(
+        "baseline: {vice_fail} entries tagged vice-fails, {vice_pass} pass on x64sc ({})",
+        baseline_path.display()
+    );
+    Ok(())
+}

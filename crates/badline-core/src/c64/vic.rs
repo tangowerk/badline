@@ -839,6 +839,12 @@ impl Vic {
                 }
                 let xe = (xexp >> n) & 1;
                 let pos = self.sp_pos[n];
+                // MxXE cleared mid-sprite past pixel 24: the sprite has run out
+                // (model is position-based; real behaviour to verify in M5b).
+                if pos >= 24 << xe {
+                    self.sp_shifting &= !bit;
+                    continue;
+                }
                 let v = if mcm & bit != 0 {
                     (self.sp_shift[n] >> (22 - 2 * (pos >> (1 + xe)) as u32)) & 3
                 } else {
@@ -846,7 +852,7 @@ impl Vic {
                 };
                 let pos = pos + 1;
                 self.sp_pos[n] = pos;
-                if pos == 24 << xe {
+                if pos >= 24 << xe {
                     self.sp_shifting &= !bit;
                 }
                 if v != 0 {

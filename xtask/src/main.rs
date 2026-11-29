@@ -1,6 +1,10 @@
 //! Developer tasks. `cargo xtask fetch` downloads third-party test data into `testdata/`
 //! (gitignored; never committed – see SPEC "third-party test data").
 
+mod oracle;
+mod suite;
+mod vice;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -11,10 +15,11 @@ const SST_COMMIT: &str = "2f6980a2d95757486c7bee24355c360e40e2a224";
 /// Klaus Dormann's 6502 functional test (GPL-3.0, used as external test data only).
 const DORMANN_COMMIT: &str = "7954e2dbb49c469ea286070bf46cdd71aeb29e4b";
 const DORMANN_SHA256: &str = "fa12bfc761e6f9057e4cc01a665a7b800ff01ae91f598af1e39a1201d01953fd";
-/// Wolfgang Lorenz's C64 Emulator Test Suite 2.15 (public domain) from the VICE
-/// testprogs repository, pinned SVN revision (`!svn/bc/<rev>` URLs are immutable).
-const LORENZ_URL: &str =
-    "https://svn.code.sf.net/p/vice-emu/code/!svn/bc/46460/testprogs/general/Lorenz-2.15/src";
+/// VICE testprogs (incl. Lorenz 2.15) at a pinned SVN revision (`!svn/bc/<rev>` URLs
+/// are immutable). Only the C64 test list's in-scope entries are fetched.
+const TESTPROGS_URL: &str = "https://svn.code.sf.net/p/vice-emu/code/!svn/bc/46460/testprogs";
+/// Top-level testprogs directories the badline runner covers (SPEC "Decisions (M5)").
+const TESTPROGS_SCOPE: &[&str] = &["VICII/", "CPU/", "CIA/", "interrupts/", "general/", "C64/"];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -31,27 +36,70 @@ fn sha256(path: &Path) -> String {
         .collect()
 }
 
-/// Download (url, dest) pairs with one parallel curl invocation; skips existing files.
+/// `path` with `suffix` appended to the file name (`a.prg` → `a.prg.part`).
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Download (url, dest) pairs with parallel curl invocations; skips existing files.
 fn download(jobs: &[(String, PathBuf)]) -> Result<(), String> {
-    let todo: Vec<_> = jobs.iter().filter(|(_, p)| !p.exists()).collect();
+    download_impl(jobs, false)
+}
+
+/// Like [`download`], but files the server doesn't have (HTTP 404) are skipped;
+/// a `.missing` marker next to the destination avoids asking again.
+fn download_optional(jobs: &[(String, PathBuf)]) -> Result<(), String> {
+    download_impl(jobs, true)
+}
+
+fn download_impl(jobs: &[(String, PathBuf)], optional: bool) -> Result<(), String> {
+    let todo: Vec<_> = jobs
+        .iter()
+        .filter(|(_, p)| !p.exists() && !with_suffix(p, ".missing").exists())
+        .collect();
     if todo.is_empty() {
         return Ok(());
     }
     println!("downloading {} files…", todo.len());
     for chunk in todo.chunks(64) {
         let mut cmd = Command::new("curl");
-        cmd.args(["-sSfL", "--retry", "3", "-Z", "--parallel-max", "16"]);
+        cmd.args(["-sSL", "--retry", "3", "-Z", "--parallel-max", "16"]);
+        cmd.args(["-w", "%{http_code} %{filename_effective}\\n"]);
         for (url, dest) in chunk {
             std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| e.to_string())?;
-            let tmp = dest.with_extension("part");
-            cmd.arg("-o").arg(&tmp).arg(url);
+            cmd.arg("-o").arg(with_suffix(dest, ".part")).arg(url);
         }
-        let status = cmd.status().map_err(|e| format!("curl: {e}"))?;
-        if !status.success() {
-            return Err(format!("curl failed: {status}"));
-        }
+        let out = cmd.output().map_err(|e| format!("curl: {e}"))?;
+        let report = String::from_utf8_lossy(&out.stdout);
+        let codes: Vec<(&str, PathBuf)> = report
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(c, f)| (c, PathBuf::from(f)))
+            .collect();
         for (_, dest) in chunk {
-            std::fs::rename(dest.with_extension("part"), dest).map_err(|e| e.to_string())?;
+            let part = with_suffix(dest, ".part");
+            let code = codes
+                .iter()
+                .find(|(_, f)| *f == part)
+                .map_or("???", |c| c.0);
+            match code {
+                "200" => std::fs::rename(&part, dest).map_err(|e| e.to_string())?,
+                "404" if optional => {
+                    let _ = std::fs::remove_file(&part);
+                    std::fs::write(with_suffix(dest, ".missing"), b"")
+                        .map_err(|e| e.to_string())?;
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(format!(
+                        "download failed (HTTP {code}): {}: {}",
+                        dest.display(),
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -87,32 +135,78 @@ fn fetch() -> Result<(), String> {
     }
     println!("Dormann functional test: ok");
 
-    // Lorenz suite: C64 PRGs only (skip the Plus/4, DTV and C128 variants).
-    let dir = td.join("lorenz");
-    let index = dir.join("index.html");
-    download(&[(format!("{LORENZ_URL}/"), index.clone())])?;
-    let html = std::fs::read_to_string(&index).map_err(|e| e.to_string())?;
-    let prgs: Vec<_> = html
-        .split("href=\"")
-        .skip(1)
-        .filter_map(|s| s.split('"').next())
-        .filter(|n| n.ends_with(".prg") && !n.contains("-plus4") && !n.contains("-dtv"))
-        .filter(|n| *n != "cpuport128.prg")
-        .map(|n| (format!("{LORENZ_URL}/{n}"), dir.join(n)))
-        .collect();
-    if prgs.len() < 250 {
-        return Err(format!("lorenz: only {} PRGs in index", prgs.len()));
+    fetch_testprogs(&td.join("testprogs"))?;
+    Ok(())
+}
+
+/// Fetch `testbench/c64-testlist.in` and every in-scope test PRG it names (plus the
+/// reference screenshot of screenshot tests) into `dir`, mirroring the repo layout.
+fn fetch_testprogs(dir: &Path) -> Result<(), String> {
+    let list = dir.join("testbench/c64-testlist.in");
+    download(&[(
+        format!("{TESTPROGS_URL}/testbench/c64-testlist.in"),
+        list.clone(),
+    )])?;
+    let text = std::fs::read_to_string(&list).map_err(|e| e.to_string())?;
+    let mut prgs = Vec::new();
+    let mut refs = Vec::new();
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let f: Vec<&str> = line.split(',').map(str::trim).collect();
+        let (Some(path), Some(name), Some(kind)) = (f.first(), f.get(1), f.get(2)) else {
+            continue;
+        };
+        let Some(rel) = path.strip_prefix("../") else {
+            continue;
+        };
+        let rel = rel.trim_end_matches('/');
+        if name.is_empty()
+            || !TESTPROGS_SCOPE.iter().any(|s| rel.starts_with(s))
+            || rel.starts_with("C64/carts")
+            || f.iter().any(|o| o.starts_with("mount"))
+        {
+            continue;
+        }
+        let job = |p: String| (format!("{TESTPROGS_URL}/{p}"), dir.join(&p));
+        match *kind {
+            "exitcode" => prgs.push(job(format!("{rel}/{name}"))),
+            "screenshot" => {
+                prgs.push(job(format!("{rel}/{name}")));
+                refs.push(job(format!("{rel}/references/{name}.png")));
+            }
+            _ => {}
+        }
+    }
+    prgs.sort();
+    prgs.dedup();
+    refs.sort();
+    refs.dedup();
+    if prgs.len() < 700 {
+        return Err(format!(
+            "testprogs: only {} PRGs in the test list",
+            prgs.len()
+        ));
     }
     download(&prgs)?;
-    println!("Lorenz suite: {} PRGs ok", prgs.len());
+    download_optional(&refs)?;
+    let have = refs.iter().filter(|(_, p)| p.exists()).count();
+    println!(
+        "VICE testprogs: {} PRGs, {have}/{} reference screenshots ok",
+        prgs.len(),
+        refs.len()
+    );
     Ok(())
 }
 
 fn main() -> ExitCode {
-    let task = std::env::args().nth(1);
-    let result = match task.as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
         Some("fetch") => fetch(),
-        _ => Err("usage: cargo xtask fetch".into()),
+        Some("vice-suite") => suite::run(&args[1..]),
+        Some("oracle") => oracle::parse_args(&args[1..]).and_then(|o| oracle::run(&o)),
+        _ => Err(format!(
+            "usage: cargo xtask fetch | vice-suite [--all] [filter…] | {}",
+            oracle::usage()
+        )),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

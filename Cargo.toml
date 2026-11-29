@@ -17,6 +17,10 @@ serde_json = "1"
 [profile.test]
 opt-level = 3
 
+# xtask (oracle, vice-suite) runs the emulator from a dev build.
+[profile.dev.package.badline-core]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
