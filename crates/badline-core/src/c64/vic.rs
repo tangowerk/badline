@@ -15,7 +15,8 @@
 //! cycles 55/56, MC is loaded and display switched on in cycle 58, three s-accesses per
 //! sprite (φ2, φ1, φ2) around its p-access, MCBASE advances in cycles 15/16. The fetched
 //! 24 bits are armed for the sprite's shift register, which starts at the next pixel
-//! whose X counter equals the sprite X coordinate. Light pen is not emulated.
+//! whose X counter equals the sprite X coordinate. Light pen: latch on the falling
+//! edge of the LP input, once per frame.
 
 /// Cycles per raster line (PAL 6569).
 pub const CYCLES_PER_LINE: u8 = 63;
@@ -37,6 +38,9 @@ pub fn column_of_x(x: u16) -> usize {
 
 /// Pixel index (0..8, 8 = none) of the left and right border edge in each cycle
 /// (index 1..=63), for CSEL = 0 (38 columns) and CSEL = 1 (40 columns).
+/// Light pen X latch: offset from the first pixel of the trigger cycle (verify).
+const LP_X_OFFSET: u16 = 8;
+
 const BORDER_EDGES: [[(u8, u8); 64]; 2] = {
     const fn at(cycle: usize, x: u16) -> u8 {
         let x0 = (X_ORIGIN + (cycle as u16 - 1) * 8) % X_WRAP;
@@ -112,6 +116,8 @@ pub struct VicMem<'a> {
     pub color: &'a [u8; 0x400],
     /// Bank base ($0000, $4000, $8000, $C000).
     pub bank: u16,
+    /// CPU data bus value of this cycle (seen in c-accesses while AEC is still high).
+    pub cpu_data: u8,
 }
 
 impl VicMem<'_> {
@@ -229,6 +235,18 @@ pub struct Vic {
 
     main_border: bool,
     vert_border: bool,
+    /// Left border edge passed in the previous cycle, decision pending until the CPU
+    /// access of that cycle is visible: first pixel of the edge (8 = none), the
+    /// framebuffer offset of that cycle and its pixels without the border.
+    left_pend: u8,
+    left_pend_base: u32,
+    left_pend_out: u64,
+
+    /// Light pen: input level (`true` = low), triggered this frame, latched X/2 and Y.
+    lp_low: bool,
+    lp_triggered: bool,
+    pub lpx: u8,
+    pub lpy: u8,
 
     /// Value read in the last φ1 access (seen by the CPU as open bus).
     pub phi1_data: u8,
@@ -288,6 +306,13 @@ impl Vic {
             mc_pair: 0,
             main_border: true,
             vert_border: true,
+            left_pend: 8,
+            left_pend_base: 0,
+            left_pend_out: 0,
+            lp_low: false,
+            lp_triggered: false,
+            lpx: 0,
+            lpy: 0,
             phi1_data: 0xFF,
             frame: 0,
             fb: Box::new([0; FB_WIDTH * FB_HEIGHT]),
@@ -321,8 +346,8 @@ impl Vic {
         match r {
             0x11 => (self.regs[r] & 0x7F) | (((self.raster_y >> 8) as u8) << 7),
             0x12 => self.raster_y as u8,
-            // Light pen is not emulated.
-            0x13 | 0x14 => 0,
+            0x13 => self.lpx,
+            0x14 => self.lpy,
             0x16 => self.regs[r] | 0xC0,
             0x18 => self.regs[r] | 0x01,
             0x19 => self.irq_latch | 0x70 | if self.irq() { 0x80 } else { 0 },
@@ -385,6 +410,10 @@ impl Vic {
     pub fn phi1(&mut self, mem: &VicMem) {
         let c = self.cycle;
         if c == 1 {
+            // A DEN write in the last cycle of line $30 still counts.
+            if self.raster_y == 0x30 && self.den() {
+                self.den_latch = true;
+            }
             if self.line == 0 {
                 self.frame += 1;
                 std::mem::swap(&mut self.fb, &mut self.last_frame);
@@ -394,8 +423,16 @@ impl Vic {
         } else if c == 2 && self.line == 0 {
             self.raster_y = 0;
             self.vcbase = 0;
+            self.lp_triggered = false;
             self.den_latch = false;
             self.refresh = 0xFF;
+        }
+
+        // The vertical border flip-flop follows RSEL/DEN every cycle; the left edge of
+        // the previous cycle is decided with the state after that cycle's CPU access.
+        self.vertical_border_check();
+        if self.left_pend != 8 {
+            self.left_edge_resolve();
         }
 
         // Raster compare: IRQ on the rising edge of the match.
@@ -482,9 +519,6 @@ impl Vic {
             0
         };
 
-        if c == 63 {
-            self.vertical_border_check();
-        }
         self.draw();
     }
 
@@ -510,8 +544,9 @@ impl Vic {
                 let addr = self.vm_base() | self.vc;
                 mem.read(addr) as u16 | ((mem.color[self.vc as usize] & 0x0F) as u16) << 8
             } else {
-                // AEC still with the CPU: the VIC reads $FF (verify the color nibble).
-                0x0FFF
+                // AEC still with the CPU: the VIC reads $FF as character and the low
+                // nibble of the CPU's data bus as color (Bauer).
+                0x00FF | ((mem.cpu_data & 0x0F) as u16) << 8
             };
         }
         self.cycle += 1;
@@ -615,6 +650,42 @@ impl Vic {
         } else if self.raster_y == top && self.den() {
             self.vert_border = false;
         }
+    }
+
+    #[cold]
+    fn left_edge_resolve(&mut self) {
+        let from = self.left_pend as usize;
+        self.left_pend = 8;
+        if !self.vert_border {
+            self.main_border = false;
+            let base = self.left_pend_base as usize;
+            let px = self.left_pend_out.to_le_bytes();
+            self.fb[base + from..base + 8].copy_from_slice(&px[from..]);
+        }
+    }
+
+    /// Light pen input level after the CPU access of this cycle (`true` = low).
+    /// The falling edge latches the beam position once per frame and raises ILP.
+    #[inline]
+    pub fn set_lightpen(&mut self, low: bool) {
+        if low != self.lp_low {
+            self.lp_low = low;
+            if low {
+                self.lightpen_trigger();
+            }
+        }
+    }
+
+    #[cold]
+    fn lightpen_trigger(&mut self) {
+        if self.lp_triggered {
+            return;
+        }
+        self.lp_triggered = true;
+        let x = (X_ORIGIN + (self.cycle as u16 - 1) * 8 + LP_X_OFFSET) % X_WRAP;
+        self.lpx = (x >> 1) as u8;
+        self.lpy = self.raster_y as u8;
+        self.irq_latch |= 0x08;
     }
 
     /// Render the 8 pixels of the current cycle into the framebuffer.
@@ -729,26 +800,17 @@ impl Vic {
             out = self.draw_sprites(out, fg, sp_starts);
         }
 
-        // Border flip-flops.
+        // Border flip-flops. At the left edge the main flip-flop stays set for now; the
+        // next cycle clears it (and repaints these pixels) if the vertical one is clear.
         if left_at < 8 || right_at < 8 {
-            let (top, bottom) = if ctrl1 & 0x08 != 0 {
-                (0x33, 0xFB)
-            } else {
-                (0x37, 0xF7)
-            };
             let mut mask = 0u64;
             for i in 0..8 {
                 if i == right_at {
                     self.main_border = true;
-                } else if i == left_at {
-                    if self.raster_y == bottom {
-                        self.vert_border = true;
-                    } else if self.raster_y == top && ctrl1 & 0x10 != 0 {
-                        self.vert_border = false;
-                    }
-                    if !self.vert_border {
-                        self.main_border = false;
-                    }
+                } else if i == left_at && self.main_border {
+                    self.left_pend = i as u8;
+                    self.left_pend_base = base as u32;
+                    self.left_pend_out = out;
                 }
                 if self.main_border {
                     mask |= 0xFF << (8 * i);
@@ -983,6 +1045,7 @@ mod tests {
                 chargen: &self.chargen,
                 color: &self.color,
                 bank: 0,
+                cpu_data: 0xFF,
             }
         }
     }
@@ -998,6 +1061,57 @@ mod tests {
         while !(v.line == line && v.cycle == cycle) {
             run(v, m, 1);
         }
+    }
+
+    /// Run one cycle with a register write in the CPU slot (between φ1 and φ2).
+    fn cycle_with_write(v: &mut Vic, m: &Mem, reg: u8, value: u8) {
+        v.phi1(&m.view());
+        v.write(reg, value);
+        v.phi2(&m.view());
+    }
+
+    #[test]
+    fn lightpen_latches_once_per_frame() {
+        let m = Mem::new();
+        let mut v = Vic::new();
+        to(&mut v, &m, 100, 20);
+        v.phi1(&m.view());
+        v.set_lightpen(true);
+        v.phi2(&m.view());
+        // Cycle 20 starts at X = $194 + 19 * 8 (mod 504) = 52; latched one cycle later.
+        assert_eq!((v.peek(0x13), v.peek(0x14)), (30, 100));
+        assert_eq!(v.peek(0x19) & 0x08, 0x08);
+        v.set_lightpen(false);
+        to(&mut v, &m, 150, 5);
+        v.set_lightpen(true);
+        assert_eq!(v.peek(0x14), 100, "only one trigger per frame");
+        v.set_lightpen(false);
+        to(&mut v, &m, 20, 5);
+        v.set_lightpen(true);
+        assert_eq!(v.peek(0x14), 20, "new frame, new trigger");
+    }
+
+    #[test]
+    fn den_written_in_last_cycle_of_line_30_enables_bad_lines() {
+        let m = Mem::new();
+        let mut v = Vic::new();
+        v.write(0x11, 0x0B); // DEN off, YSCROLL 3
+        to(&mut v, &m, 0x30, 63);
+        cycle_with_write(&mut v, &m, 0x11, 0x1B);
+        to(&mut v, &m, 0x33, 2);
+        assert!(v.bad_line);
+    }
+
+    #[test]
+    fn vertical_border_opens_with_den_only_in_cycle_1_of_line_33() {
+        let m = Mem::new();
+        let mut v = Vic::new();
+        v.write(0x11, 0x1B);
+        to(&mut v, &m, 0x33, 1);
+        // DEN is cleared by the CPU in cycle 1 and stays off for the rest of the line.
+        cycle_with_write(&mut v, &m, 0x11, 0x0B);
+        to(&mut v, &m, 0x33, 40);
+        assert!(!v.vert_border && !v.main_border);
     }
 
     #[test]

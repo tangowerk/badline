@@ -29,6 +29,9 @@ use flags::*;
 pub trait Bus {
     fn read(&mut self, addr: u16) -> u8;
     fn write(&mut self, addr: u16, value: u8);
+    /// A read cycle with RDY low: the address is on the bus, but the CPU waits.
+    #[inline]
+    fn stalled_read(&mut self, _addr: u16) {}
 }
 
 /// Pending interrupt sequence kind.
@@ -250,6 +253,7 @@ impl Cpu {
     fn rd<B: Bus>(&mut self, bus: &mut B, addr: u16) -> u8 {
         if !self.rdy {
             self.stalled = true;
+            bus.stalled_read(addr);
             return 0xFF;
         }
         bus.read(addr)

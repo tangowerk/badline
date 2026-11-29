@@ -110,10 +110,6 @@ impl Entry {
         if self.dir.starts_with("C64/carts") || self.prg.is_empty() {
             return Some("cartridge".into());
         }
-        // Light pen dropped (SPEC "Decisions (M4b)").
-        if self.dir.starts_with("VICII/lp") {
-            return Some("light pen".into());
-        }
         for o in &self.options {
             let (key, _) = o.split_once(':').unwrap_or((o, ""));
             match key {

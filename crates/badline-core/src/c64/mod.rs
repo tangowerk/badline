@@ -49,6 +49,9 @@ pub struct C64Bus {
     /// Value left on the data bus by the VIC's φ1 fetch; seen on reads of unmapped
     /// addresses (open bus) and in the upper nibble of color RAM reads.
     pub phi1_data: u8,
+    /// Last value on the data bus in a CPU cycle (read, write, or the byte at the
+    /// address of a read stalled by RDY).
+    pub cpu_data: u8,
     /// Current cycle (for time-dependent behaviour like floating port bits).
     pub now: u64,
     map: Map,
@@ -80,6 +83,7 @@ impl C64Bus {
             input: Input::default(),
             exit_code: None,
             phi1_data: 0xFF,
+            cpu_data: 0xFF,
             now: 0,
             map: pla::decode(Lines::from_mode(31)),
         };
@@ -206,6 +210,7 @@ impl C64Bus {
             chargen: &self.roms.chargen,
             color: &self.color,
             bank,
+            cpu_data: self.cpu_data,
         };
         self.vic.phi1(&mem);
         self.phi1_data = self.vic.phi1_data;
@@ -220,6 +225,7 @@ impl C64Bus {
             chargen: &self.roms.chargen,
             color: &self.color,
             bank,
+            cpu_data: self.cpu_data,
         };
         self.vic.phi2(&mem);
     }
@@ -228,6 +234,26 @@ impl C64Bus {
 impl Bus for C64Bus {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
+        let v = self.read_io(addr);
+        self.cpu_data = v;
+        v
+    }
+
+    #[inline]
+    fn stalled_read(&mut self, addr: u16) {
+        self.cpu_data = self.peek(addr);
+    }
+
+    #[inline]
+    fn write(&mut self, addr: u16, value: u8) {
+        self.cpu_data = value;
+        self.write_io(addr, value);
+    }
+}
+
+impl C64Bus {
+    #[inline]
+    fn read_io(&mut self, addr: u16) -> u8 {
         if (0xD000..0xD400).contains(&addr) && self.map.read[0xD] == Target::Io {
             return self.vic.read(addr as u8);
         }
@@ -247,7 +273,7 @@ impl Bus for C64Bus {
     }
 
     #[inline]
-    fn write(&mut self, addr: u16, value: u8) {
+    fn write_io(&mut self, addr: u16, value: u8) {
         match addr {
             0 | 1 => {
                 if addr == 0 {
@@ -320,6 +346,11 @@ impl C64 {
         self.cpu.irq = self.bus.vic.irq() || self.bus.cia1.irq;
         self.cpu.nmi = self.bus.cia2.irq || self.bus.input.restore;
         self.cpu.tick(&mut self.bus);
+        let lp = self
+            .bus
+            .input
+            .lightpen_low(self.bus.cia1.pa_out(), self.bus.cia1.pb_out());
+        self.bus.vic.set_lightpen(lp);
         self.bus.vic_phi2();
         self.bus.cia1.tick();
         self.bus.cia2.tick();
