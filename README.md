@@ -2,9 +2,10 @@
 
 A cycle-exact, modern C64 emulator written in Rust.
 
-> Status: **early development (milestone M1)** – the MOS 6510 CPU core is done and
-> verified; the rest of the C64 (VIC-II, CIA, SID, 1541) is next. There is no
-> graphical frontend yet.
+> Status: **early development (milestone M2)** – the MOS 6510 CPU core and the C64
+> memory map are done; the stock KERNAL boots to BASIC `READY.` headless. VIC-II,
+> CIA and SID are still placeholders, so there is no video, sound or keyboard
+> matrix yet, and no graphical frontend.
 
 ## Goals
 
@@ -28,7 +29,11 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
 - Passes all 2,560,000 [SingleStepTests 6502](https://github.com/SingleStepTests/65x02)
   cases (registers, memory **and** per-cycle bus trace) and Klaus Dormann's
   6502 functional test.
-- ~170 MHz on a bare CPU (≈170× PAL realtime) on a modern desktop.
+- C64 memory map: 6510 I/O port ($00/$01), PLA banking for all 32
+  LORAM/HIRAM/CHAREN/GAME/EXROM modes (incl. Ultimax), 4-bit color RAM, I/O
+  mirrors, open bus.
+- ~170 MHz on a bare CPU, ~150 MHz as a C64 with stub I/O (≈150× PAL realtime)
+  on a modern desktop.
 
 ## Build & test
 
@@ -43,17 +48,21 @@ Test data is never committed; `xtask fetch` pins upstream commits and checksums.
 ## CLI
 
 ```sh
+badline roms fetch                                           # download the stock ROMs (see below)
+badline c64 --type 'PRINT 6*7\n'                             # boot, type, print the text screen
+badline c64 --prg hello.prg                                  # boot, load, RUN
 badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
-badline bench                                                # speed vs PAL realtime
+badline bench [--c64]                                        # speed vs PAL realtime
 badline mcp                                                  # MCP server on 127.0.0.1:6464/mcp
 ```
 
 ### MCP
 
 `badline mcp` serves the [Model Context Protocol](https://modelcontextprotocol.io)
-over streamable HTTP (localhost only). Tools: `machine_reset`, `load_file`,
-`write_memory`, `read_memory`, `get_registers`, `set_registers`, `step`, `run`,
-`breakpoints`, `disassemble`.
+over streamable HTTP (localhost only). It runs a C64 when ROMs are available,
+otherwise the bare 6510 machine. Tools: `machine_reset`, `load_file`,
+`screen_text`, `type_text`, `write_memory`, `read_memory`, `get_registers`,
+`set_registers`, `step`, `run`, `breakpoints`, `disassemble`.
 
 ```sh
 claude mcp add --transport http badline http://127.0.0.1:6464/mcp
@@ -61,8 +70,14 @@ claude mcp add --transport http badline http://127.0.0.1:6464/mcp
 
 ## ROMs
 
-badline does not ship Commodore ROMs. The emulator will offer to download them
-from well-known sources on request.
+badline does not ship Commodore ROMs. On request, `badline roms fetch` downloads
+the original images (BASIC 901226-01, KERNAL 901227-03, character ROM 901225-01)
+from [zimmers.net](https://www.zimmers.net/anonftp/pub/cbm/firmware/computers/c64/)
+and verifies them by SHA-256; you are responsible for having the right to use
+them. ROM directory lookup: `--roms`/`--dir`, `$BADLINE_ROMS`, `./roms`, then the
+platform data directory (e.g. `~/.local/share/badline/roms`). `badline roms
+status` shows what was found; custom images of the right size (e.g. alternative
+KERNALs) are accepted.
 
 ## Clean-room policy
 

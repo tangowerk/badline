@@ -1,5 +1,5 @@
-//! Bare test machine: a 6510 core on a flat 64 KiB RAM bus (no C64 memory map).
-//! Used by the CPU test suites, the headless runner and the M1 MCP server.
+//! Common machine interface plus the bare test machine: a 6510 core on a flat 64 KiB
+//! RAM bus (no C64 memory map), used by the CPU test suites and the headless runner.
 
 use crate::cpu::{Bus, Cpu};
 
@@ -57,6 +57,60 @@ pub enum StopReason {
     Jammed,
 }
 
+/// Interface shared by all machines (bare test machine, C64) for runners and debuggers.
+pub trait Machine {
+    fn cpu(&self) -> &Cpu;
+    fn cpu_mut(&mut self) -> &mut Cpu;
+    /// Advance the whole machine by one φ2 cycle.
+    fn tick(&mut self);
+    /// Side-effect-free read through the CPU's current memory view.
+    fn peek(&self, addr: u16) -> u8;
+    /// Write through the CPU's current memory view (like a CPU write cycle).
+    fn poke(&mut self, addr: u16, value: u8);
+    /// Copy a program image into memory (RAM on machines with banking).
+    fn load(&mut self, addr: u16, data: &[u8]);
+    fn breakpoints(&self) -> &[u16];
+    fn breakpoints_mut(&mut self) -> &mut Vec<u16>;
+
+    /// Execute ticks until the current instruction completes; returns cycles used.
+    fn step(&mut self) -> u32 {
+        let mut n = 0;
+        loop {
+            self.tick();
+            n += 1;
+            let cpu = self.cpu();
+            if cpu.at_instruction_boundary() || cpu.is_jammed() || n > 10_000 {
+                return n;
+            }
+        }
+    }
+
+    /// Run instruction by instruction until a stop condition or `max_cycles` is reached.
+    /// Breakpoints are checked before executing the instruction at PC, except at the
+    /// starting PC (so a run can resume from a breakpoint).
+    fn run(&mut self, max_cycles: u64) -> StopReason {
+        let start = self.cpu().cycles;
+        let mut first = true;
+        loop {
+            if self.cpu().is_jammed() {
+                return StopReason::Jammed;
+            }
+            let pc = self.cpu().pc;
+            if !first && self.breakpoints().contains(&pc) {
+                return StopReason::Breakpoint(pc);
+            }
+            first = false;
+            if self.cpu().cycles - start >= max_cycles {
+                return StopReason::CycleLimit;
+            }
+            self.step();
+            if self.cpu().pc == pc && self.cpu().at_instruction_boundary() {
+                return StopReason::Trap(pc);
+            }
+        }
+    }
+}
+
 /// CPU + flat RAM.
 pub struct BareMachine {
     pub cpu: Cpu,
@@ -94,29 +148,38 @@ impl BareMachine {
         self.cpu.step_instruction(&mut self.bus)
     }
 
-    /// Run instruction by instruction until a stop condition or `max_cycles` is reached.
-    /// Breakpoints are checked before executing the instruction at PC, except at the
-    /// starting PC (so a run can resume from a breakpoint).
     pub fn run(&mut self, max_cycles: u64) -> StopReason {
-        let start = self.cpu.cycles;
-        let mut first = true;
-        loop {
-            if self.cpu.is_jammed() {
-                return StopReason::Jammed;
-            }
-            let pc = self.cpu.pc;
-            if !first && self.breakpoints.contains(&pc) {
-                return StopReason::Breakpoint(pc);
-            }
-            first = false;
-            if self.cpu.cycles - start >= max_cycles {
-                return StopReason::CycleLimit;
-            }
-            self.step();
-            if self.cpu.pc == pc && self.cpu.at_instruction_boundary() {
-                return StopReason::Trap(pc);
-            }
-        }
+        Machine::run(self, max_cycles)
+    }
+}
+
+impl Machine for BareMachine {
+    fn cpu(&self) -> &Cpu {
+        &self.cpu
+    }
+    fn cpu_mut(&mut self) -> &mut Cpu {
+        &mut self.cpu
+    }
+    fn tick(&mut self) {
+        self.cpu.tick(&mut self.bus);
+    }
+    fn step(&mut self) -> u32 {
+        self.cpu.step_instruction(&mut self.bus)
+    }
+    fn peek(&self, addr: u16) -> u8 {
+        self.bus.mem[addr as usize]
+    }
+    fn poke(&mut self, addr: u16, value: u8) {
+        self.bus.mem[addr as usize] = value;
+    }
+    fn load(&mut self, addr: u16, data: &[u8]) {
+        BareMachine::load(self, addr, data);
+    }
+    fn breakpoints(&self) -> &[u16] {
+        &self.breakpoints
+    }
+    fn breakpoints_mut(&mut self) -> &mut Vec<u16> {
+        &mut self.breakpoints
     }
 }
 

@@ -1,12 +1,15 @@
 //! `badline` – headless runner, benchmark and MCP server.
 
 mod mcp;
+mod roms;
 mod util;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
 use badline_core::PAL_CPU_HZ;
+use badline_core::c64::C64;
 use badline_core::machine::BareMachine;
 use clap::{Parser, Subcommand};
 
@@ -38,7 +41,29 @@ enum Cmd {
         #[arg(long)]
         trace: bool,
     },
-    /// Measure core speed (bare CPU) against PAL realtime.
+    /// Boot a C64 (stock ROMs), optionally load a PRG and type text; print the screen.
+    C64 {
+        /// PRG to load after boot (BASIC programs are started with RUN).
+        #[arg(long)]
+        prg: Option<String>,
+        /// Text to type after boot (and after loading); `\n` = RETURN.
+        #[arg(long = "type")]
+        text: Option<String>,
+        /// Cycles to run after the last input (default ≈ 1 s PAL).
+        #[arg(long, default_value_t = 1_000_000)]
+        cycles: u64,
+        #[arg(long)]
+        roms: Option<PathBuf>,
+    },
+    /// Show, or download, the C64 system ROMs.
+    Roms {
+        #[command(subcommand)]
+        action: RomsCmd,
+        /// ROM directory (default: $BADLINE_ROMS, ./roms, or the platform data dir).
+        #[arg(long, global = true)]
+        dir: Option<PathBuf>,
+    },
+    /// Measure core speed against PAL realtime.
     Bench {
         /// Program to run (default: built-in ALU loop).
         file: Option<String>,
@@ -48,12 +73,28 @@ enum Cmd {
         pc: Option<u16>,
         #[arg(long, default_value_t = 200_000_000)]
         cycles: u64,
+        /// Benchmark the C64 (boot + BASIC idle loop) instead of the bare CPU.
+        #[arg(long)]
+        c64: bool,
+        #[arg(long)]
+        roms: Option<PathBuf>,
     },
     /// Serve the MCP endpoint (streamable HTTP).
     Mcp {
         #[arg(long, default_value = "127.0.0.1:6464")]
         listen: String,
+        /// ROM directory for the C64 machine.
+        #[arg(long)]
+        roms: Option<PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum RomsCmd {
+    /// Show which ROMs are present and whether they are the stock images.
+    Status,
+    /// Download the stock ROMs from zimmers.net (SHA-256 verified).
+    Fetch,
 }
 
 fn main() -> ExitCode {
@@ -66,13 +107,37 @@ fn main() -> ExitCode {
             max_cycles,
             trace,
         } => run(&file, load, pc, max_cycles, trace),
+        Cmd::C64 {
+            prg,
+            text,
+            cycles,
+            roms,
+        } => c64(prg.as_deref(), text.as_deref(), cycles, roms.as_deref()),
+        Cmd::Roms { action, dir } => {
+            let dir = roms::resolve_dir(dir.as_deref());
+            match action {
+                RomsCmd::Status => {
+                    print!("{}", roms::status(&dir));
+                    Ok(())
+                }
+                RomsCmd::Fetch => roms::fetch(&dir).map(|s| print!("{s}")),
+            }
+        }
         Cmd::Bench {
             file,
             load,
             pc,
             cycles,
-        } => bench(file.as_deref(), load, pc, cycles),
-        Cmd::Mcp { listen } => mcp::serve(&listen),
+            c64,
+            roms,
+        } => {
+            if c64 {
+                bench_c64(cycles, roms.as_deref())
+            } else {
+                bench(file.as_deref(), load, pc, cycles)
+            }
+        }
+        Cmd::Mcp { listen, roms } => mcp::serve(&listen, roms::resolve_dir(roms.as_deref())),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -115,6 +180,57 @@ fn run(
     };
     println!("stop: {stop}");
     println!("{}", util::regs_line(&m.cpu));
+    Ok(())
+}
+
+fn c64(
+    prg: Option<&str>,
+    text: Option<&str>,
+    cycles: u64,
+    roms_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let roms = roms::load(&roms::resolve_dir(roms_dir))?;
+    let mut m = C64::new(roms);
+    if !m.run_until_ready(10_000_000) {
+        return Err(format!(
+            "no READY. after 10M cycles\n{}",
+            m.screen_text().join("\n")
+        ));
+    }
+    let mut typed = text.map(|t| t.replace("\\n", "\n")).unwrap_or_default();
+    if let Some(path) = prg {
+        let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let (start, end) = m.load_prg(&data)?;
+        eprintln!("loaded {path}: ${start:04X}-${:04X}", end.wrapping_sub(1));
+        if start == 0x0801 && text.is_none() {
+            typed = "RUN\n".into();
+        }
+    }
+    if !typed.is_empty() && !m.type_text(&typed, 50_000_000) {
+        return Err("keyboard buffer not consumed (is BASIC waiting for input?)".into());
+    }
+    m.run_cycles(cycles);
+    for line in m.screen_text() {
+        println!("{line}");
+    }
+    eprintln!("{}", util::regs_line(&m.cpu));
+    Ok(())
+}
+
+fn bench_c64(cycles: u64, roms_dir: Option<&std::path::Path>) -> Result<(), String> {
+    let roms = roms::load(&roms::resolve_dir(roms_dir))?;
+    let mut m = C64::new(roms);
+    let t = Instant::now();
+    m.run_cycles(cycles);
+    let secs = t.elapsed().as_secs_f64();
+    let mhz = cycles as f64 / secs / 1e6;
+    println!(
+        "{cycles} cycles in {secs:.3} s = {mhz:.1} MHz = {:.1}x PAL realtime (C64, stub I/O)",
+        cycles as f64 / secs / PAL_CPU_HZ
+    );
+    if !m.screen_contains("READY.") {
+        return Err("C64 did not reach READY.".into());
+    }
     Ok(())
 }
 
