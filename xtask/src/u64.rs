@@ -5,8 +5,8 @@
 //! local (`target/u64/`).
 //!
 //! Host from `BADLINE_U64_HOST`, optional `BADLINE_U64_PASSWORD` (X-Password header).
-//! Configuration changes are volatile: every run restores the flash config at the end;
-//! `save_to_flash` and `poweroff` are never used.
+//! Configuration changes are volatile: every run writes the previous values back at
+//! the end; `save_to_flash` and `poweroff` are never used.
 
 use std::io::Read;
 use std::net::UdpSocket;
@@ -106,9 +106,28 @@ impl Client {
         ))
     }
 
-    /// Back to the saved (flash) configuration.
-    pub fn restore_config(&self) -> Result<(), String> {
-        self.put("configs:load_from_flash")
+    /// Current value of a config item (`"current"` field of the item JSON).
+    pub fn get_config(&self, category: &str, item: &str) -> Result<String, String> {
+        let enc = |s: &str| s.replace(' ', "%20");
+        let mut resp = self
+            .auth(ureq::get(format!(
+                "{}/configs/{}/{}",
+                self.base,
+                enc(category),
+                enc(item)
+            )))
+            .call()
+            .map_err(|e| format!("U64 config {item}: {e}"))?;
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        let rest = body
+            .split_once("\"current\"")
+            .and_then(|(_, r)| r.split_once('"'))
+            .map(|(_, r)| r)
+            .ok_or_else(|| format!("U64 config {item}: no current value"))?;
+        Ok(rest.split('"').next().unwrap_or_default().to_string())
     }
 
     /// Record `seconds` of the stereo audio stream (left/right i16 interleaved).
@@ -173,6 +192,8 @@ impl Client {
         Ok((samples, lost))
     }
 }
+
+const CATEGORY: &str = "UltiSID Configuration";
 
 /// UltiSID settings that stand in for a 6581 until real chips arrive (SPEC M6).
 const PROFILES: &[(&str, &[(&str, &str)])] = &[
@@ -286,13 +307,17 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
 
 fn u64_side(o: &Options, prg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     let u = Client::from_env()?;
+    // Snapshot the values we change and write them back afterwards (load_from_flash
+    // does not revert runtime changes on firmware 3.15a).
+    let mut saved: Vec<(&str, String)> = Vec::new();
     if let Some(p) = &o.profile {
         let (_, items) = PROFILES
             .iter()
             .find(|(n, _)| n == p)
             .ok_or_else(|| format!("unknown profile {p}"))?;
         for (item, value) in *items {
-            u.set_config("UltiSID Configuration", item, value)?;
+            saved.push((item, u.get_config(CATEGORY, item)?));
+            u.set_config(CATEGORY, item, value)?;
         }
     }
     let result = (|| {
@@ -324,7 +349,9 @@ fn u64_side(o: &Options, prg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
             .collect::<Result<Vec<_>, _>>()?;
         Ok((dumps, audio))
     })();
-    let restore = u.restore_config();
+    let restore: Result<(), String> = saved
+        .iter()
+        .try_for_each(|(item, value)| u.set_config(CATEGORY, item, value));
     let (dumps, audio) = result?;
     restore?;
     if let Some((samples, lost)) = audio {
