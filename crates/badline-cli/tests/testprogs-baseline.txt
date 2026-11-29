@@ -95,16 +95,6 @@ CIA/tod/hzsync5.prg+vicii-pal | fail | exit code $FF
 CIA/tod/hzsync6.prg+vicii-pal | fail | exit code $FF
 CIA/tod/powerup.prg | fail | exit code $FF
 CIA/tod/read-latch.prg+vicii-pal | fail | exit code $FF
-VICII/colorfetchbug/bitmap.prg:screenshot+vicii-pal | fail | 2094 pixels differ, first at (40, 32)
-VICII/colorfetchbug/main.prg:screenshot+vicii-pal | fail | 5233 pixels differ, first at (41, 32)
-VICII/colorfetchbug/main2.prg:screenshot+vicii-pal | fail | 5029 pixels differ, first at (48, 32)
-VICII/colorfetchbug/main3.prg:screenshot+vicii-pal | fail | 5234 pixels differ, first at (48, 32)
-VICII/colorfetchbug/main4.prg:screenshot+vicii-pal | fail | 5290 pixels differ, first at (48, 32)
-VICII/dmadelay/test1-2a-18.prg:screenshot+vicii-pal | fail | 8232 pixels differ, first at (33, 35)
-VICII/dmadelay/test2-28-18.prg:screenshot+vicii-pal | fail | 8238 pixels differ, first at (33, 35)
-VICII/dmadelay/test3-28-1a.prg:screenshot+vicii-pal | fail | 8236 pixels differ, first at (33, 35)
-VICII/screenpos/screenpos.prg:screenshot+vicii-pal | vice-fails | 12088 pixels differ, first at (81, 33)
-VICII/sequencer-bug/bug.prg:screenshot+vicii-pal | vice-fails | 13162 pixels differ, first at (44, 0)
 VICII/split-tests/fetchsplit/fetchsplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 267 pixels differ, first at (172, 42)
 VICII/split-tests/modesplit/modesplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 3932 pixels differ, first at (297, 42)
 VICII/spriteenable/spriteenable1.prg:screenshot+vicii-pal | vice-fails | 412 pixels differ, first at (96, 35)
