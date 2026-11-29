@@ -244,6 +244,12 @@ pub struct Vic {
     /// Sprites crunched in this line's cycle 15 (no MCBASE increment in cycle 16).
     sp_crunched: u8,
     sp_armed: u8,
+    /// Sprites whose display was switched on in this line's cycle 58 (armed with the
+    /// bus data their s-access cycles saw without DMA, sbsprf24-164).
+    sp_new: u8,
+    /// Sprites whose display was switched off in this line's cycle 58 (DMA ended in
+    /// cycle 16): armed data still starts before X(58, 0), then it is dropped.
+    sp_gone: u8,
     sp_shifting: u8,
     /// Sprite X coordinates (with MSB), priority, multicolor and X expansion as seen by
     /// the sprite sequencers: one window behind the registers (spritex/testsuite: a
@@ -344,6 +350,8 @@ impl Vic {
             sp_exp: 0xFF,
             sp_crunched: 0,
             sp_armed: 0,
+            sp_new: 0,
+            sp_gone: 0,
             sp_shifting: 0,
             sp_x: [0; 8],
             sp_pri: 0,
@@ -542,7 +550,16 @@ impl Vic {
             58 => {
                 let ymatch = self.sprite_y_match();
                 self.sp_mc = self.sp_mcbase;
-                self.sp_display |= self.sp_dma & ymatch;
+                // A sprite switched on here starts at an X match later in this line
+                // with whatever its data buffer holds (sbsprf24-164: sprite 6 at $164
+                // shows the bus data of its own s-access cycles 7/8).
+                self.sp_new = self.sp_dma & ymatch & !self.sp_display;
+                // Display ends here, not with the DMA in cycle 16: sprites 3-5 in
+                // sbsprf24 still show their last row after cycle 16, sprite 6 at $164
+                // (same fetch cycles, X match after cycle 58) does not.
+                self.sp_gone = self.sp_display & !self.sp_dma;
+                self.sp_display = (self.sp_display & !self.sp_gone) | self.sp_new;
+                self.sp_armed |= self.sp_new;
                 if self.rc == 7 {
                     self.vcbase = self.vc;
                     if !self.bad_line {
@@ -577,7 +594,10 @@ impl Vic {
                     if self.sp_dma & (1 << n) != 0 {
                         self.s_access(mem, n, 8)
                     } else {
-                        mem.read(0x3FFF)
+                        // Without DMA the data buffer still latches the idle access.
+                        let v = mem.read(0x3FFF);
+                        self.sp_data[n] = (self.sp_data[n] & !0xFF00) | (v as u32) << 8;
+                        v
                     }
                 }
             },
@@ -598,6 +618,12 @@ impl Vic {
         let slot = SPRITE_SLOT[c as usize];
         let n = (slot & 7) as usize;
         let dma = slot != NO_SPRITE && self.sp_dma & (1 << n) != 0;
+        if slot != NO_SPRITE && !dma {
+            // Without DMA the CPU has the bus in φ2; the sprite's data buffer latches
+            // its data bus (sbsprf24: first and third byte).
+            let shift = if slot & 8 != 0 { 0 } else { 16 };
+            self.sp_data[n] = (self.sp_data[n] & !(0xFF << shift)) | (mem.cpu_data as u32) << shift;
+        }
         if dma && slot & 8 != 0 {
             // The third byte completes the line's data: the sprite can start at an X
             // match from the window's last pixel on (spritex test 16: X = 367 for
@@ -710,7 +736,6 @@ impl Vic {
                     }
                     if *mb == 63 {
                         self.sp_dma &= !(1 << n);
-                        self.sp_display &= !(1 << n);
                     }
                 }
             }
@@ -796,11 +821,19 @@ impl Vic {
             if slot & 8 == 0 { (bit, 0) } else { (0, bit) }
         };
         let sp_starts = if self.sp_armed != 0 {
-            self.sprite_starts(window_x(cycle), load_p, load_s)
+            let (late, gone) = if cycle == 58 {
+                (self.sp_new, self.sp_gone)
+            } else {
+                (0, 0)
+            };
+            self.sprite_starts(window_x(cycle), load_p, load_s, late, gone)
         } else {
             0
         };
         let sprites = self.sp_shifting != 0 || sp_starts != 0;
+        if cycle == 58 {
+            self.sp_armed &= !self.sp_gone;
+        }
 
         let mut out;
         if self.main_border && left_at == 8 && !sprites {
@@ -1031,7 +1064,7 @@ impl Vic {
     /// Armed sprites whose X coordinate lies in the 8 pixels starting at `x0`: bit n of
     /// the result's low byte, start pixel of sprite n in bits 8 + 3n.. (3 bits each).
     #[inline]
-    fn sprite_starts(&self, x0: u16, load_p: u8, load_s: u8) -> u32 {
+    fn sprite_starts(&self, x0: u16, load_p: u8, load_s: u8, late: u8, gone: u8) -> u32 {
         let mut r = 0u32;
         for n in 0..8 {
             if self.sp_armed & (1 << n) != 0 {
@@ -1043,6 +1076,12 @@ impl Vic {
                     (0, 3)
                 } else if load_s & (1 << n) != 0 {
                     (7, 8)
+                } else if late & (1 << n) != 0 {
+                    // Display switched on in cycle 58: from X(58, 0) = $164 on.
+                    (4, 8)
+                } else if gone & (1 << n) != 0 {
+                    // Display switched off in cycle 58: up to X(58, 0).
+                    (0, 4)
                 } else {
                     (0, 8)
                 };
@@ -1707,5 +1746,32 @@ mod tests {
         assert_eq!(extent(&v, 1), Some(((61, 81), (100, 123))));
         run(&mut v, &m, 63 * 312);
         assert_eq!(extent(&v, 1), None);
+    }
+
+    /// Lines in which sprite 3 starts shifting (checked after cycle 59's window).
+    fn sprite3_lines(x: u8) -> Vec<u16> {
+        let (mut v, m) = sprite_setup(0xFF);
+        v.write(0x15, 0x08);
+        v.write(0x06, x);
+        v.write(0x07, 60);
+        v.write(0x10, 0x08);
+        let mut lines = Vec::new();
+        for line in 50..90 {
+            to(&mut v, &m, line, 60);
+            if v.sp_shifting & 0x08 != 0 {
+                lines.push(line);
+            }
+            v.sp_shifting = 0;
+        }
+        lines
+    }
+
+    #[test]
+    fn sprite_at_x_164_starts_in_its_y_line() {
+        // X >= $164 matches after the display switch in cycle 58: the sprite starts in
+        // line Y with stale buffer data, and the row fetched in the line after DMA end
+        // is dropped with the display in cycle 58 (sbsprf24-164).
+        assert_eq!(sprite3_lines(0x63), (61..82).collect::<Vec<_>>());
+        assert_eq!(sprite3_lines(0x64), (60..81).collect::<Vec<_>>());
     }
 }
