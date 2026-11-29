@@ -109,6 +109,8 @@ pub struct Voice {
     saw_combo: bool,
     noise_combo: bool,
     noise_cache: u16,
+    /// Phase 1 in the test-release cycle: the test line still feeds the feedback.
+    release_phase: bool,
     period: u16,
     period_dirty: bool,
 }
@@ -150,6 +152,7 @@ impl Default for Voice {
             saw_combo: false,
             noise_combo: false,
             noise_cache: 0,
+            release_phase: false,
             period: RATE_PERIOD[0],
             period_dirty: true,
         };
@@ -186,6 +189,12 @@ impl Voice {
     /// "noise lockup") – only while shifting (VICE noisewriteback readme).
     #[inline]
     fn noise_phase1(&mut self) {
+        let out = self.out;
+        self.noise_phase1_with(out);
+    }
+
+    #[inline]
+    fn noise_phase1_with(&mut self, out: u16) {
         // Output lines pulled low by a combined waveform: they hold the tap bits low
         // both as shift source and as latched destination.
         let mut pull = 0u32;
@@ -201,7 +210,7 @@ impl Voice {
                 (4, 0),
             ];
             for (o, bit) in MAP {
-                if (self.out >> o) & 1 == 0 {
+                if (out >> o) & 1 == 0 {
                     pull |= 1 << bit;
                 }
             }
@@ -209,7 +218,7 @@ impl Voice {
         let r = self.lfsr & !pull;
         // Test bit is ORed into the bit-22 feedback input (noise-reset diagram in VICE
         // testprogs: test + reset OR → EOR).
-        let test = (self.ctrl & TEST != 0) as u32;
+        let test = (self.ctrl & TEST != 0 || self.release_phase) as u32;
         let fb = (((r >> 22) | test) ^ (r >> 17)) & 1;
         let l = (((r << 1) & 0x7F_FFFF) | fb) & !pull;
         self.noise_latch = l;
@@ -278,6 +287,27 @@ impl Voice {
             self.acc &= !0x80_0000;
         }
         self.out = v;
+    }
+
+    /// Waveform output for the current accumulator without side effects (ring source
+    /// accumulator `src_acc`).
+    fn wave_value(&self, src_acc: u32) -> u16 {
+        if self.ctrl & 0xF0 == 0 {
+            return self.out;
+        }
+        let acc = self.acc;
+        let msb = (acc ^ (!src_acc & self.ring_m)) >> 23 & 1;
+        let tri = (((acc ^ 0u32.wrapping_sub(msb)) >> 11) & 0xFFF) as u16;
+        let saw = (acc >> 12) as u16;
+        let pulse = if self.ctrl & TEST != 0 || saw >= self.pw {
+            0xFFF
+        } else {
+            0
+        };
+        (tri | self.m_tri)
+            & (saw | self.m_saw)
+            & (pulse | self.m_pulse)
+            & (self.noise_cache | self.m_noise)
     }
 
     /// Decode the waveform selection after a control register write.
@@ -391,7 +421,13 @@ impl Voice {
         if v & TEST != 0 {
             self.acc = 0;
         } else if old & TEST != 0 {
-            // Release: phase 2 of the shift follows (the latch becomes active).
+            // Release: phase 1 still runs in this cycle, already with the new
+            // waveform's output lines (VICE noise_writeback_test1 / wb_testsuite),
+            // then phase 2 follows (the latch becomes active).
+            let v = self.wave_value(0);
+            self.release_phase = true;
+            self.noise_phase1_with(v);
+            self.release_phase = false;
             self.test_cycles = 0;
             self.noise_pipe = 2;
         }
