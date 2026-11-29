@@ -113,6 +113,8 @@ pub struct Voice {
     release_phase: bool,
     period: u16,
     period_dirty: bool,
+    /// Cycles left in which the gate/state pipelines still move.
+    busy: u8,
 }
 
 impl Default for Voice {
@@ -155,6 +157,7 @@ impl Default for Voice {
             release_phase: false,
             period: RATE_PERIOD[0],
             period_dirty: true,
+            busy: 8,
         };
         v.noise_cache = v.noise_out();
         v
@@ -330,6 +333,7 @@ impl Voice {
             self.env = self.env.wrapping_add(1);
             if self.env == 0xFF {
                 self.state = EnvState::Decay;
+                self.busy = 8;
             }
         } else {
             if !bypass {
@@ -369,25 +373,29 @@ impl Voice {
     #[inline]
     fn clock_env(&mut self) {
         self.env_prev = self.env;
-        self.gate_hist = (self.gate_hist << 1) | (self.ctrl & GATE);
-        let g = (self.gate_hist >> GATE_DELAY) & 1 != 0;
-        if g != self.gate_seen {
-            self.gate_seen = g;
-            if g {
-                self.hold_zero = false;
-                self.state = EnvState::Attack;
-            } else {
-                self.state = EnvState::Release;
+        // Gate and state flag pipelines only move for a few cycles after a change.
+        if self.busy > 0 {
+            self.busy -= 1;
+            self.gate_hist = (self.gate_hist << 1) | (self.ctrl & GATE);
+            let g = (self.gate_hist >> GATE_DELAY) & 1 != 0;
+            if g != self.gate_seen {
+                self.gate_seen = g;
+                if g {
+                    self.hold_zero = false;
+                    self.state = EnvState::Attack;
+                } else {
+                    self.state = EnvState::Release;
+                }
+                self.busy = 8;
             }
+            // Flag histories (bit k = k cycles ago).
+            self.att_hist = (self.att_hist << 1) | (self.state == EnvState::Attack) as u8;
+            self.rel_hist = (self.rel_hist << 1) | (self.state == EnvState::Release) as u8;
+            self.period_dirty = true;
         }
-        // Flag histories (bit k = k cycles ago).
-        self.att_hist = (self.att_hist << 1) | (self.state == EnvState::Attack) as u8;
-        self.rel_hist = (self.rel_hist << 1) | (self.state == EnvState::Release) as u8;
         // The rate period follows the state late: release by 1 cycle, attack by 2 –
-        // a note start spends one cycle at the decay rate (env_test_ra_0100). Only
-        // recomputed while the flags move (4-bit window) or after AD/SR writes.
-        let moving = |h: u8| h & 0x0F != 0 && h & 0x0F != 0x0F;
-        if self.period_dirty || moving(self.att_hist) || moving(self.rel_hist) {
+        // a note start spends one cycle at the decay rate (env_test_ra_0100).
+        if self.period_dirty {
             self.period_dirty = false;
             let att = (self.att_hist >> 2) & 1 != 0;
             let rel = (self.rel_hist >> 1) & 1 != 0;
@@ -418,6 +426,9 @@ impl Voice {
         let old = self.ctrl;
         self.ctrl = v;
         self.update_sel();
+        if (old ^ v) & GATE != 0 {
+            self.busy = 8;
+        }
         if v & TEST != 0 {
             self.acc = 0;
         } else if old & TEST != 0 {
