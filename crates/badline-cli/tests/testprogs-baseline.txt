@@ -95,7 +95,6 @@ CIA/tod/hzsync5.prg+vicii-pal | fail | exit code $FF
 CIA/tod/hzsync6.prg+vicii-pal | fail | exit code $FF
 CIA/tod/powerup.prg | fail | exit code $FF
 CIA/tod/read-latch.prg+vicii-pal | fail | exit code $FF
-VICII/border/border-bm-ysh2.prg:screenshot+vicii-pal | fail | 4291 pixels differ, first at (336, 224)
 VICII/colorfetchbug/bitmap.prg:screenshot+vicii-pal | fail | 2094 pixels differ, first at (40, 32)
 VICII/colorfetchbug/main.prg:screenshot+vicii-pal | fail | 5233 pixels differ, first at (41, 32)
 VICII/colorfetchbug/main2.prg:screenshot+vicii-pal | fail | 5029 pixels differ, first at (48, 32)
