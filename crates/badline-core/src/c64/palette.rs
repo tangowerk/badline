@@ -7,6 +7,12 @@ const LUMA: [f64; 16] = [
     0.0, 32.0, 10.0, 20.0, 12.0, 16.0, 8.0, 24.0, 12.0, 8.0, 16.0, 10.0, 15.0, 24.0, 15.0, 20.0,
 ];
 
+/// Luma level (0..32) of color index `i` (low nibble), e.g. for a light pen's
+/// brightness gate.
+pub fn luma_level(i: u8) -> u8 {
+    LUMA[(i & 15) as usize] as u8
+}
+
 /// Hue sector (0..16) per color index; `None` for the greys.
 const HUE: [Option<u8>; 16] = [
     None,

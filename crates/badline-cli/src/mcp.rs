@@ -7,7 +7,10 @@ use std::path::PathBuf;
 
 use badline_core::c64::C64;
 use badline_core::c64::cia::CiaModel;
-use badline_core::c64::input::{JOY_DOWN, JOY_FIRE, JOY_LEFT, JOY_RIGHT, JOY_UP, Key, key_by_name};
+use badline_core::c64::input::{
+    JOY_DOWN, JOY_FIRE, JOY_LEFT, JOY_RIGHT, JOY_UP, Key, LightPen, PenKind, key_by_name,
+};
+use badline_core::c64::vic::{FB_WIDTH, X_ORIGIN, X_WRAP};
 use badline_core::cpu::disasm;
 use badline_core::machine::{BareMachine, Machine};
 use serde_json::{Value, json};
@@ -168,8 +171,8 @@ impl State {
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": "badline M4a: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
-                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen latch via CIA1 PB4, stock ROMs; SID is a stub) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
-                C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick for direct input. \
+                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID is a stub) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick/lightpen for direct input. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
             }
@@ -507,6 +510,74 @@ impl State {
                     m.bus.input.joy1, m.bus.input.joy2
                 ));
             }
+            "lightpen" => {
+                let m = self.m.c64()?;
+                if flag("remove") {
+                    m.set_lightpen(None);
+                } else {
+                    let mut p = m.lightpen().unwrap_or(LightPen::new(0, 0));
+                    let crop = screenshot::Crop::by_name(
+                        a.get("crop").and_then(Value::as_str).unwrap_or("visible"),
+                    )?;
+                    let scale = a.get("scale").map(num).transpose()?.unwrap_or(2).max(1);
+                    let x = a.get("x").map(num).transpose()?;
+                    let y = a.get("y").map(num).transpose()?;
+                    if x.is_none() != y.is_none() {
+                        return Err("give both x and y".into());
+                    }
+                    if let (Some(x), Some(y)) = (x, y) {
+                        let (x, y) = ((x / scale) as usize, (y / scale) as usize);
+                        if x >= crop.w || y >= crop.h {
+                            return Err(format!(
+                                "({x}, {y}) outside the {}x{} crop (after scale {scale})",
+                                crop.w, crop.h
+                            ));
+                        }
+                        p.x = ((crop.x + x) % FB_WIDTH) as u16;
+                        p.y = (crop.y + y) as u16;
+                    } else if m.lightpen().is_none() {
+                        return Err("no pen on the screen yet: give x and y".into());
+                    }
+                    if let Some(k) = a.get("kind").and_then(Value::as_str) {
+                        p.kind = match k {
+                            "up" => PenKind::ButtonUp,
+                            "left" => PenKind::ButtonLeft,
+                            "none" => PenKind::NoButton,
+                            k => return Err(format!("kind must be up, left or none, got {k}")),
+                        };
+                    }
+                    if let Some(b) = a.get("button").and_then(Value::as_bool) {
+                        p.button = b;
+                    }
+                    if let Some(l) = a.get("min_luma").map(num).transpose()? {
+                        p.min_luma = l.min(32) as u8;
+                    }
+                    m.set_lightpen(Some(p));
+                }
+                if let Some(c) = a.get("cycles").map(num).transpose()? {
+                    m.run_cycles(c.min(MAX_RUN_CYCLES));
+                }
+                let v = &m.bus.vic;
+                let pen = match m.lightpen() {
+                    Some(p) => format!(
+                        "pen at raw ({}, {}) = sprite X ${:03X}, line {}, button {:?} {}, min_luma {}",
+                        p.x,
+                        p.y,
+                        (X_ORIGIN + p.x) % X_WRAP,
+                        p.y,
+                        p.kind,
+                        if p.button { "pressed" } else { "released" },
+                        p.min_luma
+                    ),
+                    None => "no pen".into(),
+                };
+                return Ok(format!(
+                    "{pen}; $D013=${:02X} $D014=${:02X} ILP={}",
+                    v.peek(0x13),
+                    v.peek(0x14),
+                    v.peek(0x19) >> 3 & 1
+                ));
+            }
             "read_memory" => {
                 let addr = addr_arg(a, "address")?;
                 let len = a
@@ -708,6 +779,8 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"press":{"type":"array","items":{"type":"string"}},"release":{"type":"array","items":{"type":"string"}},"tap":{"type":"array","items":{"type":"string"}},"hold_cycles":{"type":["string","integer"]},"release_all":{"type":"boolean"},"restore":{"type":"boolean"}}}},
         {"name":"joystick","description":"C64 joystick state for port 1 or 2 (default 2); directions not given are released. Optionally run `cycles`, then release=true lets go.",
          "inputSchema":{"type":"object","properties":{"port":{"type":"integer","enum":[1,2]},"up":{"type":"boolean"},"down":{"type":"boolean"},"left":{"type":"boolean"},"right":{"type":"boolean"},"fire":{"type":"boolean"},"cycles":{"type":["string","integer"]},"release":{"type":"boolean"}}}},
+        {"name":"lightpen","description":"C64 light pen in control port 1: hold it at (x, y) in screenshot coordinates (same crop and scale as `screenshot`, defaults 'visible' and 2). It fires when the beam draws that pixel with luma level >= min_luma (0..32, default 8 = any color but black; 0 = always, like x64sc), latching $D013 = X/2, $D014 = line once per frame. kind: button wired to joystick 'up' (default), 'left' or 'none'; button=true/false presses it. Fields not given keep their value; remove=true takes the pen away. Optionally runs `cycles`. Returns the pen and $D013/$D014/ILP.",
+         "inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer"},"kind":{"type":"string","enum":["up","left","none"]},"button":{"type":"boolean"},"min_luma":{"type":"integer"},"remove":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
         {"name":"write_memory","description":"Write bytes (hex string, e.g. 'A9 01 8D 00 04') through the CPU view (C64: RAM under ROMs, I/O registers when banked in).",
          "inputSchema":{"type":"object","properties":{"address":addr,"hex":{"type":"string"}},"required":["address","hex"]}},
         {"name":"read_memory","description":"Hex dump of memory (VICE monitor style), up to 4096 bytes. view: 'cpu' (default, current banking incl. ROM/I/O) or 'ram' (C64: underlying RAM).",

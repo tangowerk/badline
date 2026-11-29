@@ -305,6 +305,8 @@ pub struct C64 {
     pub typer: Option<Typer>,
     /// TOD pulse phase accumulator (PAL_TOD_HZ per PAL_CLOCK_HZ).
     tod_phase: u32,
+    /// Light pen held to the screen (see [`C64::set_lightpen`]).
+    lightpen: Option<input::LightPen>,
 }
 
 impl C64 {
@@ -318,6 +320,7 @@ impl C64 {
             breakpoints: Vec::new(),
             typer: None,
             tod_phase: 0,
+            lightpen: None,
         }
     }
 
@@ -325,6 +328,21 @@ impl C64 {
     pub fn set_cia_model(&mut self, model: CiaModel) {
         self.bus.cia1.model = model;
         self.bus.cia2.model = model;
+    }
+
+    /// Hold a light pen to the screen (`None` takes it away). Lives in control port 1:
+    /// the pen drives the LP line (wired-AND with CIA1 PB4), its button a joystick line.
+    pub fn set_lightpen(&mut self, pen: Option<input::LightPen>) {
+        self.bus.vic.set_pen(pen.map(|p| (p.x, p.y, p.min_luma)));
+        self.bus.input.pen_joy = match pen {
+            Some(p) if p.button => p.kind.button_bits(),
+            _ => 0,
+        };
+        self.lightpen = pen;
+    }
+
+    pub fn lightpen(&self) -> Option<input::LightPen> {
+        self.lightpen
     }
 
     /// Reset button: CPU and port are reset, RAM is kept.
