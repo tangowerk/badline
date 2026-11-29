@@ -284,8 +284,10 @@ pub struct C64 {
 impl C64 {
     /// Power on: RAM pattern, port inputs, CPU starts its reset sequence.
     pub fn new(roms: Roms) -> Self {
+        let mut cpu = Cpu::new();
+        cpu.ane_magic = crate::cpu::ANE_MAGIC_C64;
         C64 {
-            cpu: Cpu::new(),
+            cpu,
             bus: C64Bus::new(roms),
             breakpoints: Vec::new(),
             typer: None,

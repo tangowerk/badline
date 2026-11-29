@@ -41,9 +41,13 @@ enum Seq {
     Reset,
 }
 
-/// Magic constant for the unstable ANE/LXA opcodes (chip-dependent; 0xEE matches
-/// SingleStepTests and is common on C64 CPUs).
+/// Default magic constant for the unstable ANE/LXA opcodes (chip-dependent; 0xEE matches
+/// SingleStepTests).
 pub const ANE_LXA_MAGIC: u8 = 0xEE;
+
+/// ANE magic constant of the C64's 6510 as expected by the VICE testprogs (`CPU/ane`;
+/// `CPU/lax` expects LXA to keep 0xEE). Lorenz ane/lxa accept both.
+pub const ANE_MAGIC_C64: u8 = 0xEF;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Cpu {
@@ -60,6 +64,10 @@ pub struct Cpu {
     pub nmi: bool,
     /// RDY input, `true` = ready. When low, read cycles are stalled (repeated next tick).
     pub rdy: bool,
+    /// Magic constant ORed into A by ANE.
+    pub ane_magic: u8,
+    /// Magic constant ORed into A by LXA.
+    pub lxa_magic: u8,
 
     /// Total cycles ticked (including stalled cycles).
     pub cycles: u64,
@@ -80,6 +88,11 @@ pub struct Cpu {
     int_sample: bool,
     /// Take an interrupt instead of fetching the next opcode.
     int_take: bool,
+
+    /// The current step has been stalled by RDY at least once.
+    step_stalled: bool,
+    /// The previous (completed) step had been stalled by RDY (SHA/SHX/SHY/TAS drop `& (H+1)`).
+    prev_step_stalled: bool,
 
     // Per-tick scratch flags.
     stalled: bool,
@@ -106,6 +119,8 @@ impl Cpu {
             irq: false,
             nmi: false,
             rdy: true,
+            ane_magic: ANE_LXA_MAGIC,
+            lxa_magic: ANE_LXA_MAGIC,
             cycles: 0,
             op: 0,
             step: 0,
@@ -120,6 +135,8 @@ impl Cpu {
             nmi_pending: false,
             int_sample: false,
             int_take: false,
+            step_stalled: false,
+            prev_step_stalled: false,
             stalled: false,
             done: false,
             skip_poll: false,
@@ -184,9 +201,27 @@ impl Cpu {
             && self.stalled
         {
             // RDY low during a read: the cycle did not happen; retry next tick.
+            let p = self.p;
             *self = snapshot;
+            self.step_stalled = true;
+            // The interrupt lines are still sampled while the CPU is halted (irqdma
+            // tests, all calibrated against their recorded tables):
+            // - CLI/SEI change I in their dummy-read last cycle independent of the
+            //   bus, so the stalled polls already see the new flag;
+            // - a stalled poll can only raise the pending interrupt, not drop it (an
+            //   IRQ pending before a stalled SEI is still taken after it);
+            // - the last cycle of a taken branch keeps its earlier decision.
+            if matches!(self.op, 0x58 | 0x78) && self.step == 1 && self.seq == Seq::None {
+                self.p = p;
+            }
+            let branch_end = self.op & 0x1F == 0x10 && self.step == 2 && self.seq == Seq::None;
+            if !branch_end {
+                self.int_sample |= self.nmi_pending || (self.irq && self.p & I == 0);
+            }
             return;
         }
+        self.prev_step_stalled = self.step_stalled;
+        self.step_stalled = false;
 
         if self.done {
             self.step = 0;
@@ -392,12 +427,14 @@ impl Cpu {
 
     fn store_value(&mut self, op: Op) -> (u16, u8) {
         let unstable = |cpu: &Cpu, r: u8| -> (u16, u8) {
-            let v = r & ((cpu.base >> 8) as u8).wrapping_add(1);
+            let masked = r & ((cpu.base >> 8) as u8).wrapping_add(1);
             let addr = if cpu.crossed {
-                ((v as u16) << 8) | (cpu.addr & 0xFF)
+                ((masked as u16) << 8) | (cpu.addr & 0xFF)
             } else {
                 cpu.addr
             };
+            // RDY low during the cycle before the write: the `& (H+1)` drops off the value.
+            let v = if cpu.prev_step_stalled { r } else { masked };
             (addr, v)
         };
         match op {
@@ -762,11 +799,11 @@ impl Cpu {
             }
             Op::Arr => self.arr(v),
             Op::Ane => {
-                self.a = (self.a | ANE_LXA_MAGIC) & self.x & v;
+                self.a = (self.a | self.ane_magic) & self.x & v;
                 self.set_nz(self.a);
             }
             Op::Lxa => {
-                self.a = (self.a | ANE_LXA_MAGIC) & v;
+                self.a = (self.a | self.lxa_magic) & v;
                 self.x = self.a;
                 self.set_nz(self.a);
             }

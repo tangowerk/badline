@@ -95,30 +95,6 @@ CIA/tod/hzsync5.prg+vicii-pal | fail | exit code $FF
 CIA/tod/hzsync6.prg+vicii-pal | fail | exit code $FF
 CIA/tod/powerup.prg | fail | exit code $FF
 CIA/tod/read-latch.prg+vicii-pal | fail | exit code $FF
-CPU/ane/ane-border.prg+vicii-pal | fail | exit code $FF
-CPU/ane/ane-none.prg+vicii-pal | fail | exit code $FF
-CPU/ane/ane.prg+vicii-pal | fail | exit code $FF
-CPU/sha/shaabsy2.prg+vicii-pal | fail | exit code $FF
-CPU/sha/shaabsy3.prg+vicii-pal | fail | exit code $FF
-CPU/sha/shaabsy4.prg+vicii-pal | fail | exit code $FF
-CPU/sha/shaabsy5.prg+vicii-pal | fail | exit code $FF
-CPU/sha/shazpy2.prg+vicii-pal | fail | exit code $FF
-CPU/sha/shazpy3.prg+vicii-pal | fail | exit code $FF
-CPU/sha/shazpy4.prg+vicii-pal | fail | exit code $FF
-CPU/sha/shazpy5.prg+vicii-pal | fail | exit code $FF
-CPU/shs/shsabsy2.prg+vicii-pal | fail | exit code $FF
-CPU/shs/shsabsy3.prg+vicii-pal | fail | exit code $FF
-CPU/shs/shsabsy4.prg+vicii-pal | fail | exit code $FF
-CPU/shs/shsabsy5.prg+vicii-pal | fail | exit code $FF
-CPU/shxy/shx-test.prg+vicii-pal | fail | exit code $FF
-CPU/shxy/shxy2.prg+vicii-pal | fail | exit code $FF
-CPU/shxy/shxy3.prg | fail | exit code $FF
-CPU/shxy/shxy4.prg | fail | exit code $FF
-CPU/shxy/shxy5.prg+vicii-pal | fail | exit code $FF
-CPU/shxy/shyx2.prg+vicii-pal | fail | exit code $FF
-CPU/shxy/shyx3.prg | fail | exit code $FF
-CPU/shxy/shyx4.prg | fail | exit code $FF
-CPU/shxy/shyx5.prg+vicii-pal | fail | exit code $FF
 VICII/banking/banking.prg:screenshot+vicii-pal | fail | 4 pixels differ, first at (0, 146)
 VICII/border/border-250.prg:screenshot+vicii-pal | fail | 704 pixels differ, first at (0, 234)
 VICII/border/border-251.prg:screenshot+vicii-pal | fail | 7728 pixels differ, first at (0, 235)
@@ -232,20 +208,3 @@ general/fuxxortest/test-fuxxored.prg | vice-fails | no exit code
 interrupts/cia-int/cia-int-irq-new.prg+cia-new | fail | exit code $FF
 interrupts/cia-int/cia-int-nmi-new.prg+cia-new | fail | exit code $FF
 interrupts/irq-ackn-bug/irq-ack-vicii.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/nmitest6.prg+vicii-pal+cia-new | fail | exit code $FF
-interrupts/irqdma/nmitest6.prg+vicii-pal+cia-old | fail | exit code $FF
-interrupts/irqdma/nmitest6b.prg+vicii-pal+cia-new | fail | exit code $FF
-interrupts/irqdma/nmitest6b.prg+vicii-pal+cia-old | fail | exit code $FF
-interrupts/irqdma/test1.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/test1b.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/test2.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/test2b.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/test4.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/test4b.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/test5.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/test5b.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/test6.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/test6b.prg+vicii-pal+cia-new | fail | exit code $FF
-interrupts/irqdma/test6b.prg+vicii-pal+cia-old | fail | exit code $FF
-interrupts/irqdma/test7.prg+vicii-pal | fail | exit code $FF
-interrupts/irqdma/test7b.prg+vicii-pal | fail | exit code $FF
