@@ -28,8 +28,9 @@ const BUS_DECAY_CYCLES: u64 = 0x2000;
 /// noise-reset routine; verify).
 const NOISE_RESET_CYCLES: u32 = 200_000;
 
-/// The envelope logic sees a gate change this many cycles after the write (best fit
-/// to the VICE env_test real-HW tables, 1196/1344 cells – model still off, verify).
+/// The envelope logic sees a gate change this many cycles after the write. Together
+/// with the late rate-period/bypass flags in `clock_env` this is the best fit to the
+/// VICE env_test real-HW tables (1237/1344 cells; ra_* still one cycle late – verify).
 const GATE_DELAY: u8 = 3;
 
 /// Waveform 0 holds the last output for about this long before it reads 0 (VICE
@@ -97,7 +98,9 @@ pub struct Voice {
     gate_seen: bool,
     /// Envelope value of the previous cycle (ENV3 read latency).
     env_prev: u8,
-    // Cached decode of `ctrl` / state (hot path, see `update_sel`/`update_period`).
+    att_hist: u8,
+    rel_hist: u8,
+    // Cached decode of `ctrl` (hot path, see `update_sel`).
     m_tri: u16,
     m_saw: u16,
     m_pulse: u16,
@@ -107,6 +110,7 @@ pub struct Voice {
     noise_combo: bool,
     noise_cache: u16,
     period: u16,
+    period_dirty: bool,
 }
 
 impl Default for Voice {
@@ -136,6 +140,8 @@ impl Default for Voice {
             gate_hist: 0,
             gate_seen: false,
             env_prev: 0,
+            att_hist: 0,
+            rel_hist: 0xFF,
             m_tri: 0xFFF,
             m_saw: 0xFFF,
             m_pulse: 0xFFF,
@@ -145,6 +151,7 @@ impl Default for Voice {
             noise_combo: false,
             noise_cache: 0,
             period: RATE_PERIOD[0],
+            period_dirty: true,
         };
         v.noise_cache = v.noise_out();
         v
@@ -286,33 +293,20 @@ impl Voice {
         self.noise_combo = sel & NOISE != 0 && sel != NOISE;
     }
 
-    fn update_period(&mut self) {
-        self.period = self.rate();
-    }
-
     #[inline]
-    fn rate(&self) -> u16 {
-        let nib = match self.state {
-            EnvState::Attack => self.ad >> 4,
-            EnvState::Decay => self.ad & 0x0F,
-            EnvState::Release => self.sr & 0x0F,
-        };
-        RATE_PERIOD[nib as usize]
-    }
-
-    #[inline]
-    fn env_step(&mut self) {
+    fn env_step(&mut self, bypass: bool) {
         if self.state == EnvState::Attack {
             self.exp_cnt = 0;
             self.env = self.env.wrapping_add(1);
             if self.env == 0xFF {
                 self.state = EnvState::Decay;
-                self.update_period();
             }
         } else {
-            self.exp_cnt = self.exp_cnt.wrapping_add(1);
-            if self.exp_cnt != self.exp_period {
-                return;
+            if !bypass {
+                self.exp_cnt = self.exp_cnt.wrapping_add(1);
+                if self.exp_cnt != self.exp_period {
+                    return;
+                }
             }
             self.exp_cnt = 0;
             if self.hold_zero {
@@ -355,16 +349,39 @@ impl Voice {
             } else {
                 self.state = EnvState::Release;
             }
-            self.update_period();
         }
+        // Flag histories (bit k = k cycles ago).
+        self.att_hist = (self.att_hist << 1) | (self.state == EnvState::Attack) as u8;
+        self.rel_hist = (self.rel_hist << 1) | (self.state == EnvState::Release) as u8;
+        // The rate period follows the state late: release by 1 cycle, attack by 2 –
+        // a note start spends one cycle at the decay rate (env_test_ra_0100). Only
+        // recomputed while the flags move (4-bit window) or after AD/SR writes.
+        let moving = |h: u8| h & 0x0F != 0 && h & 0x0F != 0x0F;
+        if self.period_dirty || moving(self.att_hist) || moving(self.rel_hist) {
+            self.period_dirty = false;
+            let att = (self.att_hist >> 2) & 1 != 0;
+            let rel = (self.rel_hist >> 1) & 1 != 0;
+            let nib = if att {
+                self.ad >> 4
+            } else if rel {
+                self.sr & 0x0F
+            } else {
+                self.ad & 0x0F
+            };
+            self.period = RATE_PERIOD[nib as usize];
+        }
+        let period = self.period;
         // Counts 0..=period (period + 1 cycles per step); a period lowered below the
         // counter makes it run through $7FFF and wrap first (ADSR delay bug).
-        if self.rate_cnt != self.period {
+        if self.rate_cnt != period {
             self.rate_cnt = (self.rate_cnt + 1) & 0x7FFF;
             return;
         }
         self.rate_cnt = 0;
-        self.env_step();
+        // The exponential counter is bypassed while the attack flag (1 cycle late)
+        // is still set: a release can step at once (env_test_ar_1).
+        let bypass = (self.att_hist >> 1) & 1 != 0;
+        self.env_step(bypass);
     }
 
     fn write_ctrl(&mut self, v: u8) {
@@ -557,6 +574,7 @@ impl Sid {
             0x19 | 0x1A => 0xFF,
             0x1B => (self.voices[2].out >> 4) as u8,
             // ENV3 shows the previous cycle's envelope value.
+            // ENV3 shows the previous cycle's envelope value.
             0x1C => self.voices[2].env_prev,
             _ => {
                 return if now.wrapping_sub(self.bus_time) < BUS_DECAY_CYCLES {
@@ -612,11 +630,11 @@ impl Sid {
                 4 => v.write_ctrl(value),
                 5 => {
                     v.ad = value;
-                    v.update_period();
+                    v.period_dirty = true;
                 }
                 _ => {
                     v.sr = value;
-                    v.update_period();
+                    v.period_dirty = true;
                 }
             }
             return;
