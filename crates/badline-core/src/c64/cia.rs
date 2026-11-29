@@ -37,6 +37,16 @@ const CR_TOGGLE: u8 = 0x04;
 const CR_ONESHOT: u8 = 0x08;
 const CR_LOAD: u8 = 0x10;
 
+/// Ticks from the 8th rising CNT edge (15th TA underflow) to the SP flag.
+const SP_FLAG_DELAY: u8 = 4;
+/// Residual arm: cleared again 4 ticks after a rising edge (normal 6526; the "4485"
+/// batch has no bounce).
+const ARM_BOUNCE: u8 = 1 << 4;
+/// Ticks after leaving output mode at which the arm state is latched (calibrated).
+const RESID_CAPTURE: u8 = 2;
+/// Ticks from re-entering output mode to the residual SP flag (calibrated).
+const RESID_FLAG_DELAY: u8 = 1;
+
 /// One 16-bit interval timer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Timer {
@@ -199,13 +209,34 @@ impl Tod {
 }
 
 /// Serial shift register (output mode only; nothing drives CNT/SP externally).
+///
+/// Output mode, fitted to the real-HW models embedded in VICE `cia-sdr-icr` and the
+/// `cia-sdr-init/load/delay` dumps: an SDR write while idle loads the shift register
+/// at once (CNT falls, first half-bit); every TA underflow after the write cycle
+/// toggles CNT; the 15th one is the 8th rising edge and raises the SP flag 4 ticks
+/// later. A byte waiting in SDR starts at the 16th underflow (next falling edge).
 #[derive(Clone, Copy, Debug, Default)]
 struct Serial {
     sdr: u8,
     shift: u8,
-    /// Half-bits (TA underflows) left in the current byte; 0 = idle.
-    remaining: u8,
+    busy: bool,
+    /// Counted underflows (CNT edges) of the current byte.
+    edges: u8,
     pending: bool,
+    /// Underflows in this tick do not count (the SDR write that started the byte).
+    started_now: bool,
+    /// SP flag delay line (bit 0 = raise this tick).
+    flag_pipe: u8,
+    /// Residual-arm model (`cia-sdr-icr` check2): set/clear delay lines (bit 0 = due).
+    arm_set: u8,
+    arm_clr: u8,
+    armed: bool,
+    /// Something is in flight (busy or a delay line non-empty): tick needed.
+    active: bool,
+    /// Ticks until `armed` is latched into `resid` after leaving output mode.
+    capture_in: u8,
+    /// Captured arm state: the next start of output mode raises the SP flag.
+    resid: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -334,9 +365,9 @@ impl Cia {
         let mut flags = 0;
         if ta_uf {
             flags |= ICR_TA;
-            if self.ta.cr & 0x40 != 0 && self.serial_step() {
-                flags |= ICR_SP;
-            }
+        }
+        if self.serial_tick(ta_uf) {
+            flags |= ICR_SP;
         }
         if tb_uf {
             flags |= ICR_TB;
@@ -350,33 +381,79 @@ impl Cia {
         }
     }
 
-    /// Shift register output mode: one half-bit per TA underflow; true when a byte
-    /// has been shifted out completely.
-    fn serial_step(&mut self) -> bool {
+    /// One tick of the shift register; true when the SP flag is raised.
+    #[inline]
+    fn serial_tick(&mut self, ta_uf: bool) -> bool {
+        if !(self.serial.active || ta_uf && self.ta.cr & 0x40 != 0) {
+            return false;
+        }
+        self.serial_tick_slow(ta_uf)
+    }
+
+    #[inline(never)]
+    fn serial_tick_slow(&mut self, ta_uf: bool) -> bool {
+        let output = self.ta.cr & 0x40 != 0;
+        let latch_zero = self.ta.latch == 0;
         let s = &mut self.serial;
-        if s.remaining == 0 {
-            if !s.pending {
-                return false;
+        if ta_uf && output && !s.started_now {
+            if latch_zero {
+                // CNT toggling every cycle never shifts (cia-sdr-icr-*-0: no SP flag),
+                // but the residual arm stays set.
+                s.armed = true;
+            } else if s.busy {
+                s.edges += 1;
+                if s.edges & 1 == 1 {
+                    // Rising CNT edge: a bit is out.
+                    self.cnt = true;
+                    s.shift <<= 1;
+                    if s.edges == 15 {
+                        s.flag_pipe |= 1 << SP_FLAG_DELAY;
+                        s.arm_set |= 1 << 5;
+                        s.busy = false;
+                    } else {
+                        s.arm_set |= (1 << 3) | (1 << 5);
+                    }
+                    s.arm_clr |= ARM_BOUNCE;
+                } else {
+                    self.cnt = false;
+                    s.arm_clr |= 1 << 6;
+                }
+            } else {
+                if s.pending && s.edges == 15 {
+                    // Next byte starts with this falling edge.
+                    s.pending = false;
+                    s.shift = s.sdr;
+                    s.busy = true;
+                    s.edges = 0;
+                    self.cnt = false;
+                }
+                s.arm_clr |= 1 << 6;
             }
-            s.pending = false;
-            s.shift = s.sdr;
-            s.remaining = 16;
         }
-        s.remaining -= 1;
-        self.cnt = !self.cnt;
-        if s.remaining & 1 == 0 {
-            s.shift <<= 1;
+        s.started_now = false;
+        // Clear before set: a set due in the same tick wins.
+        if s.arm_clr & 1 != 0 {
+            s.armed = false;
         }
-        if s.remaining == 0 {
-            self.cnt = true;
-            if s.pending {
-                s.pending = false;
-                s.shift = s.sdr;
-                s.remaining = 16;
+        if s.arm_set & 1 != 0 {
+            s.armed = true;
+        }
+        s.arm_clr >>= 1;
+        s.arm_set >>= 1;
+        if s.capture_in != 0 {
+            // Leaving output mode latches the arm state (a few ticks later).
+            s.capture_in -= 1;
+            if s.capture_in == 0 {
+                s.resid = s.armed;
+                s.armed = false;
+                s.arm_set = 0;
+                s.arm_clr = 0;
             }
-            return true;
         }
-        false
+        let fire = s.flag_pipe & 1 != 0;
+        s.flag_pipe >>= 1;
+        s.active = s.busy || s.flag_pipe | s.arm_set | s.arm_clr | s.capture_in != 0;
+        fire
     }
 
     /// Side-effect-free register view. Ports read back the chip's own output levels;
@@ -445,9 +522,20 @@ impl Cia {
                 self.check_alarm();
             }
             0xC => {
-                self.serial.sdr = v;
+                let s = &mut self.serial;
+                s.sdr = v;
                 if self.ta.cr & 0x40 != 0 {
-                    self.serial.pending = true;
+                    if s.busy || s.pending {
+                        s.pending = true;
+                    } else {
+                        // Idle: load at once, CNT falls (first half-bit).
+                        s.shift = v;
+                        s.busy = true;
+                        s.edges = 0;
+                        s.started_now = true;
+                        s.active = true;
+                        self.cnt = false;
+                    }
                 }
             }
             0xD => {
@@ -463,9 +551,19 @@ impl Cia {
             0xE => {
                 if (v ^ self.ta.cr) & 0x40 != 0 {
                     // Serial direction change aborts a transfer.
-                    self.serial.remaining = 0;
-                    self.serial.pending = false;
+                    let s = &mut self.serial;
+                    s.busy = false;
+                    s.pending = false;
+                    s.edges = 0;
                     self.cnt = true;
+                    if v & 0x40 == 0 {
+                        s.capture_in = RESID_CAPTURE;
+                        s.active = true;
+                    } else if s.resid {
+                        s.resid = false;
+                        s.flag_pipe |= 1 << RESID_FLAG_DELAY;
+                        s.active = true;
+                    }
                 }
                 self.ta.write_cr(v);
             }
@@ -628,5 +726,32 @@ mod tests {
         }
         c.tick();
         assert_eq!(c.read(0xD), 0x84);
+    }
+
+    #[test]
+    fn sdr_output_flag_four_ticks_after_eighth_rising_edge() {
+        let mut c = cia();
+        c.write(0x4, 9);
+        c.write(0x5, 0);
+        write_tick(&mut c, 0xE, 0x51); // start, force load, SP output
+        write_tick(&mut c, 0xC, 0x55); // idle: loads at once, CNT falls
+        assert!(!c.cnt);
+        let mut ufs = 0;
+        let mut uf15 = None;
+        for t in 0..400u32 {
+            c.tick();
+            if c.ta.underflow {
+                ufs += 1;
+                if ufs == 15 {
+                    uf15 = Some(t);
+                    assert!(c.cnt, "15th underflow is the 8th rising edge");
+                }
+            }
+            if c.icr & ICR_SP != 0 {
+                assert_eq!(Some(t - 4), uf15);
+                return;
+            }
+        }
+        panic!("no SP flag");
     }
 }

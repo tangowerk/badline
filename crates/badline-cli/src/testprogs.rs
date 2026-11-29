@@ -407,6 +407,8 @@ pub struct Run {
     pub screen: Vec<String>,
     /// Screenshot tests: our frame, the reference and the mismatch (if any).
     pub frames: Option<(Frame, Frame)>,
+    /// RAM at the end of the run (dropped by `run_all` after reporting).
+    pub ram: Vec<u8>,
 }
 
 /// Boot a C64 to READY (the start state every test is cloned from).
@@ -429,6 +431,7 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
         shift,
         screen: Vec::new(),
         frames: None,
+        ram: Vec::new(),
     };
     if let Err(err) = m.load_prg(prg) {
         run.outcome = Outcome::Error(format!("load: {err}"));
@@ -443,6 +446,7 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
     run.cycles = m.cpu.cycles;
     run.exit_code = m.bus.exit_code;
     run.screen = m.screen_text();
+    run.ram = m.bus.ram.to_vec();
     run.outcome = match e.kind {
         Kind::Screenshot => match load_reference(&e.reference_path(root)) {
             Err(err) => Outcome::Error(err),
@@ -494,6 +498,7 @@ pub fn run_entry(booted: &C64, root: &Path, e: &Entry) -> Run {
                 shift: 0,
                 screen: Vec::new(),
                 frames: None,
+                ram: Vec::new(),
             };
         }
     };
@@ -535,8 +540,9 @@ pub fn run_all(
                     let n = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&i) = order.get(n) else { break };
                     let e = &entries[i];
-                    let run = run_entry(booted, root, e);
+                    let mut run = run_entry(booted, root, e);
                     (report.lock().unwrap())(e, &run);
+                    run.ram = Vec::new();
                     results.lock().unwrap()[i] = Some(run);
                 }
             });

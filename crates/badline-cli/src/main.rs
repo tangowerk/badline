@@ -111,6 +111,9 @@ enum Cmd {
         /// Also list unsupported entries.
         #[arg(long)]
         unsupported: bool,
+        /// Write each test's final RAM image to `<diff-dir>/<id>.ram`.
+        #[arg(long)]
+        dump_ram: bool,
         /// Print the screen of failing tests.
         #[arg(short, long)]
         verbose: bool,
@@ -201,6 +204,7 @@ fn main() -> ExitCode {
             update_baseline,
             diff_dir,
             unsupported,
+            dump_ram,
             verbose,
             jobs,
             roms,
@@ -211,6 +215,7 @@ fn main() -> ExitCode {
             update_baseline,
             diff_dir,
             unsupported,
+            dump_ram,
             verbose,
             jobs,
             roms,
@@ -368,6 +373,7 @@ struct TestprogsArgs {
     update_baseline: bool,
     diff_dir: PathBuf,
     unsupported: bool,
+    dump_ram: bool,
     verbose: bool,
     jobs: Option<usize>,
     roms: Option<PathBuf>,
@@ -427,6 +433,14 @@ fn testprogs_cmd(a: &TestprogsArgs) -> Result<(), String> {
                 tp::describe(run),
                 run.cycles as f64 / 1e6
             );
+        }
+        if a.dump_ram {
+            let name = e.id.replace(['/', ':', '+', '#'], "_");
+            let written = std::fs::create_dir_all(diff_dir)
+                .and_then(|_| std::fs::write(diff_dir.join(format!("{name}.ram")), &run.ram));
+            if let Err(err) = written {
+                eprintln!("    ram dump: {err}");
+            }
         }
         if !run.outcome.passed() {
             if let Some((ours, reference)) = &run.frames {
