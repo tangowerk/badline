@@ -72,6 +72,22 @@ impl Client {
         self.put(&format!("machine:writemem?address={addr:04X}&data={hex}"))
     }
 
+    /// Play a SID file (body) with the built-in player; `song` is 1-based.
+    pub fn sid_play(&self, sid: &[u8], song: u16) -> Result<(), String> {
+        self.auth(ureq::post(format!(
+            "{}/runners:sidplay?songnr={song}",
+            self.base
+        )))
+        .header("Content-Type", "application/octet-stream")
+        .send(sid)
+        .map_err(|e| format!("U64 sidplay: {e}"))?;
+        Ok(())
+    }
+
+    pub fn reset(&self) -> Result<(), String> {
+        self.put("machine:reset")
+    }
+
     pub fn read_mem(&self, addr: u16, len: usize) -> Result<Vec<u8>, String> {
         if len == 0 || addr as usize + len > 0x10000 {
             return Err(format!("bad range ${addr:04X}+{len}"));
@@ -305,22 +321,37 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
     Ok(o)
 }
 
-fn u64_side(o: &Options, prg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    let u = Client::from_env()?;
-    // Snapshot the values we change and write them back afterwards (load_from_flash
-    // does not revert runtime changes on firmware 3.15a).
+/// Run `f` with the UltiSID `profile` applied; the changed items are snapshotted and
+/// written back afterwards (load_from_flash does not revert runtime changes on
+/// firmware 3.15a).
+fn with_profile<T>(
+    u: &Client,
+    profile: Option<&str>,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let mut saved: Vec<(&str, String)> = Vec::new();
-    if let Some(p) = &o.profile {
+    if let Some(p) = profile {
         let (_, items) = PROFILES
             .iter()
-            .find(|(n, _)| n == p)
+            .find(|(n, _)| *n == p)
             .ok_or_else(|| format!("unknown profile {p}"))?;
         for (item, value) in *items {
             saved.push((item, u.get_config(CATEGORY, item)?));
             u.set_config(CATEGORY, item, value)?;
         }
     }
-    let result = (|| {
+    let result = f();
+    let restore: Result<(), String> = saved
+        .iter()
+        .try_for_each(|(item, value)| u.set_config(CATEGORY, item, value));
+    let r = result?;
+    restore?;
+    Ok(r)
+}
+
+fn u64_side(o: &Options, prg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let u = Client::from_env()?;
+    let (dumps, audio) = with_profile(&u, o.profile.as_deref(), || {
         // RAM survives the reset inside run_prg: clear a stale done flag first.
         u.write_mem(o.done.0, &[!o.done.1])?;
         u.run_prg(prg)?;
@@ -348,12 +379,7 @@ fn u64_side(o: &Options, prg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
             .map(|&(a, l)| u.read_mem(a, l))
             .collect::<Result<Vec<_>, _>>()?;
         Ok((dumps, audio))
-    })();
-    let restore: Result<(), String> = saved
-        .iter()
-        .try_for_each(|(item, value)| u.set_config(CATEGORY, item, value));
-    let (dumps, audio) = result?;
-    restore?;
+    })?;
     if let Some((samples, lost)) = audio {
         let stem = o.prg.file_name().unwrap_or_default().to_string_lossy();
         let path = o.out.join(format!("{stem}.u64.wav"));
@@ -434,5 +460,81 @@ pub fn run(o: &Options) -> Result<(), String> {
         }
     }
     println!("dumps in {}", o.out.display());
+    Ok(())
+}
+
+pub fn sid_usage() -> &'static str {
+    "usage: cargo xtask u64-sid <tune.sid> [--song N] [--seconds S] [--profile 6581|…] [--out DIR]"
+}
+
+/// `cargo xtask u64-sid`: record a tune on the U64 (built-in SID player, UltiSID
+/// profile) and on badline at the stream rate, both as WAV for A/B listening.
+pub fn sid(args: &[String]) -> Result<(), String> {
+    let mut file = None;
+    let mut song = 1u16;
+    let mut seconds = 20.0;
+    let mut profile = Some("6581".to_string());
+    let mut out = crate::root().join("target/u64");
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = || {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{a} needs a value"))
+        };
+        match a.as_str() {
+            "--song" => song = val()?.parse().map_err(|e| format!("{e}"))?,
+            "--seconds" => seconds = val()?.parse().map_err(|e| format!("{e}"))?,
+            "--profile" => {
+                let p = val()?;
+                profile = if p == "none" { None } else { Some(p) };
+            }
+            "--out" => out = PathBuf::from(val()?),
+            f if !f.starts_with("--") && file.is_none() => file = Some(PathBuf::from(f)),
+            _ => return Err(sid_usage().into()),
+        }
+    }
+    let file = file.ok_or_else(|| sid_usage().to_string())?;
+    let data = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let stem = file
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+
+    let u = Client::from_env()?;
+    let (samples, lost) = with_profile(&u, profile.as_deref(), || {
+        u.sid_play(&data, song)?;
+        let r = u.record_audio(seconds);
+        // Stop the music again.
+        let _ = u.reset();
+        r
+    })?;
+    let path = out.join(format!("{stem}-{song}.u64.wav"));
+    std::fs::write(&path, badline_cli::audio::wav_i16(&samples, 2, AUDIO_RATE))
+        .map_err(|e| e.to_string())?;
+    println!("U64: {} ({lost} packets lost)", path.display());
+
+    let tune = badline_core::c64::psid::SidTune::parse(&data)?;
+    let roms = badline_cli::roms::load(&crate::root().join("roms"))?;
+    let mut m = Box::new(C64::new(roms));
+    if !m.run_until_ready(10_000_000) {
+        return Err("badline: no READY.".into());
+    }
+    m.start_sid_tune(&tune, song)?;
+    m.set_audio_rate(AUDIO_RATE);
+    let mut ours = Vec::new();
+    let mut left = (seconds * 985_248.0) as u64;
+    while left > 0 {
+        let n = left.min(19_656);
+        m.run_cycles(n);
+        ours.extend(m.take_audio());
+        left -= n;
+    }
+    let path = out.join(format!("{stem}-{song}.badline.wav"));
+    std::fs::write(&path, badline_cli::audio::wav_f32(&ours, AUDIO_RATE))
+        .map_err(|e| e.to_string())?;
+    println!("badline: {}", path.display());
     Ok(())
 }

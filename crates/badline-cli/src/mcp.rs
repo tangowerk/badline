@@ -170,9 +170,9 @@ impl State {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "badline M4a: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
-                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID is a stub) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
-                C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick/lightpen for direct input. \
+                    "instructions": "badline M6a: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
+                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581 digital part, filter bypassed – tools audio, sid_state) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick/lightpen for direct input; load_file(tune.sid, song) -> audio(seconds, path) records the SID as WAV. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
             }
@@ -311,6 +311,57 @@ impl State {
                 out.push_str(&util::regs_line(self.m.dynm().cpu()));
                 return Ok(out);
             }
+            "audio" => {
+                let m = self.m.c64()?;
+                let seconds = a.get("seconds").and_then(Value::as_f64).unwrap_or(5.0);
+                let rate = a.get("rate").map(num).transpose()?.unwrap_or(48_000) as u32;
+                let path = a
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/tmp/badline-audio.wav")
+                    .to_string();
+                m.set_audio_rate(rate);
+                let mut samples = Vec::new();
+                let mut left = (seconds * badline_core::PAL_CPU_HZ) as u64;
+                while left > 0 {
+                    let n = left.min(19_656);
+                    m.run_cycles(n);
+                    samples.extend(m.take_audio());
+                    left -= n;
+                }
+                m.set_audio_rate(0);
+                std::fs::write(&path, badline_cli::audio::wav_f32(&samples, rate))
+                    .map_err(|e| format!("{path}: {e}"))?;
+                let (peak, rms) = badline_cli::audio::levels(&samples);
+                return Ok(format!(
+                    "wrote {path}: {seconds:.2} s mono {rate} Hz, peak {peak:.3}, rms {rms:.3}"
+                ));
+            }
+            "sid_state" => {
+                let sid = &self.m.c64()?.bus.sid;
+                let mut out = String::new();
+                for (i, v) in sid.voices.iter().enumerate() {
+                    out.push_str(&format!(
+                        "voice {}: freq ${:04X} pw ${:03X} ctrl ${:02X} AD ${:02X} SR ${:02X} | acc ${:06X} lfsr ${:06X} out ${:03X} env ${:02X} {:?}\n",
+                        i + 1,
+                        v.freq,
+                        v.pw,
+                        v.ctrl,
+                        v.ad,
+                        v.sr,
+                        v.acc,
+                        v.lfsr,
+                        v.out,
+                        v.env,
+                        v.state
+                    ));
+                }
+                out.push_str(&format!(
+                    "filter: fc ${:03X} res/filt ${:02X} mode/vol ${:02X} (filter bypassed until M6c); clocked to cycle {}",
+                    sid.fc, sid.res_filt, sid.mode_vol, sid.time
+                ));
+                return Ok(out);
+            }
             "vic_state" => {
                 let bus = &self.m.c64()?.bus;
                 let v = &bus.vic;
@@ -387,6 +438,26 @@ impl State {
                 let addr = opt_addr(a, "address")?;
                 let is_prg = path.to_ascii_lowercase().ends_with(".prg");
                 let mut out = String::new();
+                if path.to_ascii_lowercase().ends_with(".sid") {
+                    let m = self.m.c64()?;
+                    let data = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+                    let tune = badline_core::c64::psid::SidTune::parse(&data)?;
+                    let song = a.get("song").map(num).transpose()?.unwrap_or(0) as u16;
+                    let driver = m.start_sid_tune(&tune, song)?;
+                    return Ok(format!(
+                        "{} \"{}\" by {} ({}), {} songs (start {}), load ${:04X}-${:04X}, init ${:04X}, play ${:04X}; driver at ${driver:04X}, running – use `audio` to record",
+                        if tune.rsid { "RSID" } else { "PSID" },
+                        tune.name,
+                        tune.author,
+                        tune.released,
+                        tune.songs,
+                        tune.start_song,
+                        tune.load,
+                        tune.end() - 1,
+                        tune.init,
+                        tune.play
+                    ));
+                }
                 if let (Mach::C64(m), true, None) = (&mut self.m, is_prg, addr) {
                     let data = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
                     let (start, end) = m.load_prg(&data)?;
@@ -765,8 +836,12 @@ fn tool_list() -> Value {
     json!([
         {"name":"machine_reset","description":"Reset or switch the machine (breakpoints are kept). machine: 'c64' (default if ROMs present) or 'bare'. C64: reset button (RAM kept), power_on=true for a cold start, boot=true runs to READY. and returns the screen. Bare: CPU registers cleared, PC=$0000; clear_memory; hardware_reset runs the 7-cycle reset sequence via $FFFC.",
          "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
-        {"name":"load_file","description":"Load a binary or .prg from the local filesystem. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). Optionally set PC.",
-         "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"}},"required":["path"]}},
+        {"name":"load_file","description":"Load a binary, .prg or .sid from the local filesystem. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
+         "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"}},"required":["path"]}},
+        {"name":"audio","description":"C64: run `seconds` (default 5) and record the SID output as a mono 16-bit WAV at `rate` Hz (default 48000) to `path` (default /tmp/badline-audio.wav); returns peak/RMS level.",
+         "inputSchema":{"type":"object","properties":{"seconds":{"type":"number"},"rate":{"type":"integer"},"path":{"type":"string"}}}},
+        {"name":"sid_state","description":"C64: SID registers and internals per voice (accumulator, noise LFSR, waveform output, envelope value/state) plus filter registers.",
+         "inputSchema":{"type":"object","properties":{}}},
         {"name":"screenshot","description":"C64: PNG of the VIC-II output (Colodore palette). Default: last complete frame, crop 'visible' (384x272 incl. border), scale 2. crop 'full' = raw 504x312 incl. blanking, 'window' = 320x200. frames=N runs N more frames first; live=true shows the frame being drawn; path also writes the PNG to disk.",
          "inputSchema":{"type":"object","properties":{"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer","minimum":1,"maximum":8},"frames":{"type":"integer"},"live":{"type":"boolean"},"path":{"type":"string"}}}},
         {"name":"vic_state","description":"C64: VIC-II internals (raster line/cycle, bad line, BA, display/idle state, VC/RC/VMLI, IRQ, sprite DMA/display/MCBASE/pointers/collisions) and registers $D000-$D02E.",

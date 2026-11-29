@@ -365,6 +365,9 @@ pub struct Sid {
     phase: u64,
     sum: i64,
     n: u32,
+    hp_a: f64,
+    hp_x: f64,
+    hp_y: f64,
     samples: Vec<f32>,
 }
 
@@ -389,6 +392,9 @@ impl Sid {
             phase: 0,
             sum: 0,
             n: 0,
+            hp_a: 0.0,
+            hp_x: 0.0,
+            hp_y: 0.0,
             samples: Vec::new(),
         }
     }
@@ -396,16 +402,23 @@ impl Sid {
     /// RES line: registers and voice state cleared; time base, profile and the sample
     /// stream keep going.
     pub fn reset(&mut self) {
-        let keep = (self.time, self.profile, self.rate, self.phase);
+        let keep = (self.time, self.profile, self.rate, self.phase, self.hp_a);
         let samples = std::mem::take(&mut self.samples);
         *self = Sid::new();
-        (self.time, self.profile, self.rate, self.phase) = keep;
+        (self.time, self.profile, self.rate, self.phase, self.hp_a) = keep;
         self.samples = samples;
     }
 
     /// Start (rate > 0) or stop (0) collecting output samples at `rate` Hz.
     pub fn set_sample_rate(&mut self, rate: u32) {
         self.rate = rate;
+        if rate > 0 {
+            let rc = 1.0 / (2.0 * std::f64::consts::PI * 16.0);
+            let dt = 1.0 / rate as f64;
+            self.hp_a = rc / (rc + dt);
+        }
+        self.hp_x = 0.0;
+        self.hp_y = 0.0;
         self.phase = 0;
         self.sum = 0;
         self.n = 0;
@@ -456,9 +469,14 @@ impl Sid {
         self.phase += self.rate as u64;
         if self.phase >= CLOCK_HZ {
             self.phase -= CLOCK_HZ;
-            let full = 3 * 0x800 * 255 + self.profile.mixer_dc.abs();
-            let avg = self.sum as f64 / self.n as f64;
-            self.samples.push((avg / full as f64) as f32);
+            let full =
+                3 * (0x800 + self.profile.voice_dc.abs()) * 255 + self.profile.mixer_dc.abs();
+            let x = self.sum as f64 / self.n as f64 / full as f64;
+            // Output coupling capacitor: first-order high-pass (placeholder for the
+            // analog output stage, M6c; corner ~16 Hz, verify).
+            self.hp_y = self.hp_a * (self.hp_y + x - self.hp_x);
+            self.hp_x = x;
+            self.samples.push(self.hp_y as f32);
             self.sum = 0;
             self.n = 0;
         }

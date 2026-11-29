@@ -70,6 +70,22 @@ enum Cmd {
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
     },
+    /// Play a PSID/RSID tune headless and record it as WAV.
+    Sid {
+        file: PathBuf,
+        /// Song number (1-based; default: the file's start song).
+        #[arg(long, default_value_t = 0)]
+        song: u16,
+        #[arg(long, default_value_t = 30.0)]
+        seconds: f64,
+        /// Output WAV (default: <file>.wav next to the tune).
+        #[arg(long)]
+        wav: Option<PathBuf>,
+        #[arg(long, default_value_t = 48_000)]
+        rate: u32,
+        #[arg(long)]
+        roms: Option<PathBuf>,
+    },
     /// Show, or download, the C64 system ROMs.
     Roms {
         #[command(subcommand)]
@@ -186,6 +202,14 @@ fn main() -> ExitCode {
             }
             None => Ok(()),
         }),
+        Cmd::Sid {
+            file,
+            song,
+            seconds,
+            wav,
+            rate,
+            roms,
+        } => sid(&file, song, seconds, wav, rate, roms.as_deref()),
         Cmd::Roms { action, dir } => {
             let dir = roms::resolve_dir(dir.as_deref());
             match action {
@@ -333,6 +357,60 @@ fn c64(
     }
     eprintln!("{}", util::regs_line(&m.cpu));
     Ok(m)
+}
+
+fn sid(
+    file: &std::path::Path,
+    song: u16,
+    seconds: f64,
+    wav: Option<PathBuf>,
+    rate: u32,
+    roms_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    use badline_core::c64::psid::SidTune;
+    let data = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let tune = SidTune::parse(&data)?;
+    eprintln!(
+        "{} \"{}\" by {} ({}), {} song(s), load ${:04X}-${:04X}, init ${:04X}, play ${:04X}",
+        if tune.rsid { "RSID" } else { "PSID" },
+        tune.name,
+        tune.author,
+        tune.released,
+        tune.songs,
+        tune.load,
+        tune.end() - 1,
+        tune.init,
+        tune.play
+    );
+    let roms = roms::load(&roms::resolve_dir(roms_dir))?;
+    let mut m = Box::new(C64::new(roms));
+    if !m.run_until_ready(10_000_000) {
+        return Err("no READY. after 10M cycles".into());
+    }
+    let driver = m.start_sid_tune(&tune, song)?;
+    eprintln!("driver at ${driver:04X}");
+    m.set_audio_rate(rate);
+    let t = Instant::now();
+    let cycles = (seconds * PAL_CPU_HZ) as u64;
+    let mut samples = Vec::new();
+    let mut left = cycles;
+    while left > 0 {
+        let n = left.min(19_656);
+        m.run_cycles(n);
+        samples.extend(m.take_audio());
+        left -= n;
+    }
+    let secs = t.elapsed().as_secs_f64();
+    let path = wav.unwrap_or_else(|| file.with_extension("wav"));
+    std::fs::write(&path, badline_cli::audio::wav_f32(&samples, rate))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let (peak, rms) = badline_cli::audio::levels(&samples);
+    eprintln!(
+        "wav: {} ({seconds:.1} s, peak {peak:.3}, rms {rms:.3}; {:.1}x realtime)",
+        path.display(),
+        cycles as f64 / PAL_CPU_HZ / secs
+    );
+    Ok(())
 }
 
 fn bench_c64(cycles: u64, roms_dir: Option<&std::path::Path>) -> Result<(), String> {
