@@ -47,12 +47,15 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
 - SID 6581, digital part: oscillators with hard sync and ring modulation, 23-bit
   noise LFSR with two-phase shifting and combined-waveform writeback, ADSR
   envelopes incl. the rate-counter delay bug, OSC3/ENV3 readback, bus value; mono
-  output at a host-chosen sample rate (`badline c64 --wav out.wav`). Filter bypassed,
+  output at a host-chosen sample rate (`badline c64 --wav out.wav`); PSID/RSID tunes
+  play headless (`badline sid tune.sid --wav out.wav`). Filter bypassed,
   combined waveforms approximated (AND) for now.
 - VICE testprogs runner (`badline testprogs`): exit-code and screenshot tests,
   checked against a baseline of known failures; x64sc oracle tooling for state
   diffs (`cargo xtask oracle`).
-- ~250 MHz on a bare CPU, ~35× PAL realtime as a full C64 on a modern desktop.
+- ~250 MHz on a bare CPU, ~35× PAL realtime as a full C64 at the BASIC prompt and
+  ~12× in a heavy scenario (sprites, raster splits, three SID voices, 48 kHz audio;
+  `badline bench --heavy`, `cargo xtask bench-vs-x64sc`) on a modern desktop.
 
 ## Build & test
 
