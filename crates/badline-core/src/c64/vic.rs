@@ -46,6 +46,10 @@ pub fn column_of_x(x: u16) -> usize {
 /// Light pen X latch: offset from the first pixel of the trigger cycle (verify).
 const LP_X_OFFSET: u16 = 8;
 
+/// Pixel of the write window from which $D01B-$D01D act: X(c, 2), two pixels before
+/// sprite X/MSB (ss-pri*, spritebug-104/105/106).
+const SP_MODE_PIXEL: u32 = 6;
+
 /// X coordinate of the first pixel of cycle `c`'s window, X(c−1, 4).
 const fn window_x(c: usize) -> u16 {
     (X_ORIGIN + (c as u16 - 1) * 8 + X_WRAP - 4) % X_WRAP
@@ -253,9 +257,11 @@ pub struct Vic {
     pub sp_mc: [u8; 8],
     /// s-access data (24 bits, first byte in bits 16-23).
     sp_data: [u32; 8],
-    /// Shift register contents and pixels output since the X match.
+    /// Shift register contents, bits shifted out since the X match and the X
+    /// expansion flip-flops (bit n set: sprite n repeats the current bit once more).
     sp_shift: [u32; 8],
     sp_pos: [u8; 8],
+    sp_xff: u8,
     /// Collision registers $D01E (sprite-sprite) and $D01F (sprite-background).
     pub coll_ss: u8,
     pub coll_sb: u8,
@@ -349,6 +355,7 @@ impl Vic {
             sp_data: [0; 8],
             sp_shift: [0; 8],
             sp_pos: [0; 8],
+            sp_xff: 0,
             coll_ss: 0,
             coll_sb: 0,
             gfetch: GData::NONE,
@@ -954,7 +961,8 @@ impl Vic {
         self.col_split = self.col_a != self.col_b;
     }
 
-    /// Sprite register writes reach the sequencers at the end of the window.
+    /// Sprite register writes reach the sequencers at the end of the window ($D01B-$D01D
+    /// already from [`SP_MODE_PIXEL`] on in [`Self::draw_sprites`]).
     #[cold]
     fn sprite_reg_step(&mut self) {
         self.sp_reg_pend = false;
@@ -1032,13 +1040,18 @@ impl Vic {
     /// Sprite sequencers, priorities and collisions for the 8 pixels `out` with
     /// foreground bits `fg`; `starts` from [`Self::sprite_starts`].
     fn draw_sprites(&mut self, mut out: u64, fg: u8, starts: u32, cols: &[u8; 16]) -> u64 {
-        let xexp = self.sp_xexp;
-        let mcm = self.sp_mcm;
-        let behind = self.sp_pri;
+        let mut xexp = self.sp_xexp;
+        let mut mcm = self.sp_mcm;
+        let mut behind = self.sp_pri;
         let mm = [cols[5], cols[6]];
         let mut ss_all = 0u8;
         let mut sb_all = 0u8;
         for i in 0..8 {
+            if i == SP_MODE_PIXEL && self.sp_reg_pend {
+                behind = self.regs[0x1B];
+                mcm = self.regs[0x1C];
+                xexp = self.regs[0x1D];
+            }
             let mut hit = 0u8;
             let mut color = 0u8;
             for n in (0..8).rev() {
@@ -1046,29 +1059,30 @@ impl Vic {
                 if starts & bit as u32 != 0 && (starts >> (8 + 3 * n)) & 7 == i {
                     self.sp_shift[n] = self.sp_data[n];
                     self.sp_pos[n] = 0;
+                    self.sp_xff &= !bit;
                     self.sp_shifting |= bit;
                     self.sp_armed &= !bit;
                 }
                 if self.sp_shifting & bit == 0 {
                     continue;
                 }
-                let xe = (xexp >> n) & 1;
-                let pos = self.sp_pos[n];
-                // MxXE cleared mid-sprite past pixel 24: the sprite has run out
-                // (model is position-based; real behaviour to verify in M5b).
-                if pos >= 24 << xe {
-                    self.sp_shifting &= !bit;
-                    continue;
-                }
+                let b = self.sp_pos[n];
                 let v = if mcm & bit != 0 {
-                    (self.sp_shift[n] >> (22 - 2 * (pos >> (1 + xe)) as u32)) & 3
+                    (self.sp_shift[n] >> (22 - 2 * (b >> 1) as u32)) & 3
                 } else {
-                    ((self.sp_shift[n] >> (23 - (pos >> xe) as u32)) & 1) << 1
+                    ((self.sp_shift[n] >> (23 - b as u32)) & 1) << 1
                 };
-                let pos = pos + 1;
-                self.sp_pos[n] = pos;
-                if pos >= 24 << xe {
-                    self.sp_shifting &= !bit;
+                // With MxXE the expansion flip-flop lets every second pixel shift.
+                if xexp & bit != 0 {
+                    self.sp_xff ^= bit;
+                } else {
+                    self.sp_xff &= !bit;
+                }
+                if self.sp_xff & bit == 0 {
+                    self.sp_pos[n] = b + 1;
+                    if b + 1 >= 24 {
+                        self.sp_shifting &= !bit;
+                    }
                 }
                 if v != 0 {
                     hit |= bit;
@@ -1483,6 +1497,22 @@ mod tests {
         v.write(0x1D, 0x01);
         run(&mut v, &m, 63 * 312 * 2);
         assert_eq!(extent(&v, 1), Some(((61, 102), (100, 147))));
+    }
+
+    #[test]
+    fn sprite_x_expansion_cleared_mid_sprite() {
+        let (mut v, m) = sprite_setup(0xFF);
+        v.write(0x1D, 0x01);
+        run(&mut v, &m, 63 * 312 * 2);
+        // Clear MxXE in the cycle whose window starts at X = 112: from X = 118 on
+        // (bit 9, first half) every pixel shifts, so bits 9..23 cover X = 118..132.
+        let c = (1..=63u8).find(|&c| window_x(c as usize) == 112).unwrap();
+        to(&mut v, &m, 70, c);
+        cycle_with_write(&mut v, &m, 0x1D, 0x00);
+        to(&mut v, &m, 71, 1);
+        let row = &v.fb[70 * FB_WIDTH..];
+        let lit: Vec<u16> = (90..160u16).filter(|&x| row[column_of_x(x)] == 1).collect();
+        assert_eq!(lit, (100..=132).collect::<Vec<_>>());
     }
 
     #[test]
