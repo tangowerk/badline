@@ -168,7 +168,7 @@ impl State {
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": "badline M4a: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
-                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions (no light pen), stock ROMs; SID is a stub) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen latch via CIA1 PB4, stock ROMs; SID is a stub) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
                 C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick for direct input. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))

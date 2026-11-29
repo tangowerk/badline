@@ -169,6 +169,18 @@ impl Input {
         self.matrix = [0; 8];
     }
 
+    /// Light pen input = CIA1 PB4 pin: `true` when pulled low by the chip (`pb`
+    /// driven levels), joystick 1 fire, or a pressed key in row 4 whose column is low.
+    #[inline]
+    pub fn lightpen_low(&self, pa: u8, pb: u8) -> bool {
+        if (pb & !self.joy1) & 0x10 == 0 {
+            return true;
+        }
+        let pa_drv = pa & !(self.joy2 & 0x1F);
+        let rows = u64::from_le_bytes(self.matrix) & 0x1010_1010_1010_1010;
+        rows != 0 && (0..8).any(|c| pa_drv & (1 << c) == 0 && self.matrix[c] & 0x10 != 0)
+    }
+
     /// Resolve CIA1 port pin levels from the chip's driven levels `pa`, `pb`.
     /// Pressed keys connect a column and a row line (wired-AND, one level deep;
     /// no ghosting through multiple keys yet).
