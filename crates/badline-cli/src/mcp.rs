@@ -168,7 +168,7 @@ impl State {
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": "badline M4a: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
-                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border (no sprites yet), stock ROMs; SID is a stub) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions (no light pen), stock ROMs; SID is a stub) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
                 C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick for direct input. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
@@ -318,8 +318,12 @@ impl State {
                     }
                     regs.push_str(&format!(" {:02X}", v.peek(r)));
                 }
+                let sprites = format!(
+                    "\nsprites: DMA {:08b} display {:08b} (bit 7..0), MCBASE {:?}, pointers {:02X?}, collisions ss {:08b} sb {:08b}",
+                    v.sp_dma, v.sp_display, v.sp_mcbase, v.sprite_ptr, v.coll_ss, v.coll_sb
+                );
                 return Ok(format!(
-                    "frame {} line {} cycle {} (RASTER {}), bad line {}, BA {}, {} state, VC={:03X} VCBASE={:03X} RC={} VMLI={}, IRQ latch {:X} mask {:X}, bank ${:04X}{regs}",
+                    "frame {} line {} cycle {} (RASTER {}), bad line {}, BA {}, {} state, VC={:03X} VCBASE={:03X} RC={} VMLI={}, IRQ latch {:X} mask {:X}, bank ${:04X}{sprites}{regs}",
                     v.frame,
                     v.line,
                     v.cycle,
@@ -694,7 +698,7 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"}},"required":["path"]}},
         {"name":"screenshot","description":"C64: PNG of the VIC-II output (Colodore palette). Default: last complete frame, crop 'visible' (384x272 incl. border), scale 2. crop 'full' = raw 504x312 incl. blanking, 'window' = 320x200. frames=N runs N more frames first; live=true shows the frame being drawn; path also writes the PNG to disk.",
          "inputSchema":{"type":"object","properties":{"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer","minimum":1,"maximum":8},"frames":{"type":"integer"},"live":{"type":"boolean"},"path":{"type":"string"}}}},
-        {"name":"vic_state","description":"C64: VIC-II internals (raster line/cycle, bad line, BA, display/idle state, VC/RC/VMLI, IRQ) and registers $D000-$D02E.",
+        {"name":"vic_state","description":"C64: VIC-II internals (raster line/cycle, bad line, BA, display/idle state, VC/RC/VMLI, IRQ, sprite DMA/display/MCBASE/pointers/collisions) and registers $D000-$D02E.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"screen_text","description":"C64: the 40x25 text screen as ASCII (screen codes decoded, reverse video ignored).",
          "inputSchema":{"type":"object","properties":{}}},
