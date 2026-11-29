@@ -117,7 +117,6 @@ VICII/split-tests/lightpen/lightpen.prg | fail | exit code $FF
 VICII/split-tests/modesplit/modesplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 3932 pixels differ, first at (297, 42)
 VICII/split-tests/spritescan/spritescan.prg+vicii-pal | fail | exit code $FF
 VICII/spritebug/spritebug-104.prg:screenshot+vicii-pal | fail | 4 pixels differ, first at (159, 53)
-VICII/spritebug/spritebug-105.prg:screenshot+vicii-pal | fail | 4 pixels differ, first at (160, 53)
 VICII/spritebug/spritebug-106.prg:screenshot+vicii-pal | fail | 12 pixels differ, first at (159, 53)
 VICII/spriteenable/spriteenable1.prg:screenshot+vicii-pal | vice-fails | 412 pixels differ, first at (96, 35)
 VICII/spriteenable/spriteenable2.prg:screenshot+vicii-pal | vice-fails | 191 pixels differ, first at (96, 35)
