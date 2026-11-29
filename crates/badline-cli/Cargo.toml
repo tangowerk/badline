@@ -18,3 +18,5 @@ clap = { version = "4", features = ["derive"] }
 tiny_http = "0.12"
 ureq = "3"
 sha2 = "0.10"
+png = "0.18"
+base64 = "0.22"

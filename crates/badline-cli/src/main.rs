@@ -2,6 +2,7 @@
 
 mod mcp;
 mod roms;
+mod screenshot;
 mod util;
 
 use std::path::PathBuf;
@@ -52,6 +53,15 @@ enum Cmd {
         /// Cycles to run after the last input (default ≈ 1 s PAL).
         #[arg(long, default_value_t = 1_000_000)]
         cycles: u64,
+        /// Write a PNG of the last complete frame.
+        #[arg(long)]
+        screenshot: Option<PathBuf>,
+        /// Screenshot region: visible (384×272), full (504×312 raw) or window (320×200).
+        #[arg(long, default_value = "visible")]
+        crop: String,
+        /// Integer screenshot scale.
+        #[arg(long, default_value_t = 2)]
+        scale: usize,
         #[arg(long)]
         roms: Option<PathBuf>,
     },
@@ -111,8 +121,25 @@ fn main() -> ExitCode {
             prg,
             text,
             cycles,
+            screenshot,
+            crop,
+            scale,
             roms,
-        } => c64(prg.as_deref(), text.as_deref(), cycles, roms.as_deref()),
+        } => c64(prg.as_deref(), text.as_deref(), cycles, roms.as_deref()).and_then(|m| {
+            match screenshot {
+                Some(path) => {
+                    let png = screenshot::png(
+                        &m.bus.vic.last_frame[..],
+                        screenshot::Crop::by_name(&crop)?,
+                        scale,
+                    )?;
+                    std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+                    eprintln!("screenshot: {}", path.display());
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        }),
         Cmd::Roms { action, dir } => {
             let dir = roms::resolve_dir(dir.as_deref());
             match action {
@@ -188,9 +215,9 @@ fn c64(
     text: Option<&str>,
     cycles: u64,
     roms_dir: Option<&std::path::Path>,
-) -> Result<(), String> {
+) -> Result<Box<C64>, String> {
     let roms = roms::load(&roms::resolve_dir(roms_dir))?;
-    let mut m = C64::new(roms);
+    let mut m = Box::new(C64::new(roms));
     if !m.run_until_ready(10_000_000) {
         return Err(format!(
             "no READY. after 10M cycles\n{}",
@@ -214,7 +241,7 @@ fn c64(
         println!("{line}");
     }
     eprintln!("{}", util::regs_line(&m.cpu));
-    Ok(())
+    Ok(m)
 }
 
 fn bench_c64(cycles: u64, roms_dir: Option<&std::path::Path>) -> Result<(), String> {
@@ -225,7 +252,7 @@ fn bench_c64(cycles: u64, roms_dir: Option<&std::path::Path>) -> Result<(), Stri
     let secs = t.elapsed().as_secs_f64();
     let mhz = cycles as f64 / secs / 1e6;
     println!(
-        "{cycles} cycles in {secs:.3} s = {mhz:.1} MHz = {:.1}x PAL realtime (C64, stub VIC/SID)",
+        "{cycles} cycles in {secs:.3} s = {mhz:.1} MHz = {:.1}x PAL realtime (C64, stub SID)",
         cycles as f64 / secs / PAL_CPU_HZ
     );
     if !m.screen_contains("READY.") {

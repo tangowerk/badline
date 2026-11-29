@@ -1,0 +1,68 @@
+//! PNG screenshots of the VIC-II framebuffer (palette applied here, not in the core).
+
+use badline_core::c64::palette::{PaletteParams, colodore};
+use badline_core::c64::vic::{
+    FB_HEIGHT, FB_WIDTH, VISIBLE_H, VISIBLE_W, VISIBLE_X, VISIBLE_Y, column_of_x,
+};
+
+/// Region of the raw 504×312 framebuffer.
+#[derive(Clone, Copy, Debug)]
+pub struct Crop {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
+
+impl Crop {
+    pub fn by_name(name: &str) -> Result<Crop, String> {
+        Ok(match name {
+            "visible" => Crop {
+                x: column_of_x(VISIBLE_X),
+                y: VISIBLE_Y,
+                w: VISIBLE_W,
+                h: VISIBLE_H,
+            },
+            "full" => Crop {
+                x: 0,
+                y: 0,
+                w: FB_WIDTH,
+                h: FB_HEIGHT,
+            },
+            // The 320×200 display window (40 columns, 25 rows).
+            "window" => Crop {
+                x: column_of_x(24),
+                y: 0x33,
+                w: 320,
+                h: 200,
+            },
+            n => return Err(format!("unknown crop: {n} (visible, full or window)")),
+        })
+    }
+}
+
+/// Encode a cropped, integer-scaled indexed PNG.
+pub fn png(fb: &[u8], crop: Crop, scale: usize) -> Result<Vec<u8>, String> {
+    let scale = scale.clamp(1, 8);
+    let (w, h) = (crop.w * scale, crop.h * scale);
+    let mut data = Vec::with_capacity(w * h);
+    for y in 0..crop.h {
+        let row = &fb[(crop.y + y) * FB_WIDTH + crop.x..][..crop.w];
+        let line: Vec<u8> = row
+            .iter()
+            .flat_map(|&p| std::iter::repeat_n(p & 0x0F, scale))
+            .collect();
+        for _ in 0..scale {
+            data.extend_from_slice(&line);
+        }
+    }
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+    enc.set_color(png::ColorType::Indexed);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.set_palette(colodore(PaletteParams::default()).concat());
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    writer.write_image_data(&data).map_err(|e| e.to_string())?;
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(out)
+}
