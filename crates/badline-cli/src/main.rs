@@ -107,6 +107,10 @@ enum Cmd {
         /// Benchmark the C64 (boot + BASIC idle loop) instead of the bare CPU.
         #[arg(long)]
         c64: bool,
+        /// C64 heavy scenario: built-in PRG (sprites multiplexed, raster splits, bad
+        /// lines, 3 SID voices) with 48 kHz audio collected per frame.
+        #[arg(long)]
+        heavy: bool,
         #[arg(long)]
         roms: Option<PathBuf>,
     },
@@ -226,9 +230,12 @@ fn main() -> ExitCode {
             pc,
             cycles,
             c64,
+            heavy,
             roms,
         } => {
-            if c64 {
+            if heavy {
+                bench_heavy(cycles, roms.as_deref())
+            } else if c64 {
                 bench_c64(cycles, roms.as_deref())
             } else {
                 bench(file.as_deref(), load, pc, cycles)
@@ -410,6 +417,40 @@ fn sid(
         path.display(),
         cycles as f64 / PAL_CPU_HZ / secs
     );
+    Ok(())
+}
+
+/// Heavy bench scenario PRG (source: `bench/heavy.asm`, own code).
+const HEAVY_PRG: &[u8] = include_bytes!("../bench/heavy.prg");
+
+fn bench_heavy(cycles: u64, roms_dir: Option<&std::path::Path>) -> Result<(), String> {
+    let roms = roms::load(&roms::resolve_dir(roms_dir))?;
+    let mut m = Box::new(C64::new(roms));
+    if !m.run_until_ready(10_000_000) {
+        return Err("no READY.".into());
+    }
+    m.load_prg(HEAVY_PRG)?;
+    m.type_text_buffered("RUN\n", 10_000_000);
+    m.run_cycles(1_000_000);
+    m.set_audio_rate(48_000);
+    let t = Instant::now();
+    let mut left = cycles;
+    let mut samples = 0usize;
+    while left > 0 {
+        let n = left.min(19_656);
+        m.run_cycles(n);
+        samples += m.take_audio().len();
+        left -= n;
+    }
+    let secs = t.elapsed().as_secs_f64();
+    println!(
+        "{cycles} cycles in {secs:.3} s = {:.1} MHz = {:.1}x PAL realtime (C64 heavy, {samples} samples)",
+        cycles as f64 / secs / 1e6,
+        cycles as f64 / secs / PAL_CPU_HZ
+    );
+    if m.bus.peek(0x0426) == m.bus.ram[0x0426] && m.cpu.pc < 0x0801 {
+        return Err("heavy PRG not running".into());
+    }
     Ok(())
 }
 
