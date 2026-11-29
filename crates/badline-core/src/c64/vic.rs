@@ -11,8 +11,11 @@
 //! visible with the first pixel of cycle n+1 (X ≡ 4 mod 8, i.e. mid-character with
 //! XSCROLL=0) (verify against x64sc screenshots in M5).
 //!
-//! Not yet: sprites (M4b; p-accesses are performed, s-accesses and sprite BA are not),
-//! light pen, collisions.
+//! Sprites follow Bauer's MCBASE/MC/DMA/display rules (section 3.8): DMA starts in
+//! cycles 55/56, MC is loaded and display switched on in cycle 58, three s-accesses per
+//! sprite (φ2, φ1, φ2) around its p-access, MCBASE advances in cycles 15/16. The fetched
+//! 24 bits are armed for the sprite's shift register, which starts at the next pixel
+//! whose X counter equals the sprite X coordinate. Light pen is not emulated.
 
 /// Cycles per raster line (PAL 6569).
 pub const CYCLES_PER_LINE: u8 = 63;
@@ -49,6 +52,49 @@ const BORDER_EDGES: [[(u8, u8); 64]; 2] = {
     }
     t
 };
+
+/// Per cycle (index 1..=63): sprites whose BA window covers it. Sprite n's BA goes low
+/// three cycles before its p-access and stays low through its two access cycles.
+const SPRITE_BA: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut n = 0;
+    while n < 8 {
+        let p = SPRITE_P_CYCLE[n] as usize;
+        let mut k = 0;
+        while k < 5 {
+            // p - 3 .. p + 1, wrapping within 1..=63.
+            let c = (p + 63 - 3 + k - 1) % 63 + 1;
+            t[c] |= 1 << n;
+            k += 1;
+        }
+        n += 1;
+    }
+    t
+};
+
+/// Cycle of sprite n's p-access (the s-accesses follow in its φ2 and the next cycle).
+const SPRITE_P_CYCLE: [u8; 8] = [58, 60, 62, 1, 3, 5, 7, 9];
+
+/// Per cycle: sprite number | phase << 3 (phase 0 = p-access cycle, 1 = the cycle
+/// after), or `NO_SPRITE`.
+const NO_SPRITE: u8 = 0xFF;
+const SPRITE_SLOT: [u8; 64] = {
+    let mut t = [NO_SPRITE; 64];
+    let mut n = 0;
+    while n < 8 {
+        let p = SPRITE_P_CYCLE[n] as usize;
+        t[p] = n as u8;
+        t[p % 63 + 1] = n as u8 | 8;
+        n += 1;
+    }
+    t
+};
+
+/// MCBASE after a sprite crunch (Y expansion cleared in cycle 15 while the expansion
+/// flip-flop was reset) (verify against VICE testprogs).
+fn crunch(mcbase: u8, mc: u8) -> u8 {
+    (0x2A & (mcbase & mc)) | (0x15 & (mcbase | mc))
+}
 
 /// Visible-area crop commonly shown by PAL monitors: 384×272, i.e. 32 pixels of border
 /// left/right of the 320-pixel window (X = 24 - 32 wraps to $1F0) and 35/37 lines
@@ -150,8 +196,25 @@ pub struct Vic {
     /// Consecutive cycles BA has been low (AEC follows after 3).
     ba_cycles: u8,
     refresh: u8,
-    /// Sprite pointers from the p-accesses (used from M4b on).
+    /// Sprite pointers from the p-accesses.
     pub sprite_ptr: [u8; 8],
+    /// Sprite flags, one bit per sprite: DMA on, display on, Y expansion flip-flop,
+    /// fresh data armed for the shift register, shift register running.
+    pub sp_dma: u8,
+    pub sp_display: u8,
+    sp_exp: u8,
+    sp_armed: u8,
+    sp_shifting: u8,
+    pub sp_mcbase: [u8; 8],
+    pub sp_mc: [u8; 8],
+    /// s-access data (24 bits, first byte in bits 16-23).
+    sp_data: [u32; 8],
+    /// Shift register contents and pixels output since the X match.
+    sp_shift: [u32; 8],
+    sp_pos: [u8; 8],
+    /// Collision registers $D01E (sprite-sprite) and $D01F (sprite-background).
+    pub coll_ss: u8,
+    pub coll_sb: u8,
 
     // Graphics sequencer.
     /// g-access data of this cycle (pending until the X ≡ 0 mod 8 slot).
@@ -205,6 +268,18 @@ impl Vic {
             ba_cycles: 0,
             refresh: 0xFF,
             sprite_ptr: [0; 8],
+            sp_dma: 0,
+            sp_display: 0,
+            sp_exp: 0xFF,
+            sp_armed: 0,
+            sp_shifting: 0,
+            sp_mcbase: [0; 8],
+            sp_mc: [0; 8],
+            sp_data: [0; 8],
+            sp_shift: [0; 8],
+            sp_pos: [0; 8],
+            coll_ss: 0,
+            coll_sb: 0,
             gfetch: GData::NONE,
             glatch: GData::NONE,
             shifter: 0,
@@ -246,23 +321,29 @@ impl Vic {
         match r {
             0x11 => (self.regs[r] & 0x7F) | (((self.raster_y >> 8) as u8) << 7),
             0x12 => self.raster_y as u8,
-            // Light pen not emulated yet.
+            // Light pen is not emulated.
             0x13 | 0x14 => 0,
             0x16 => self.regs[r] | 0xC0,
             0x18 => self.regs[r] | 0x01,
             0x19 => self.irq_latch | 0x70 | if self.irq() { 0x80 } else { 0 },
             0x1A => self.regs[r] | 0xF0,
-            // Collision registers (M4b; reading will clear them).
-            0x1E | 0x1F => 0,
+            0x1E => self.coll_ss,
+            0x1F => self.coll_sb,
             0x20..=0x2E => self.regs[r] | 0xF0,
             0x2F..=0x3F => 0xFF,
             _ => self.regs[r],
         }
     }
 
-    /// CPU register read (collision registers will clear on read, M4b).
+    /// CPU register read: the collision registers clear when read.
     pub fn read(&mut self, reg: u8) -> u8 {
-        self.peek(reg)
+        let v = self.peek(reg);
+        match reg & 0x3F {
+            0x1E => self.coll_ss = 0,
+            0x1F => self.coll_sb = 0,
+            _ => {}
+        }
+        v
     }
 
     pub fn write(&mut self, reg: u8, value: u8) {
@@ -274,6 +355,20 @@ impl Vic {
             }
             0x12 => self.raster_compare = (self.raster_compare & 0x100) | value as u16,
             0x19 => self.irq_latch &= !value & 0x0F,
+            0x17 => {
+                self.regs[r] = value;
+                // The expansion flip-flop is held set while MxYE is clear. Clearing MxYE
+                // in cycle 15 with the flip-flop reset crunches MCBASE.
+                let set = !value & !self.sp_exp;
+                if self.cycle == 15 {
+                    for n in 0..8 {
+                        if set & (1 << n) != 0 {
+                            self.sp_mcbase[n] = crunch(self.sp_mcbase[n], self.sp_mc[n]);
+                        }
+                    }
+                }
+                self.sp_exp |= !value;
+            }
             0x1E | 0x1F | 0x2F..=0x3F => {}
             _ => self.regs[r] = value,
         }
@@ -328,7 +423,17 @@ impl Vic {
                     self.rc = 0;
                 }
             }
+            15 | 16 => self.sprite_mcbase_step(c),
+            55 | 56 => {
+                if c == 55 {
+                    self.sp_exp ^= self.regs[0x17];
+                }
+                self.sprite_dma_check();
+            }
             58 => {
+                let ymatch = self.sprite_y_match();
+                self.sp_mc = self.sp_mcbase;
+                self.sp_display |= self.sp_dma & ymatch;
                 if self.rc == 7 {
                     self.vcbase = self.vc;
                     if !self.bad_line {
@@ -350,17 +455,27 @@ impl Vic {
                 v
             }
             16..=55 => self.g_access(mem),
-            58 | 60 | 62 | 1 | 3 | 5 | 7 | 9 => {
-                let n = if c >= 58 { (c - 58) / 2 } else { (c + 5) / 2 } as usize;
-                let p = mem.read(self.vm_base() | 0x3F8 | n as u16);
-                self.sprite_ptr[n] = p;
-                p
-            }
-            _ => mem.read(0x3FFF),
+            _ => match SPRITE_SLOT[c as usize] {
+                NO_SPRITE => mem.read(0x3FFF),
+                slot if slot & 8 == 0 => {
+                    let n = slot as usize;
+                    let p = mem.read(self.vm_base() | 0x3F8 | n as u16);
+                    self.sprite_ptr[n] = p;
+                    p
+                }
+                slot => {
+                    let n = (slot & 7) as usize;
+                    if self.sp_dma & (1 << n) != 0 {
+                        self.s_access(mem, n, 8)
+                    } else {
+                        mem.read(0x3FFF)
+                    }
+                }
+            },
         };
 
-        // BA (sprite DMA in M4b).
-        self.ba_low = self.bad_line && (12..=54).contains(&c);
+        self.ba_low =
+            (self.bad_line && (12..=54).contains(&c)) || self.sp_dma & SPRITE_BA[c as usize] != 0;
         self.ba_cycles = if self.ba_low {
             self.ba_cycles.saturating_add(1)
         } else {
@@ -373,9 +488,22 @@ impl Vic {
         self.draw();
     }
 
-    /// Second half of the cycle (after the CPU's access): c-access.
+    /// Second half of the cycle (after the CPU's access): c-access or s-access.
     pub fn phi2(&mut self, mem: &VicMem) {
         let c = self.cycle;
+        let slot = SPRITE_SLOT[c as usize];
+        if slot != NO_SPRITE {
+            let n = (slot & 7) as usize;
+            if self.sp_dma & (1 << n) != 0 {
+                if slot & 8 == 0 {
+                    self.s_access(mem, n, 16);
+                } else {
+                    self.s_access(mem, n, 0);
+                    // The third byte completes the line's data.
+                    self.sp_armed |= self.sp_display & (1 << n);
+                }
+            }
+        }
         if self.bad_line && (15..=54).contains(&c) {
             let i = self.vmli as usize;
             self.vmatrix[i] = if self.ba_cycles > 3 {
@@ -420,6 +548,65 @@ impl Vic {
         data
     }
 
+    /// One s-access of sprite `n`: the byte goes to bits `shift..shift+8` of its data.
+    #[inline]
+    fn s_access(&mut self, mem: &VicMem, n: usize, shift: u32) -> u8 {
+        let addr = (self.sprite_ptr[n] as u16) << 6 | self.sp_mc[n] as u16;
+        let v = mem.read(addr);
+        self.sp_data[n] = (self.sp_data[n] & !(0xFF << shift)) | (v as u32) << shift;
+        self.sp_mc[n] = (self.sp_mc[n] + 1) & 0x3F;
+        v
+    }
+
+    /// Sprites whose Y coordinate equals the low 8 bits of RASTER.
+    fn sprite_y_match(&self) -> u8 {
+        let mut m = 0;
+        for n in 0..8 {
+            if self.regs[2 * n + 1] == self.raster_y as u8 {
+                m |= 1 << n;
+            }
+        }
+        m
+    }
+
+    /// Cycles 55/56: start DMA for enabled sprites whose Y matches.
+    fn sprite_dma_check(&mut self) {
+        let start = self.regs[0x15] & self.sprite_y_match() & !self.sp_dma;
+        if start == 0 {
+            return;
+        }
+        self.sp_dma |= start;
+        for n in 0..8 {
+            if start & (1 << n) != 0 {
+                self.sp_mcbase[n] = 0;
+            }
+        }
+        self.sp_exp &= !(start & self.regs[0x17]);
+    }
+
+    /// Cycle 15: MCBASE += 2, cycle 16: MCBASE += 1 and DMA/display end at 63 (for
+    /// sprites with the expansion flip-flop set).
+    fn sprite_mcbase_step(&mut self, c: u8) {
+        let step = self.sp_exp & self.sp_dma;
+        if step == 0 {
+            return;
+        }
+        for n in 0..8 {
+            if step & (1 << n) != 0 {
+                let mb = &mut self.sp_mcbase[n];
+                if c == 15 {
+                    *mb = (*mb + 2) & 0x3F;
+                } else {
+                    *mb = (*mb + 1) & 0x3F;
+                    if *mb == 63 {
+                        self.sp_dma &= !(1 << n);
+                        self.sp_display &= !(1 << n);
+                    }
+                }
+            }
+        }
+    }
+
     fn vertical_border_check(&mut self) {
         let rsel = self.ctrl1() & 0x08 != 0;
         let (top, bottom) = if rsel { (0x33, 0xFB) } else { (0x37, 0xF7) };
@@ -451,8 +638,16 @@ impl Vic {
         let (left_at, right_at) = BORDER_EDGES[(ctrl2 >> 3) as usize & 1][self.cycle as usize];
         let (left_at, right_at) = (left_at as usize, right_at as usize);
 
+        // Sprites starting or shifting in this cycle.
+        let sp_starts = if self.sp_armed != 0 {
+            self.sprite_starts((X_ORIGIN + (self.cycle as u16 - 1) * 8) % X_WRAP)
+        } else {
+            0
+        };
+        let sprites = self.sp_shifting != 0 || sp_starts != 0;
+
         // Whole cycle in the border: only advance the sequencer.
-        if self.main_border && left_at == 8 {
+        if self.main_border && left_at == 8 && !sprites {
             self.fb[base..base + 8].fill(border);
             if self.gfetch.is_none() && self.glatch.is_none() && self.shifter == 0 {
                 // Nothing to shift: the phase is unchanged after 8 pixels, the pair empty.
@@ -492,6 +687,8 @@ impl Vic {
         // The 8 pixels, pixel i in byte i: assembled in a register and stored once (a
         // byte array read back as one word stalled store forwarding, ~1/3 of runtime).
         let mut out = 0u64;
+        // Foreground pixels (bit i = pixel i) for priorities and collisions.
+        let fg: u8;
         if load_at >= ARM_AT {
             self.arm();
         }
@@ -512,18 +709,24 @@ impl Vic {
                 self.shifter = 0;
                 old
             };
+            fg = bits.reverse_bits();
             for i in 0..8 {
                 let b = ((bits >> (7 - i)) & 1) as usize;
                 let px = if i < load_at { pal0[b] } else { pal1[b] };
                 out |= (px as u64) << (8 * i);
             }
         } else {
-            out = self.shift_out(0, load_at, mc0, &pal0);
+            let (o0, f0) = self.shift_out(0, load_at, mc0, &pal0);
             self.load_shifter();
-            out |= self.shift_out(load_at, 8, mc1, &pal1);
+            let (o1, f1) = self.shift_out(load_at, 8, mc1, &pal1);
+            out = o0 | o1;
+            fg = f0 | f1;
         }
         if load_at < ARM_AT {
             self.arm();
+        }
+        if sprites {
+            out = self.draw_sprites(out, fg, sp_starts);
         }
 
         // Border flip-flops.
@@ -565,10 +768,12 @@ impl Vic {
     }
 
     /// Shift out pixels `from..to` through the color table `pal`; returns them as
-    /// bytes `from..to` of a word (pixel i in byte i).
+    /// bytes `from..to` of a word (pixel i in byte i) and their foreground bits (bit i).
+    /// Multicolor pairs %10 and %11 are foreground, %01 is background.
     #[inline]
-    fn shift_out(&mut self, from: usize, to: usize, mc: bool, pal: &[u8; 4]) -> u64 {
+    fn shift_out(&mut self, from: usize, to: usize, mc: bool, pal: &[u8; 4]) -> (u64, u8) {
         let mut out = 0u64;
+        let mut fg = 0u8;
         if mc {
             for i in from..to {
                 if !self.mc_phase {
@@ -577,15 +782,106 @@ impl Vic {
                 }
                 self.mc_phase = !self.mc_phase;
                 out |= (pal[self.mc_pair as usize] as u64) << (8 * i);
+                fg |= (self.mc_pair >> 1) << i;
             }
         } else {
             let mut sh = self.shifter;
             for i in from..to {
                 out |= (pal[(sh >> 7) as usize] as u64) << (8 * i);
+                fg |= (sh >> 7) << i;
                 sh <<= 1;
             }
             self.shifter = sh;
             self.mc_phase ^= (to - from) & 1 != 0;
+        }
+        (out, fg)
+    }
+
+    /// Armed sprites whose X coordinate lies in the 8 pixels starting at `x0`: bit n of
+    /// the result's low byte, start pixel of sprite n in bits 8 + 3n.. (3 bits each).
+    #[inline]
+    fn sprite_starts(&self, x0: u16) -> u32 {
+        let mut r = 0u32;
+        let msb = self.regs[0x10];
+        for n in 0..8 {
+            if self.sp_armed & (1 << n) != 0 {
+                let sx = self.regs[2 * n] as u16 | (((msb >> n) & 1) as u16) << 8;
+                let off = (sx + X_WRAP - x0) % X_WRAP;
+                if off < 8 {
+                    r |= 1 << n | (off as u32) << (8 + 3 * n);
+                }
+            }
+        }
+        r
+    }
+
+    /// Sprite sequencers, priorities and collisions for the 8 pixels `out` with
+    /// foreground bits `fg`; `starts` from [`Self::sprite_starts`].
+    fn draw_sprites(&mut self, mut out: u64, fg: u8, starts: u32) -> u64 {
+        let xexp = self.regs[0x1D];
+        let mcm = self.regs[0x1C];
+        let behind = self.regs[0x1B];
+        let mm = [self.regs[0x25] & 0x0F, self.regs[0x26] & 0x0F];
+        let (ss0, sb0) = (self.coll_ss, self.coll_sb);
+        for i in 0..8 {
+            let mut hit = 0u8;
+            let mut color = 0u8;
+            for n in (0..8).rev() {
+                let bit = 1u8 << n;
+                if starts & bit as u32 != 0 && (starts >> (8 + 3 * n)) & 7 == i {
+                    self.sp_shift[n] = self.sp_data[n];
+                    self.sp_pos[n] = 0;
+                    self.sp_shifting |= bit;
+                    self.sp_armed &= !bit;
+                }
+                if self.sp_shifting & bit == 0 {
+                    continue;
+                }
+                let xe = (xexp >> n) & 1;
+                let pos = self.sp_pos[n];
+                let v = if mcm & bit != 0 {
+                    (self.sp_shift[n] >> (22 - 2 * (pos >> (1 + xe)) as u32)) & 3
+                } else {
+                    ((self.sp_shift[n] >> (23 - (pos >> xe) as u32)) & 1) << 1
+                };
+                let pos = pos + 1;
+                self.sp_pos[n] = pos;
+                if pos == 24 << xe {
+                    self.sp_shifting &= !bit;
+                }
+                if v != 0 {
+                    hit |= bit;
+                    // Lower sprite numbers win (the loop runs from 7 down to 0).
+                    color = match v {
+                        1 => mm[0],
+                        2 => self.regs[0x27 + n] & 0x0F,
+                        _ => mm[1],
+                    };
+                }
+            }
+            if hit == 0 {
+                continue;
+            }
+            if hit & (hit - 1) != 0 {
+                self.coll_ss |= hit;
+            }
+            let fg_here = (fg >> i) & 1 != 0;
+            if fg_here {
+                self.coll_sb |= hit;
+            }
+            // Only the topmost sprite's priority bit counts.
+            let top = hit & hit.wrapping_neg();
+            if !(fg_here && behind & top != 0) {
+                let sh = 8 * i;
+                out = (out & !(0xFF << sh)) | (color as u64) << sh;
+            }
+        }
+        // Collision IRQs only for the first collision after the register was cleared.
+        if ss0 == 0 && self.coll_ss != 0 {
+            self.irq_latch |= 0x04;
+        }
+        if sb0 == 0 && self.coll_sb != 0 {
+            self.irq_latch |= 0x02;
         }
         out
     }
@@ -624,7 +920,9 @@ impl Vic {
     /// Whether `mode` (ECM BMM MCM) shifts bit pairs for this c-data.
     #[inline]
     fn multicolor(mode: u8, c: u16) -> bool {
-        match mode {
+        // Invalid modes shift like their ECM-less counterparts (output is black, but
+        // the foreground bits matter for collisions).
+        match mode & 0b011 {
             0b001 => c & 0x0800 != 0,
             0b011 => true,
             _ => false,
@@ -650,7 +948,7 @@ impl Vic {
             // ECM text.
             0b100 => ([bg[(ch >> 6) as usize], color, 0, 0], false),
             // Invalid modes: black.
-            _ => ([0; 4], false),
+            _ => ([0; 4], Self::multicolor(mode, c)),
         }
     }
 }
@@ -858,5 +1156,146 @@ mod tests {
             .map(|x| v.last_frame[row + column_of_x(x)])
             .collect();
         assert_eq!(px, [1, 1, 4, 4, 5, 5, 6, 6]);
+    }
+    /// Sprite 0 at X=100, Y=60 (Y < 56 would also match in lines 256+), pointer 13 ($0340) with all 63 bytes = `byte`, screen on.
+    fn sprite_setup(byte: u8) -> (Vic, Mem) {
+        let mut m = Mem::new();
+        m.ram[0x07F8] = 13;
+        m.ram[0x0340..0x0340 + 63].fill(byte);
+        let mut v = Vic::new();
+        v.write(0x11, 0x1B);
+        v.write(0x16, 0x08);
+        v.write(0x18, 0x14);
+        v.write(0x20, 14);
+        v.write(0x21, 6);
+        v.write(0x00, 100);
+        v.write(0x01, 60);
+        v.write(0x27, 1);
+        v.write(0x15, 0x01);
+        (v, m)
+    }
+
+    /// Lines and columns (X coordinates) where color `c` appears in the last frame.
+    fn extent(v: &Vic, c: u8) -> Option<((usize, usize), (usize, usize))> {
+        let mut lines = (usize::MAX, 0);
+        let mut cols = (usize::MAX, 0);
+        for y in 0..FB_HEIGHT {
+            for x in 0..0x1F8u16 {
+                if v.last_frame[y * FB_WIDTH + column_of_x(x)] == c {
+                    lines = (lines.0.min(y), lines.1.max(y));
+                    cols = (cols.0.min(x as usize), cols.1.max(x as usize));
+                }
+            }
+        }
+        (lines.1 > 0).then_some((lines, cols))
+    }
+
+    #[test]
+    fn sprite_position_and_size() {
+        let (mut v, m) = sprite_setup(0xFF);
+        run(&mut v, &m, 63 * 312 * 3);
+        // First shown one line below its Y coordinate, 21 lines, 24 pixels from X.
+        assert_eq!(extent(&v, 1), Some(((61, 81), (100, 123))));
+        v.write(0x17, 0x01);
+        v.write(0x1D, 0x01);
+        run(&mut v, &m, 63 * 312 * 2);
+        assert_eq!(extent(&v, 1), Some(((61, 102), (100, 147))));
+    }
+
+    #[test]
+    fn sprite_ba_window() {
+        let (mut v, m) = sprite_setup(0xFF);
+        to(&mut v, &m, 60, 1);
+        let mut ba = Vec::new();
+        for _ in 0..63 {
+            let c = v.cycle;
+            v.phi1(&m.view());
+            if v.ba_low && !v.bad_line {
+                ba.push(c);
+            }
+            v.phi2(&m.view());
+        }
+        assert_eq!(ba, [55, 56, 57, 58, 59]);
+        // Sprite 7 (p-access in cycle 9): cycles 6..=10 of the next line.
+        v.write(0x15, 0x80);
+        v.write(0x0F, 100);
+        to(&mut v, &m, 101, 1);
+        let mut ba = Vec::new();
+        for _ in 0..63 {
+            let c = v.cycle;
+            v.phi1(&m.view());
+            if v.ba_low && !v.bad_line {
+                ba.push(c);
+            }
+            v.phi2(&m.view());
+        }
+        assert_eq!(ba, [6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn sprite_multicolor_pairs() {
+        // %01 %10 %11 %00 repeated.
+        let (mut v, m) = sprite_setup(0b01_10_11_00);
+        v.write(0x1C, 0x01);
+        v.write(0x25, 3);
+        v.write(0x26, 4);
+        run(&mut v, &m, 63 * 312 * 3);
+        let row = 61 * FB_WIDTH;
+        let px: Vec<u8> = (100..108)
+            .map(|x| v.last_frame[row + column_of_x(x)])
+            .collect();
+        assert_eq!(px, [3, 3, 1, 1, 4, 4, 6, 6]);
+    }
+
+    #[test]
+    fn sprite_priority_and_collisions() {
+        let (mut v, mut m) = sprite_setup(0xFF);
+        // Foreground pixels X=104..107 (column 10 of text row 1, pattern $F0).
+        m.ram[0x0400 + 50] = 1;
+        m.color[50] = 2;
+        m.chargen[8..16].fill(0xF0);
+        v.write(0x1A, 0x06);
+        run(&mut v, &m, 63 * 312 * 3);
+        let row = 61 * FB_WIDTH;
+        assert_eq!(v.last_frame[row + column_of_x(104)], 1, "sprite in front");
+        assert_eq!(v.coll_sb, 0x01);
+        assert_eq!(v.irq_latch & 0x02, 0x02);
+        assert_eq!(v.read(0x1F), 0x01);
+        assert_eq!(v.peek(0x1F), 0x00, "cleared by the read");
+
+        v.write(0x1B, 0x01);
+        run(&mut v, &m, 63 * 312 * 2);
+        assert_eq!(v.last_frame[row + column_of_x(104)], 2, "behind foreground");
+        assert_eq!(
+            v.last_frame[row + column_of_x(108)],
+            1,
+            "in front of background"
+        );
+
+        // Sprite 1 overlapping sprite 0: sprite-sprite collision, sprite 0 on top.
+        v.write(0x1B, 0x00);
+        v.write(0x02, 110);
+        v.write(0x03, 60);
+        v.write(0x28, 5);
+        m.ram[0x07F9] = 13;
+        v.write(0x15, 0x03);
+        run(&mut v, &m, 63 * 312 * 2);
+        assert_eq!(v.coll_ss, 0x03);
+        assert_eq!(v.irq_latch & 0x04, 0x04);
+        assert_eq!(v.last_frame[row + column_of_x(115)], 1);
+        assert_eq!(v.last_frame[row + column_of_x(130)], 5);
+    }
+
+    #[test]
+    fn sprite_disable_mid_sprite_keeps_dma() {
+        let (mut v, m) = sprite_setup(0xFF);
+        run(&mut v, &m, 63 * 312 * 2);
+        to(&mut v, &m, 70, 1);
+        v.write(0x15, 0x00);
+        run(&mut v, &m, 63 * 312);
+        // MxE only matters for starting DMA: the sprite is completed this frame.
+        assert_eq!(extent(&v, 1), Some(((61, 81), (100, 123))));
+        run(&mut v, &m, 63 * 312);
+        assert_eq!(extent(&v, 1), None);
     }
 }
