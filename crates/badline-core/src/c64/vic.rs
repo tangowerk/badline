@@ -591,7 +591,7 @@ impl Vic {
                 // A sprite switched on here starts at an X match later in this line
                 // with whatever its data buffer holds (sbsprf24-164: sprite 6 at $164
                 // shows the bus data of its own s-access cycles 7/8).
-                self.sp_new = self.sp_dma & ymatch & !self.sp_display;
+                self.sp_new = self.sp_dma & ymatch & self.regs[0x15] & !self.sp_display;
                 // Display ends here, not with the DMA in cycle 16: sprites 3-5 in
                 // sbsprf24 still show their last row after cycle 16, sprite 6 at $164
                 // (same fetch cycles, X match after cycle 58) does not.
@@ -739,7 +739,13 @@ impl Vic {
     #[inline]
     fn s_access(&mut self, mem: &VicMem, n: usize, shift: u32) -> u8 {
         let addr = (self.sprite_ptr[n] as u16) << 6 | self.sp_mc[n] as u16;
-        let v = mem.read(addr);
+        // A φ2 access within 3 cycles of BA falling still has AEC with the CPU and reads
+        // $FF, like the c-accesses (spriteenable2: DMA started only in cycle 56).
+        let v = if shift != 8 && self.ba_cycles <= 3 {
+            0xFF
+        } else {
+            mem.read(addr)
+        };
         self.sp_data[n] = (self.sp_data[n] & !(0xFF << shift)) | (v as u32) << shift;
         self.sp_mc[n] = (self.sp_mc[n] + 1) & 0x3F;
         v
@@ -1299,7 +1305,10 @@ impl Vic {
                 }
                 let b = self.sp_pos[n];
                 let v = if mcm & bit != 0 {
-                    (self.sp_shift[n] >> (22 - 2 * (b >> 1) as u32)) & 3
+                    let pair = (self.sp_shift[n] >> (22 - 2 * (b >> 1) as u32)) & 3;
+                    // A held multicolor pair loses its second bit (spritefetchbug
+                    // test-136-2a, 6569: %01 -> %00, %11 -> %10).
+                    if hold & bit != 0 { pair & 2 } else { pair }
                 } else {
                     ((self.sp_shift[n] >> (23 - b as u32)) & 1) << 1
                 };
@@ -1822,6 +1831,36 @@ mod tests {
         v.read(0x1E);
         run(&mut v, &m, 63 * 312);
         assert_eq!(v.read(0x1E), 0x00);
+    }
+
+    #[test]
+    fn sprite_enable_cleared_before_display_check() {
+        // MxE cleared in cycle 57 after the DMA check: DMA runs, display stays off.
+        let (mut v, m) = sprite_setup(0xFF);
+        v.write(0x15, 0x00);
+        run(&mut v, &m, 63 * 312);
+        v.write(0x15, 0x01);
+        to(&mut v, &m, 60, 57);
+        cycle_with_write(&mut v, &m, 0x15, 0x00);
+        assert_eq!(v.sp_dma, 0x01);
+        to(&mut v, &m, 0, 1);
+        to(&mut v, &m, 1, 1);
+        assert_eq!(extent(&v, 1), None);
+    }
+
+    #[test]
+    fn late_sprite_dma_reads_ff_in_first_s_access() {
+        // MxE set in cycle 55 (after that cycle's check): DMA starts in cycle 56, BA
+        // is low for only 2 cycles before the first s-access, which reads $FF.
+        let (mut v, m) = sprite_setup(0x00);
+        v.write(0x15, 0x00);
+        run(&mut v, &m, 63 * 312);
+        to(&mut v, &m, 60, 55);
+        cycle_with_write(&mut v, &m, 0x15, 0x01);
+        to(&mut v, &m, 0, 1);
+        to(&mut v, &m, 1, 1);
+        // Only the first byte of the first row: 8 pixels at X = 100..107.
+        assert_eq!(extent(&v, 1), Some(((61, 61), (100, 107))));
     }
 
     #[test]
