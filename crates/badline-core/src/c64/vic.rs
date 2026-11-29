@@ -47,6 +47,10 @@ pub fn column_of_x(x: u16) -> usize {
 /// Light pen X latch: offset from the first pixel of the trigger cycle (verify).
 const LP_X_OFFSET: u16 = 8;
 
+/// Light pen X latched when the input is already low at the re-arm in line 0 (from the
+/// split-tests/lightpen 6569 dump; the mechanism behind the odd value is unknown).
+const LP_REARM_X: u16 = 0x1A2;
+
 /// Pixel of the write window from which $D01B-$D01D act: X(c, 2), two pixels before
 /// sprite X/MSB (ss-pri*, spritebug-104/105/106).
 const SP_MODE_PIXEL: u32 = 6;
@@ -511,10 +515,14 @@ impl Vic {
             if self.line != 0 {
                 self.raster_y = self.line;
             }
+            // The light pen latch is blocked from here to its re-arm in line 0
+            // (split-tests/lightpen, see `set_lightpen`).
+            if self.line == LINES - 1 {
+                self.lp_triggered = true;
+            }
         } else if c == 2 && self.line == 0 {
             self.raster_y = 0;
             self.vcbase = 0;
-            self.lp_triggered = false;
             self.den_latch = false;
             self.refresh = 0xFF;
         }
@@ -622,6 +630,9 @@ impl Vic {
     /// Second half of the cycle (after the CPU's access): 8 pixels, c-access or s-access.
     pub fn phi2(&mut self, mem: &VicMem) {
         let c = self.cycle;
+        if c == 1 && self.line == 0 {
+            self.lightpen_rearm();
+        }
         let slot = SPRITE_SLOT[c as usize];
         let n = (slot & 7) as usize;
         let dma = slot != NO_SPRITE && self.sp_dma & (1 << n) != 0;
@@ -762,26 +773,40 @@ impl Vic {
     }
 
     /// Light pen input level after the CPU access of this cycle (`true` = low).
-    /// The falling edge latches the beam position once per frame and raises ILP.
+    /// The falling edge latches the beam position of the next cycle once per frame and
+    /// raises ILP. The latch is blocked in the last line from cycle 1 on and re-armed
+    /// after the CPU access of line 0, cycle 1; an input low at that point latches at
+    /// once with X = [`LP_REARM_X`] (split-tests/lightpen 6569 dump: X/2 = $D1 for
+    /// every pulse that covers the re-arm, $D2 for an edge one cycle later).
     #[inline]
     pub fn set_lightpen(&mut self, low: bool) {
-        if low != self.lp_low {
-            self.lp_low = low;
-            if low {
-                self.lightpen_trigger();
-            }
+        if low && !self.lp_low && !self.lp_triggered {
+            let x = (X_ORIGIN + (self.cycle as u16 - 1) * 8 + LP_X_OFFSET) % X_WRAP;
+            // Latched with the next cycle's position: after cycle 63 the next line.
+            let y = if self.cycle == CYCLES_PER_LINE {
+                self.line + 1
+            } else {
+                self.raster_y
+            };
+            self.lightpen_latch(x, y);
+        }
+        self.lp_low = low;
+    }
+
+    /// Line 0, cycle 1, after the CPU access (see [`Self::set_lightpen`]).
+    #[cold]
+    fn lightpen_rearm(&mut self) {
+        self.lp_triggered = false;
+        if self.lp_low {
+            self.lightpen_latch(LP_REARM_X, 0);
         }
     }
 
     #[cold]
-    fn lightpen_trigger(&mut self) {
-        if self.lp_triggered {
-            return;
-        }
+    fn lightpen_latch(&mut self, x: u16, y: u16) {
         self.lp_triggered = true;
-        let x = (X_ORIGIN + (self.cycle as u16 - 1) * 8 + LP_X_OFFSET) % X_WRAP;
         self.lpx = (x >> 1) as u8;
-        self.lpy = self.raster_y as u8;
+        self.lpy = y as u8;
         self.irq_latch |= 0x08;
     }
 
@@ -1350,6 +1375,28 @@ mod tests {
         to(&mut v, &m, 20, 5);
         v.set_lightpen(true);
         assert_eq!(v.peek(0x14), 20, "new frame, new trigger");
+    }
+
+    #[test]
+    fn lightpen_blocked_in_last_line_and_rearmed_in_line_0() {
+        let m = Mem::new();
+        let mut v = Vic::new();
+        // Edge in cycle 63 of line 310 latches line 311's first position.
+        to(&mut v, &m, 310, 63);
+        v.phi1(&m.view());
+        v.set_lightpen(true);
+        v.phi2(&m.view());
+        assert_eq!((v.peek(0x13), v.peek(0x14)), (0xCA, 0x37));
+        v.set_lightpen(false);
+        // Next frame: an edge in line 311, cycle 2 is ignored; the input still low at
+        // the re-arm in line 0 latches there.
+        to(&mut v, &m, 311, 2);
+        v.phi1(&m.view());
+        v.set_lightpen(true);
+        v.phi2(&m.view());
+        assert_eq!((v.peek(0x13), v.peek(0x14)), (0xCA, 0x37));
+        to(&mut v, &m, 0, 2);
+        assert_eq!((v.peek(0x13), v.peek(0x14)), (0xD1, 0x00));
     }
 
     #[test]

@@ -107,7 +107,6 @@ VICII/dmadelay/test3-28-1a.prg:screenshot+vicii-pal | fail | 8236 pixels differ,
 VICII/screenpos/screenpos.prg:screenshot+vicii-pal | vice-fails | 12088 pixels differ, first at (81, 33)
 VICII/sequencer-bug/bug.prg:screenshot+vicii-pal | vice-fails | 13162 pixels differ, first at (44, 0)
 VICII/split-tests/fetchsplit/fetchsplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 267 pixels differ, first at (172, 42)
-VICII/split-tests/lightpen/lightpen.prg | fail | exit code $FF
 VICII/split-tests/modesplit/modesplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 3932 pixels differ, first at (297, 42)
 VICII/spriteenable/spriteenable1.prg:screenshot+vicii-pal | vice-fails | 412 pixels differ, first at (96, 35)
 VICII/spriteenable/spriteenable2.prg:screenshot+vicii-pal | vice-fails | 191 pixels differ, first at (96, 35)
