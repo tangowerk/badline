@@ -13,8 +13,9 @@
 //! the CPU access in cycle c happens at X(c−1, 4). So cycle c renders its window
 //! X(c−1, 4)..X(c, 3) (aligned to X ≡ 0 mod 8) after the CPU access; registers written
 //! in cycle c act from the window's first pixel (mode bits, CSEL, border compare)
-//! except: colors ($D020-$D02E) and XSCROLL from X(c+1, 0) (`colorsplit`, hvborder1;
-//! two-window snapshot), sprite X/MSB, priority, multicolor and X expansion from
+//! except: colors ($D020-$D02E) from its second pixel X(c−1, 5) (`colorsplit`,
+//! lp-trigger/test1), XSCROLL from X(c+1, 0) (hvborder1; two-window snapshot),
+//! sprite X/MSB, priority, multicolor and X expansion from
 //! X(c, 4) (spritex/testsuite, spritebug; one-window snapshot). Fetches, bad lines,
 //! BA, raster IRQ and the vertical border compare stay bound to cycle numbers (φ1).
 //!
@@ -60,7 +61,7 @@ const _: () = assert!(BORDER_EDGES[0][55].1 == 7 && BORDER_EDGES[1][57].1 == 0);
 const _: () = assert!(window_x(1) & 7 == 0);
 
 /// Placeholder colors (16 + register index) used while a color write is half visible
-/// in a window; replaced per pixel afterwards (see [`Vic::color_step`]).
+/// in a window; replaced per pixel afterwards (see [`Vic::resolve_colors`]).
 const COLOR_CODES: [u8; 16] = {
     let mut t = [0u8; 16];
     let mut i = 0;
@@ -291,9 +292,10 @@ pub struct Vic {
     /// (border-bm-idle vs border-bm-ysh).
     gfx_blank: bool,
 
-    /// Colors ($D020-$D02E, masked) and XSCROLL as seen by pixels 0-3 (`_a`) and 4-7
-    /// (`_b`) of the current window; `snap_pend` counts the window ends still to shift
-    /// a write through, `col_split` = the colors differ.
+    /// Colors ($D020-$D02E, masked) as seen by pixel 0 (`col_a`) and pixels 1-7
+    /// (`col_b`) of the current window, `col_split` = a color was written this cycle.
+    /// XSCROLL as seen by pixels 0-3 (`xs_a`) and 4-7 (`xs_b`); `snap_pend` counts the
+    /// window ends still to shift an XSCROLL write through.
     col_a: [u8; 16],
     col_b: [u8; 16],
     xs_a: u8,
@@ -477,9 +479,14 @@ impl Vic {
                 self.regs[r] = value;
                 self.sp_reg_pend = true;
             }
-            0x16 | 0x20..=0x2E => {
+            0x16 => {
                 self.regs[r] = value;
                 self.snap_pend = 2;
+            }
+            0x20..=0x2E => {
+                self.regs[r] = value;
+                self.col_b[r - 0x20] = value & 0x0F;
+                self.col_split = self.col_a != self.col_b;
             }
             0x1E | 0x1F | 0x2F..=0x3F => {}
             _ => self.regs[r] = value,
@@ -781,7 +788,7 @@ impl Vic {
     /// Render the current cycle's window X(c−1, 4)..X(c, 3) into the framebuffer.
     ///
     /// Runs after the CPU access, so every register write of this cycle is seen from
-    /// the window's first pixel (colors excepted, see [`Self::color_step`]). Registers
+    /// the window's first pixel (colors excepted, see [`Self::resolve_colors`]). Registers
     /// only change between windows, so mode, colors and border edges are resolved once.
     /// The window starts at X ≡ 0 (mod 8), so pixel `i` has `x & 7 == i`: the byte
     /// fetched in the previous cycle was armed before pixel 0 and is loaded into the
@@ -866,6 +873,8 @@ impl Vic {
         }
         if self.col_split {
             out = self.resolve_colors(out);
+            self.col_a = self.col_b;
+            self.col_split = false;
         }
         self.store(out);
 
@@ -990,19 +999,14 @@ impl Vic {
         self.fb[..4].copy_from_slice(&px[4..]);
     }
 
-    /// Shift a color/XSCROLL write through the snapshots at the end of a window: a
-    /// write in cycle c shows from pixel 4 of window c+1, i.e. X(c+1, 0) (colors:
-    /// `colorsplit`, XSCROLL: hvborder1 – `dec $d016` sets XSCROLL with CSEL).
+    /// Shift an XSCROLL write through the snapshots at the end of a window: a write in
+    /// cycle c shows from pixel 4 of window c+1, i.e. X(c+1, 0) (hvborder1 –
+    /// `dec $d016` sets XSCROLL with CSEL).
     #[cold]
     fn snapshot_step(&mut self) {
-        self.col_a = self.col_b;
-        for k in 0..15 {
-            self.col_b[k] = self.regs[0x20 + k] & 0x0F;
-        }
         self.xs_a = self.xs_b;
         self.xs_b = self.regs[0x16] & 7;
         self.snap_pend -= 1;
-        self.col_split = self.col_a != self.col_b;
     }
 
     /// Sprite register writes reach the sequencers at the end of the window ($D01B-$D01D
@@ -1019,15 +1023,16 @@ impl Vic {
         }
     }
 
-    /// Replace the placeholder colors of a split window: pixels 0-3 from `col_a`,
-    /// 4-7 from `col_b`.
+    /// Replace the placeholder colors of a split window: pixel 0 from `col_a`, 1-7 from
+    /// `col_b` (colors written in cycle c show from X(c−1, 5): `colorsplit` real-HW
+    /// reference, lp-trigger/test1).
     #[cold]
     fn resolve_colors(&self, out: u64) -> u64 {
         let mut px = out.to_le_bytes();
         for (i, p) in px.iter_mut().enumerate() {
             if *p >= 16 {
                 let k = (*p - 16) as usize;
-                *p = if i < 4 { self.col_a[k] } else { self.col_b[k] };
+                *p = if i < 1 { self.col_a[k] } else { self.col_b[k] };
             }
         }
         u64::from_le_bytes(px)
@@ -1726,7 +1731,7 @@ mod tests {
     }
 
     #[test]
-    fn color_write_shows_from_next_cycle() {
+    fn color_write_shows_from_second_window_pixel() {
         let m = Mem::new();
         let mut v = Vic::new();
         v.write(0x20, 2);
@@ -1734,9 +1739,9 @@ mod tests {
         cycle_with_write(&mut v, &m, 0x20, 7);
         to(&mut v, &m, 0, 2);
         let row = &v.last_frame[20 * FB_WIDTH..21 * FB_WIDTH];
-        // Cycle 31 starts at column 30 * 8.
-        assert!(row[..240].iter().all(|&p| p == 2));
-        assert!(row[240..].iter().all(|&p| p == 7));
+        // Cycle 30's window starts at column 29 * 8 - 4 = 228; pixel 0 keeps the old color.
+        assert!(row[..229].iter().all(|&p| p == 2));
+        assert!(row[229..].iter().all(|&p| p == 7));
     }
 
     #[test]
