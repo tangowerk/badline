@@ -96,10 +96,6 @@ CIA/tod/hzsync6.prg+vicii-pal | fail | exit code $FF
 CIA/tod/powerup.prg | fail | exit code $FF
 CIA/tod/read-latch.prg+vicii-pal | fail | exit code $FF
 VICII/split-tests/modesplit/modesplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 3932 pixels differ, first at (297, 42)
-VICII/spriteenable/spriteenable1.prg:screenshot+vicii-pal | vice-fails | 412 pixels differ, first at (96, 35)
-VICII/spriteenable/spriteenable2.prg:screenshot+vicii-pal | vice-fails | 191 pixels differ, first at (96, 35)
-VICII/spriteenable/spriteenable4.prg:screenshot+vicii-pal | vice-fails | 185 pixels differ, first at (246, 35)
-VICII/spritefetchbug/test-136-2a.prg:screenshot+vicii-pal+vicii-old | vice-fails | 2395 pixels differ, first at (343, 40)
 VICII/spritesplit/ss-hires-mc-exp.prg:screenshot+vicii-pal+vicii-old | vice-fails | 2090 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-hires-mc.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1001 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-mc-hires-exp.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1056 pixels differ, first at (121, 16)
