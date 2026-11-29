@@ -19,6 +19,33 @@ fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
         "-limitcycles".into(),
         e.timeout.to_string(),
     ]);
+    if e.dir.starts_with("SID/") {
+        // `+sound` switches the SID engine off: SID tests need sound on (dummy device)
+        // (dummy device, kept running in warp) and reSID with the requested model
+        // (0 = 6581, 1 = 8580).
+        args.retain(|a| a != "+sound");
+        args.extend(
+            [
+                "-sound",
+                "-sounddev",
+                "dummy",
+                "-soundwarpmode",
+                "1",
+                "-sidengine",
+                "1",
+                "-sidmodel",
+            ]
+            .map(String::from),
+        );
+        args.push(
+            if e.options.iter().any(|o| o == "sid-new") {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        );
+    }
     if e.kind == Kind::Screenshot {
         let _ = std::fs::remove_file(shot);
         args.extend([

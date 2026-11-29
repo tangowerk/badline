@@ -1,0 +1,641 @@
+//! SID 6581 – digital part (M6a): three oscillators (24-bit phase accumulators, hard
+//! sync, ring modulation), waveform generators, 23-bit noise LFSR, ADSR envelope
+//! generators with the 15-bit rate counter (ADSR delay bug) and the piecewise
+//! exponential decay, OSC3/ENV3 readback, and a mono mixer with master volume.
+//! The filter is bypassed and combined waveforms are a plain AND until M6b/M6c
+//! (SPEC "Decisions (M6 SID)"). Sources: MOS 6581 datasheet, Yannes interview,
+//! Codebase64; constants marked (verify) are calibrated against the U64 rig.
+//!
+//! Clocking is lazy: the chip remembers the cycle it has run up to and catches up in a
+//! tight loop on every register access and when the host drains samples – bit-identical
+//! to ticking every φ2 cycle.
+
+/// PAL φ2 clock.
+pub const CLOCK_HZ: u64 = 985_248;
+
+/// Rate counter periods per ADSR nibble (cycles per envelope step = period + 1).
+/// Datasheet attack times scaled to the measured counter behaviour (verify with the
+/// U64 rig, ENV3 sampling).
+const RATE_PERIOD: [u16; 16] = [
+    8, 31, 62, 94, 148, 219, 266, 312, 391, 976, 1953, 3125, 3906, 11719, 19531, 31249,
+];
+
+/// Last written value stays on the SID's data bus for reads of write-only registers
+/// for about this many cycles (verify).
+const BUS_DECAY_CYCLES: u64 = 0x2000;
+
+/// Test bit held this long fills the noise register with 1s (6581 ~1 s per the VICE
+/// noise-reset routine; verify).
+const NOISE_RESET_CYCLES: u32 = 200_000;
+
+/// The envelope logic sees a gate change this many cycles after the write (best fit
+/// to the VICE env_test real-HW tables, 1196/1344 cells – model still off, verify).
+const GATE_DELAY: u8 = 3;
+
+/// Waveform 0 holds the last output for about this long before it reads 0 (VICE
+/// osc3-wave0: "~3 secs"; real bits fade one by one – verify).
+const WAVE0_FADE_CYCLES: u32 = 2_500_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum EnvState {
+    Attack,
+    Decay,
+    #[default]
+    Release,
+}
+
+/// Chip-profile parameters for the analog output (fitted per chip; SPEC M6).
+#[derive(Clone, Copy, Debug)]
+pub struct SidProfile {
+    /// Waveform DAC zero level relative to the midpoint, in 12-bit DAC units.
+    pub voice_dc: i32,
+    /// Mixer DC offset before the volume DAC, in voice-output units (wave × env) –
+    /// makes `$D418` volume writes audible ("digis") on the 6581.
+    pub mixer_dc: i32,
+}
+
+impl SidProfile {
+    /// Self-derived placeholder 6581 profile (no measured data yet; verify).
+    pub const DEFAULT_6581: SidProfile = SidProfile {
+        voice_dc: -0x380,
+        mixer_dc: 0x40000,
+    };
+}
+
+#[derive(Clone, Debug)]
+pub struct Voice {
+    pub freq: u16,
+    /// 12-bit pulse width.
+    pub pw: u16,
+    pub ctrl: u8,
+    pub ad: u8,
+    pub sr: u8,
+    /// 24-bit phase accumulator.
+    pub acc: u32,
+    /// 23-bit noise shift register.
+    pub lfsr: u32,
+    /// Shift phase 1 result (each bit latches its predecessor's output).
+    noise_latch: u32,
+    /// Noise shift pipeline: 1 = phase 1 due this cycle, 2 = phase 2 due.
+    noise_pipe: u8,
+    /// Cycles the test bit has been held (noise register bits fade to 1).
+    test_cycles: u32,
+    /// Cycles since waveform 0 was selected (held output fades to 0).
+    wave0_cycles: u32,
+    /// Accumulator MSB went 0 → 1 this cycle (sync source).
+    msb_rising: bool,
+    /// Last waveform output (12 bit); held when no waveform is selected.
+    pub out: u16,
+    pub env: u8,
+    pub state: EnvState,
+    rate_cnt: u16,
+    exp_cnt: u8,
+    exp_period: u8,
+    hold_zero: bool,
+    /// Gate bit history (bit k = gate k cycles ago) – the envelope logic sees it late.
+    gate_hist: u8,
+    gate_seen: bool,
+    /// Envelope value of the previous cycle (ENV3 read latency).
+    env_prev: u8,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Voice {
+            freq: 0,
+            pw: 0,
+            ctrl: 0,
+            ad: 0,
+            sr: 0,
+            // Power-up values (VICE oscinit, real 6581): accumulator $555555 (odd bits
+            // stored inverted), noise output reads $FE.
+            acc: 0x55_5555,
+            lfsr: 0x7F_FFFE,
+            noise_latch: 0x7F_FFFE,
+            noise_pipe: 0,
+            test_cycles: 0,
+            wave0_cycles: 0,
+            msb_rising: false,
+            out: 0,
+            env: 0,
+            state: EnvState::Release,
+            rate_cnt: 0,
+            exp_cnt: 0,
+            exp_period: 1,
+            hold_zero: true,
+            gate_hist: 0,
+            gate_seen: false,
+            env_prev: 0,
+        }
+    }
+}
+
+const GATE: u8 = 0x01;
+const SYNC: u8 = 0x02;
+const RING: u8 = 0x04;
+const TEST: u8 = 0x08;
+const TRI: u8 = 0x10;
+const SAW: u8 = 0x20;
+const PULSE: u8 = 0x40;
+const NOISE: u8 = 0x80;
+
+impl Voice {
+    #[inline]
+    fn noise_out(&self) -> u16 {
+        let s = self.lfsr;
+        ((((s >> 20) & 1) << 11)
+            | (((s >> 18) & 1) << 10)
+            | (((s >> 14) & 1) << 9)
+            | (((s >> 11) & 1) << 8)
+            | (((s >> 9) & 1) << 7)
+            | (((s >> 5) & 1) << 6)
+            | (((s >> 2) & 1) << 5)
+            | ((s & 1) << 4)) as u16
+    }
+
+    /// Shift phase 1: every bit latches its predecessor (bit 0 the feedback). With a
+    /// combined waveform the output lines pull the latched tap bits low (writeback,
+    /// "noise lockup") – only while shifting (VICE noisewriteback readme).
+    #[inline]
+    fn noise_phase1(&mut self) {
+        let sel = self.ctrl & 0xF0;
+        // Output lines pulled low by a combined waveform: they hold the tap bits low
+        // both as shift source and as latched destination.
+        let mut pull = 0u32;
+        if sel & NOISE != 0 && sel != NOISE {
+            const MAP: [(u32, u32); 8] = [
+                (11, 20),
+                (10, 18),
+                (9, 14),
+                (8, 11),
+                (7, 9),
+                (6, 5),
+                (5, 2),
+                (4, 0),
+            ];
+            for (o, bit) in MAP {
+                if (self.out >> o) & 1 == 0 {
+                    pull |= 1 << bit;
+                }
+            }
+        }
+        let r = self.lfsr & !pull;
+        // Test bit is ORed into the bit-22 feedback input (noise-reset diagram in VICE
+        // testprogs: test + reset OR → EOR).
+        let test = (self.ctrl & TEST != 0) as u32;
+        let fb = (((r >> 22) | test) ^ (r >> 17)) & 1;
+        let l = (((r << 1) & 0x7F_FFFF) | fb) & !pull;
+        self.noise_latch = l;
+    }
+
+    /// Noise shifter for one cycle (VICE noisewriteback readme: two-phase shift,
+    /// test bit repeats phase 1 until released).
+    #[inline]
+    fn clock_noise(&mut self, bit19_rose: bool) {
+        if self.ctrl & TEST != 0 {
+            self.noise_phase1();
+            if self.test_cycles < NOISE_RESET_CYCLES {
+                self.test_cycles += 1;
+            } else {
+                self.lfsr = 0x7F_FFFF;
+            }
+            return;
+        }
+        match self.noise_pipe {
+            1 => {
+                self.noise_phase1();
+                self.noise_pipe = 2;
+            }
+            2 => {
+                self.lfsr = self.noise_latch;
+                self.noise_pipe = 0;
+            }
+            _ => {}
+        }
+        if bit19_rose {
+            self.noise_pipe = 1;
+        }
+    }
+
+    /// 12-bit waveform output for this cycle; `src_acc` = the ring-modulation source's
+    /// accumulator. 6581: a combined waveform with sawtooth that outputs 0 in bit 11
+    /// pulls the accumulator MSB low (VICE osc_topbit).
+    #[inline]
+    fn clock_wave(&mut self, src_acc: u32) {
+        let sel = self.ctrl & 0xF0;
+        if sel == 0 {
+            if self.wave0_cycles < WAVE0_FADE_CYCLES {
+                self.wave0_cycles += 1;
+            } else {
+                self.out = 0;
+            }
+            return;
+        }
+        self.wave0_cycles = 0;
+        let mut v: u16 = 0xFFF;
+        if sel & TRI != 0 {
+            // Ring: MSB EOR NOT source MSB (VICE ringmod readme, real HW).
+            let msb = if self.ctrl & RING != 0 {
+                (self.acc ^ !src_acc) & 0x80_0000
+            } else {
+                self.acc & 0x80_0000
+            };
+            let a = if msb != 0 { !self.acc } else { self.acc };
+            v &= ((a >> 11) & 0xFFF) as u16;
+        }
+        if sel & SAW != 0 {
+            v &= (self.acc >> 12) as u16;
+        }
+        if sel & PULSE != 0 {
+            let high = self.ctrl & TEST != 0 || (self.acc >> 12) as u16 >= self.pw;
+            if !high {
+                v = 0;
+            }
+        }
+        if sel & NOISE != 0 {
+            v &= self.noise_out();
+        }
+        if sel & SAW != 0 && sel != SAW && v & 0x800 == 0 {
+            self.acc &= !0x80_0000;
+        }
+        self.out = v;
+    }
+
+    #[inline]
+    fn rate(&self) -> u16 {
+        let nib = match self.state {
+            EnvState::Attack => self.ad >> 4,
+            EnvState::Decay => self.ad & 0x0F,
+            EnvState::Release => self.sr & 0x0F,
+        };
+        RATE_PERIOD[nib as usize]
+    }
+
+    #[inline]
+    fn env_step(&mut self) {
+        if self.state == EnvState::Attack {
+            self.exp_cnt = 0;
+            self.env = self.env.wrapping_add(1);
+            if self.env == 0xFF {
+                self.state = EnvState::Decay;
+            }
+        } else {
+            self.exp_cnt = self.exp_cnt.wrapping_add(1);
+            if self.exp_cnt != self.exp_period {
+                return;
+            }
+            self.exp_cnt = 0;
+            if self.hold_zero {
+                return;
+            }
+            match self.state {
+                EnvState::Decay => {
+                    if self.env != (self.sr >> 4) * 0x11 {
+                        self.env = self.env.wrapping_sub(1);
+                    }
+                }
+                _ => self.env = self.env.wrapping_sub(1),
+            }
+        }
+        self.exp_period = match self.env {
+            0xFF => 1,
+            0x5D => 2,
+            0x36 => 4,
+            0x1A => 8,
+            0x0E => 16,
+            0x06 => 30,
+            0x00 => {
+                self.hold_zero = true;
+                1
+            }
+            _ => self.exp_period,
+        };
+    }
+
+    #[inline]
+    fn clock_env(&mut self) {
+        self.env_prev = self.env;
+        self.gate_hist = (self.gate_hist << 1) | (self.ctrl & GATE);
+        let g = (self.gate_hist >> GATE_DELAY) & 1 != 0;
+        if g != self.gate_seen {
+            self.gate_seen = g;
+            if g {
+                self.hold_zero = false;
+                self.state = EnvState::Attack;
+            } else {
+                self.state = EnvState::Release;
+            }
+        }
+        // Counts 0..=period (period + 1 cycles per step); a period lowered below the
+        // counter makes it run through $7FFF and wrap first (ADSR delay bug).
+        if self.rate_cnt != self.rate() {
+            self.rate_cnt = (self.rate_cnt + 1) & 0x7FFF;
+            return;
+        }
+        self.rate_cnt = 0;
+        self.env_step();
+    }
+
+    fn write_ctrl(&mut self, v: u8) {
+        let old = self.ctrl;
+        self.ctrl = v;
+        if v & TEST != 0 {
+            self.acc = 0;
+        } else if old & TEST != 0 {
+            // Release: phase 2 of the shift follows (the latch becomes active).
+            self.test_cycles = 0;
+            self.noise_pipe = 2;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Sid {
+    pub voices: [Voice; 3],
+    pub fc: u16,
+    pub res_filt: u8,
+    pub mode_vol: u8,
+    pub profile: SidProfile,
+    /// Cycle the chip has been clocked up to (exclusive).
+    pub time: u64,
+    bus_value: u8,
+    bus_time: u64,
+    /// Output sample rate (Hz), 0 = no samples collected.
+    rate: u32,
+    phase: u64,
+    sum: i64,
+    n: u32,
+    samples: Vec<f32>,
+}
+
+impl Default for Sid {
+    fn default() -> Self {
+        Sid::new()
+    }
+}
+
+impl Sid {
+    pub fn new() -> Sid {
+        Sid {
+            voices: Default::default(),
+            fc: 0,
+            res_filt: 0,
+            mode_vol: 0,
+            profile: SidProfile::DEFAULT_6581,
+            time: 0,
+            bus_value: 0,
+            bus_time: 0,
+            rate: 0,
+            phase: 0,
+            sum: 0,
+            n: 0,
+            samples: Vec::new(),
+        }
+    }
+
+    /// RES line: registers and voice state cleared; time base, profile and the sample
+    /// stream keep going.
+    pub fn reset(&mut self) {
+        let keep = (self.time, self.profile, self.rate, self.phase);
+        let samples = std::mem::take(&mut self.samples);
+        *self = Sid::new();
+        (self.time, self.profile, self.rate, self.phase) = keep;
+        self.samples = samples;
+    }
+
+    /// Start (rate > 0) or stop (0) collecting output samples at `rate` Hz.
+    pub fn set_sample_rate(&mut self, rate: u32) {
+        self.rate = rate;
+        self.phase = 0;
+        self.sum = 0;
+        self.n = 0;
+    }
+
+    /// Collected samples (mono, -1..1); the host drains them regularly.
+    pub fn take_samples(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.samples)
+    }
+
+    /// One φ2 cycle.
+    #[inline]
+    fn clock(&mut self) {
+        // Oscillators.
+        for v in &mut self.voices {
+            if v.ctrl & TEST != 0 {
+                v.msb_rising = false;
+                v.clock_noise(false);
+                continue;
+            }
+            let old = v.acc;
+            v.acc = (old + v.freq as u32) & 0xFF_FFFF;
+            v.msb_rising = old & 0x80_0000 == 0 && v.acc & 0x80_0000 != 0;
+            v.clock_noise(old & 0x08_0000 == 0 && v.acc & 0x08_0000 != 0);
+        }
+        // Hard sync: voice i is synced by voice (i + 2) % 3.
+        let rising = [
+            self.voices[0].msb_rising,
+            self.voices[1].msb_rising,
+            self.voices[2].msb_rising,
+        ];
+        for i in 0..3 {
+            if self.voices[i].ctrl & SYNC != 0 && rising[(i + 2) % 3] {
+                self.voices[i].acc = 0;
+            }
+        }
+        let accs = [self.voices[0].acc, self.voices[1].acc, self.voices[2].acc];
+        for (i, v) in self.voices.iter_mut().enumerate() {
+            v.clock_wave(accs[(i + 2) % 3]);
+            v.clock_env();
+        }
+        if self.rate == 0 {
+            return;
+        }
+        let out = self.mix();
+        self.sum += out as i64;
+        self.n += 1;
+        self.phase += self.rate as u64;
+        if self.phase >= CLOCK_HZ {
+            self.phase -= CLOCK_HZ;
+            let full = 3 * 0x800 * 255 + self.profile.mixer_dc.abs();
+            let avg = self.sum as f64 / self.n as f64;
+            self.samples.push((avg / full as f64) as f32);
+            self.sum = 0;
+            self.n = 0;
+        }
+    }
+
+    /// Current mixer output (wave × envelope units, before normalization).
+    #[inline]
+    fn mix(&self) -> i32 {
+        let mut sum = self.profile.mixer_dc;
+        for i in 0..3 {
+            let w = self.voices[i].out as i32;
+            if i == 2 && self.mode_vol & 0x80 != 0 && self.res_filt & 0x04 == 0 {
+                continue;
+            }
+            sum += (w - 0x800 + self.profile.voice_dc) * self.voices[i].env as i32;
+        }
+        sum * (self.mode_vol & 0x0F) as i32 / 15
+    }
+
+    /// Run all cycles before `now`.
+    #[inline]
+    pub fn clock_to(&mut self, now: u64) {
+        while self.time < now {
+            self.clock();
+            self.time += 1;
+        }
+    }
+
+    fn read_reg(&mut self, reg: u8, now: u64) -> u8 {
+        let v = match reg & 0x1F {
+            // No paddles connected (M6d).
+            0x19 | 0x1A => 0xFF,
+            0x1B => (self.voices[2].out >> 4) as u8,
+            // ENV3 shows the previous cycle's envelope value.
+            0x1C => self.voices[2].env_prev,
+            _ => {
+                return if now.wrapping_sub(self.bus_time) < BUS_DECAY_CYCLES {
+                    self.bus_value
+                } else {
+                    0
+                };
+            }
+        };
+        // Valid reads refresh the internal data bus too (VICE busvalue).
+        self.bus_value = v;
+        self.bus_time = now;
+        v
+    }
+
+    /// CPU read in cycle `now`.
+    pub fn read(&mut self, reg: u8, now: u64) -> u8 {
+        self.clock_to(now);
+        self.read_reg(reg, now)
+    }
+
+    /// Side-effect-free read (debugger): runs a copy up to `now`.
+    pub fn peek(&self, reg: u8, now: u64) -> u8 {
+        let mut copy = self.clone();
+        copy.rate = 0;
+        copy.samples = Vec::new();
+        copy.read(reg, now)
+    }
+
+    /// CPU write in cycle `now`.
+    pub fn write(&mut self, reg: u8, value: u8, now: u64) {
+        self.clock_to(now);
+        if std::env::var_os("SIDDBG").is_some() {
+            eprintln!(
+                "W {now} {reg:02x}={value:02x} lfsr3={:06x} latch={:06x} out3={:03x} acc={:06x} f={:04x}",
+                self.voices[2].lfsr,
+                self.voices[2].noise_latch,
+                self.voices[2].out,
+                self.voices[2].acc,
+                self.voices[2].freq
+            );
+        }
+        self.bus_value = value;
+        self.bus_time = now;
+        let reg = reg & 0x1F;
+        if reg < 0x15 {
+            let v = &mut self.voices[(reg / 7) as usize];
+            match reg % 7 {
+                0 => v.freq = (v.freq & 0xFF00) | value as u16,
+                1 => v.freq = (v.freq & 0x00FF) | (value as u16) << 8,
+                2 => v.pw = (v.pw & 0xF00) | value as u16,
+                3 => v.pw = (v.pw & 0x0FF) | ((value as u16 & 0x0F) << 8),
+                4 => v.write_ctrl(value),
+                5 => v.ad = value,
+                _ => v.sr = value,
+            }
+            return;
+        }
+        match reg {
+            0x15 => self.fc = (self.fc & 0x7F8) | (value as u16 & 0x07),
+            0x16 => self.fc = (self.fc & 0x007) | (value as u16) << 3,
+            0x17 => self.res_filt = value,
+            0x18 => self.mode_vol = value,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sid() -> Sid {
+        Sid::new()
+    }
+
+    #[test]
+    fn sawtooth_readback_follows_accumulator() {
+        let mut s = sid();
+        s.write(0x0F, 0x10, 0); // voice 3 freq $1000
+        s.write(0x12, 0x08, 1); // test: acc = 0
+        s.write(0x12, 0x20, 2); // saw
+        let t = 2 + 0x100;
+        assert_eq!(s.read(0x1B, t), ((0x1000u32 * 0x100) >> 16) as u8);
+    }
+
+    #[test]
+    fn attack_steps_every_period_plus_one() {
+        let mut s = sid();
+        s.write(0x13, 0x00, 0); // attack 0
+        s.write(0x12, 0x01, 0); // gate
+        let p = RATE_PERIOD[0] as u64 + 1;
+        let e = s.read(0x1C, 100);
+        assert_eq!(s.read(0x1C, 100 + 5 * p), e + 5);
+    }
+
+    #[test]
+    fn adsr_delay_bug_wraps_rate_counter() {
+        let mut s = sid();
+        s.write(0x13, 0xF0, 0); // slow attack
+        s.write(0x12, 0x01, 0);
+        // Counter runs past the fast period, then attack 0 is selected.
+        s.write(0x13, 0x00, 1000);
+        // 1000 → $7FFF, wrap to 0, 8 more increments, then the matching cycle.
+        let steps = (0x7FFF - 1000) + 1 + 8 + 1;
+        assert_eq!(
+            s.read(0x1C, 1000 + steps),
+            0,
+            "counter wraps through $7FFF first"
+        );
+        assert_eq!(s.read(0x1C, 1000 + steps + 1), 1);
+    }
+
+    #[test]
+    fn hard_sync_resets_target() {
+        let mut s = sid();
+        s.write(0x01, 0x00, 0);
+        s.write(0x08, 0x01, 0); // voice 2 slow
+        s.write(0x0B, 0x22, 0); // voice 2 saw + sync (source voice 1)
+        s.write(0x00, 0x00, 0);
+        s.write(0x01, 0x80, 0); // voice 1 freq $8000: MSB rises every 512 cycles
+        s.write(0x04, 0x08, 0); // test: acc = 0
+        s.write(0x04, 0x00, 1);
+        s.clock_to(257);
+        assert_eq!(s.voices[0].acc & 0x80_0000, 0x80_0000);
+        assert_eq!(s.voices[1].acc, 0);
+    }
+
+    #[test]
+    fn noise_lfsr_clocks_on_bit19() {
+        let mut s = sid();
+        let start = s.voices[0].lfsr;
+        s.write(0x01, 0x10, 0); // freq $1000: bit 19 rises every 256 cycles
+        s.write(0x04, 0x80, 0);
+        s.clock_to(128 + 1);
+        assert_ne!(s.voices[0].lfsr, start);
+    }
+
+    #[test]
+    fn samples_at_requested_rate() {
+        let mut s = sid();
+        s.set_sample_rate(48_000);
+        s.clock_to(CLOCK_HZ);
+        assert_eq!(s.take_samples().len(), 48_000);
+    }
+}

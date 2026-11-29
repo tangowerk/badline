@@ -3,6 +3,7 @@
 
 mod oracle;
 mod suite;
+mod u64;
 mod vice;
 
 use std::path::{Path, PathBuf};
@@ -19,7 +20,15 @@ const DORMANN_SHA256: &str = "fa12bfc761e6f9057e4cc01a665a7b800ff01ae91f598af1e3
 /// are immutable). Only the C64 test list's in-scope entries are fetched.
 const TESTPROGS_URL: &str = "https://svn.code.sf.net/p/vice-emu/code/!svn/bc/46460/testprogs";
 /// Top-level testprogs directories the badline runner covers (SPEC "Decisions (M5)").
-const TESTPROGS_SCOPE: &[&str] = &["VICII/", "CPU/", "CIA/", "interrupts/", "general/", "C64/"];
+const TESTPROGS_SCOPE: &[&str] = &[
+    "VICII/",
+    "CPU/",
+    "CIA/",
+    "interrupts/",
+    "general/",
+    "C64/",
+    "SID/",
+];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -202,10 +211,12 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("fetch") => fetch(),
         Some("vice-suite") => suite::run(&args[1..]),
+        Some("u64-oracle") => u64::parse_args(&args[1..]).and_then(|o| u64::run(&o)),
         Some("oracle") => oracle::parse_args(&args[1..]).and_then(|o| oracle::run(&o)),
         _ => Err(format!(
-            "usage: cargo xtask fetch | vice-suite [--all] [filter…] | {}",
-            oracle::usage()
+            "usage: cargo xtask fetch | vice-suite [--all] [filter…] | {} | {}",
+            oracle::usage(),
+            u64::usage()
         )),
     };
     match result {
