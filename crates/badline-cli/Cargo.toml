@@ -1,0 +1,18 @@
+[package]
+name = "badline-cli"
+description = "badline headless runner, benchmark and MCP server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "badline"
+path = "src/main.rs"
+
+[dependencies]
+badline-core = { workspace = true }
+serde_json = { workspace = true }
+clap = { version = "4", features = ["derive"] }
+tiny_http = "0.12"

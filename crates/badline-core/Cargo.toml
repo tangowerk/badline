@@ -1,0 +1,14 @@
+[package]
+name = "badline-core"
+description = "Cycle-exact C64 emulation core (pure, deterministic library)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
