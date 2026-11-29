@@ -32,6 +32,24 @@ pub fn column_of_x(x: u16) -> usize {
     ((x + X_WRAP - X_ORIGIN) % X_WRAP) as usize
 }
 
+/// Pixel index (0..8, 8 = none) of the left and right border edge in each cycle
+/// (index 1..=63), for CSEL = 0 (38 columns) and CSEL = 1 (40 columns).
+const BORDER_EDGES: [[(u8, u8); 64]; 2] = {
+    const fn at(cycle: usize, x: u16) -> u8 {
+        let x0 = (X_ORIGIN + (cycle as u16 - 1) * 8) % X_WRAP;
+        let off = (x + X_WRAP - x0) % X_WRAP;
+        if off < 8 { off as u8 } else { 8 }
+    }
+    let mut t = [[(8, 8); 64]; 2];
+    let mut c = 1;
+    while c < 64 {
+        t[0][c] = (at(c, 31), at(c, 335));
+        t[1][c] = (at(c, 24), at(c, 344));
+        c += 1;
+    }
+    t
+};
+
 /// Visible-area crop commonly shown by PAL monitors: 384×272, i.e. 32 pixels of border
 /// left/right of the 320-pixel window (X = 24 - 32 wraps to $1F0) and 35/37 lines
 /// above/below the 200-line window (verify vs VICE).
@@ -59,6 +77,43 @@ impl VicMem<'_> {
         } else {
             self.ram[(self.bank | a) as usize]
         }
+    }
+}
+
+/// Graphics data in flight (g-access byte | c-data << 8, bit 31 = valid), packed into
+/// one word: written and read back within the same cycle, a single store/load avoids
+/// store-forwarding stalls of a multi-field `Option`.
+#[derive(Clone, Copy)]
+struct GData(u32);
+
+impl GData {
+    const NONE: GData = GData(0);
+    const VALID: u32 = 1 << 31;
+
+    #[inline]
+    fn new(g: u8, c: u16) -> Self {
+        GData(Self::VALID | (c as u32) << 8 | g as u32)
+    }
+
+    #[inline]
+    fn is_none(self) -> bool {
+        self.0 & Self::VALID == 0
+    }
+
+    #[inline]
+    fn get(self) -> Option<(u8, u16)> {
+        if self.is_none() {
+            None
+        } else {
+            Some((self.0 as u8, (self.0 >> 8) as u16))
+        }
+    }
+
+    #[inline]
+    fn take(&mut self) -> Option<(u8, u16)> {
+        let v = self.get();
+        self.0 = 0;
+        v
     }
 }
 
@@ -100,9 +155,9 @@ pub struct Vic {
 
     // Graphics sequencer.
     /// g-access data of this cycle (pending until the X ≡ 0 mod 8 slot).
-    gfetch: Option<(u8, u16)>,
+    gfetch: GData,
     /// Data armed for loading into the shift register at X & 7 == XSCROLL.
-    glatch: Option<(u8, u16)>,
+    glatch: GData,
     shifter: u8,
     /// c-data belonging to the bits in the shift register.
     shift_c: u16,
@@ -150,8 +205,8 @@ impl Vic {
             ba_cycles: 0,
             refresh: 0xFF,
             sprite_ptr: [0; 8],
-            gfetch: None,
-            glatch: None,
+            gfetch: GData::NONE,
+            glatch: GData::NONE,
             shifter: 0,
             shift_c: 0,
             mc_phase: false,
@@ -361,7 +416,7 @@ impl Vic {
         } else {
             (mem.read(if ecm { 0x39FF } else { 0x3FFF }), 0)
         };
-        self.gfetch = Some((data, c));
+        self.gfetch = GData::new(data, c);
         data
     }
 
@@ -393,15 +448,8 @@ impl Vic {
         let base = self.line as usize * FB_WIDTH + (self.cycle as usize - 1) * 8;
 
         // Border edges inside this cycle (8 = none).
-        let x0 = (X_ORIGIN + (self.cycle as u16 - 1) * 8) % X_WRAP;
-        let (left, right) = if ctrl2 & 0x08 != 0 {
-            (24, 344)
-        } else {
-            (31, 335)
-        };
-        let edge_at = |t: u16| ((t + X_WRAP - x0) % X_WRAP).min(8) as usize;
-        let left_at = edge_at(left);
-        let right_at = edge_at(right);
+        let (left_at, right_at) = BORDER_EDGES[(ctrl2 >> 3) as usize & 1][self.cycle as usize];
+        let (left_at, right_at) = (left_at as usize, right_at as usize);
 
         // Whole cycle in the border: only advance the sequencer.
         if self.main_border && left_at == 8 {
@@ -416,9 +464,19 @@ impl Vic {
             if load_at >= ARM_AT {
                 self.arm();
             }
-            self.advance(load_at, Self::multicolor(mode, self.shift_c));
-            self.load_shifter();
-            self.advance(8 - load_at, Self::multicolor(mode, self.shift_c));
+            match self.glatch.take() {
+                Some((g, c)) => {
+                    // Before the load only the multicolor pair outlives the reload.
+                    if Self::multicolor(mode, self.shift_c) {
+                        self.advance(load_at, true);
+                    }
+                    self.shifter = g;
+                    self.shift_c = c;
+                    self.mc_phase = false;
+                    self.advance(8 - load_at, Self::multicolor(mode, c));
+                }
+                None => self.advance(8, Self::multicolor(mode, self.shift_c)),
+            }
             if load_at < ARM_AT {
                 self.arm();
             }
@@ -435,11 +493,32 @@ impl Vic {
         if load_at >= ARM_AT {
             self.arm();
         }
-        let (pal, mc) = Self::colors(mode, self.shift_c, &bg);
-        self.shift_out(&mut out[..load_at], mc, &pal);
-        self.load_shifter();
-        let (pal, mc) = Self::colors(mode, self.shift_c, &bg);
-        self.shift_out(&mut out[load_at..], mc, &pal);
+        let (pal0, mc0) = Self::colors(mode, self.shift_c, &bg);
+        let (pal1, mc1) = match self.glatch.get() {
+            Some((_, c)) => Self::colors(mode, c, &bg),
+            None => (pal0, mc0),
+        };
+        if !mc0 && !mc1 {
+            // Hires: pixels 0..load_at come from the old byte, the rest from the new one.
+            let old = self.shifter;
+            let bits = if self.load_shifter() {
+                let new = self.shifter;
+                self.shifter = ((new as u16) << (8 - load_at)) as u8;
+                self.mc_phase = (8 - load_at) & 1 != 0;
+                (old & (0xFF00u16 >> load_at) as u8) | (new >> load_at)
+            } else {
+                self.shifter = 0;
+                old
+            };
+            for (i, px) in out.iter_mut().enumerate() {
+                let b = ((bits >> (7 - i)) & 1) as usize;
+                *px = if i < load_at { pal0[b] } else { pal1[b] };
+            }
+        } else {
+            self.shift_out(&mut out[..load_at], mc0, &pal0);
+            self.load_shifter();
+            self.shift_out(&mut out[load_at..], mc1, &pal1);
+        }
         if load_at < ARM_AT {
             self.arm();
         }
@@ -475,8 +554,8 @@ impl Vic {
     /// Arm the byte fetched this cycle for the next shift register load.
     #[inline]
     fn arm(&mut self) {
-        if let Some(f) = self.gfetch.take() {
-            self.glatch = Some(f);
+        if !self.gfetch.is_none() {
+            self.glatch = std::mem::replace(&mut self.gfetch, GData::NONE);
         }
     }
 
