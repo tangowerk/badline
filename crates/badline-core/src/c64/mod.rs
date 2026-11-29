@@ -8,6 +8,7 @@ pub mod kernal;
 pub mod palette;
 pub mod pla;
 pub mod port;
+pub mod psid;
 pub mod roms;
 pub mod sid;
 pub mod vic;

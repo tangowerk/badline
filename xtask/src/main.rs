@@ -211,12 +211,14 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("fetch") => fetch(),
         Some("vice-suite") => suite::run(&args[1..]),
+        Some("u64-sid") => u64::sid(&args[1..]),
         Some("u64-oracle") => u64::parse_args(&args[1..]).and_then(|o| u64::run(&o)),
         Some("oracle") => oracle::parse_args(&args[1..]).and_then(|o| oracle::run(&o)),
         _ => Err(format!(
-            "usage: cargo xtask fetch | vice-suite [--all] [filter…] | {} | {}",
+            "usage: cargo xtask fetch | vice-suite [--all] [filter…] | {} | {} | {}",
             oracle::usage(),
-            u64::usage()
+            u64::usage(),
+            u64::sid_usage()
         )),
     };
     match result {
