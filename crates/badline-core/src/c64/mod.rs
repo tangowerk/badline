@@ -1,14 +1,16 @@
 //! The C64 (PAL breadbin): 6510 + PLA memory map, color RAM and I/O dispatch.
 //!
-//! VIC-II and SID are placeholders until their milestones (see [`stubs`]).
+//! The SID is a placeholder until M6 (see [`stubs`]).
 
 pub mod cia;
 pub mod input;
 pub mod kernal;
+pub mod palette;
 pub mod pla;
 pub mod port;
 pub mod roms;
 pub mod stubs;
+pub mod vic;
 
 use crate::cpu::{Bus, Cpu};
 use crate::machine::Machine;
@@ -17,7 +19,8 @@ use input::{Input, Typer};
 use pla::{Lines, Map, Target};
 use port::CpuPort;
 pub use roms::Roms;
-use stubs::{SidStub, VicStub};
+use stubs::SidStub;
+use vic::{Vic, VicMem};
 
 /// PAL φ2 clock in Hz (17.734475 MHz / 18).
 pub const PAL_CLOCK_HZ: u32 = 985_248;
@@ -35,7 +38,7 @@ pub struct C64Bus {
     /// Cartridge port lines, `true` = high (inactive).
     pub game: bool,
     pub exrom: bool,
-    pub vic: VicStub,
+    pub vic: Vic,
     pub sid: SidStub,
     pub cia1: Cia,
     pub cia2: Cia,
@@ -45,7 +48,6 @@ pub struct C64Bus {
     pub exit_code: Option<u8>,
     /// Value left on the data bus by the VIC's φ1 fetch; seen on reads of unmapped
     /// addresses (open bus) and in the upper nibble of color RAM reads.
-    /// Constant until the VIC-II exists (M4).
     pub phi1_data: u8,
     /// Current cycle (for time-dependent behaviour like floating port bits).
     pub now: u64,
@@ -71,7 +73,7 @@ impl C64Bus {
             port: CpuPort::new(),
             game: true,
             exrom: true,
-            vic: VicStub::new(),
+            vic: Vic::new(),
             sid: SidStub::default(),
             cia1: Cia::new(CiaModel::Old),
             cia2: Cia::new(CiaModel::Old),
@@ -159,7 +161,7 @@ impl C64Bus {
     fn io_read(&self, addr: u16) -> u8 {
         let reg = addr as u8;
         match (addr >> 8) & 0x0F {
-            0x0..=0x3 => self.vic.read(reg),
+            0x0..=0x3 => self.vic.peek(reg),
             0x4..=0x7 => self.sid.read(reg),
             0x8..=0xB => (self.color[(addr & 0x3FF) as usize] & 0x0F) | (self.phi1_data & 0xF0),
             0xC => self.cia_port(1, reg).unwrap_or_else(|| self.cia1.peek(reg)),
@@ -185,15 +187,45 @@ impl C64Bus {
         }
     }
 
-    /// VIC bank base address (CIA2 PA0/PA1, inverted).
+    /// VIC bank base address (CIA2 PA0/PA1 pins, inverted).
     pub fn vic_bank(&self) -> u16 {
-        ((!self.cia2.pa_out() & 3) as u16) << 14
+        ((!self.cia2_pa_pins() & 3) as u16) << 14
+    }
+
+    /// VIC φ1 half: fetch, BA, pixels; leaves the fetched byte on the bus.
+    #[inline]
+    pub fn vic_phi1(&mut self) {
+        let bank = self.vic_bank();
+        let mem = VicMem {
+            ram: &self.ram,
+            chargen: &self.roms.chargen,
+            color: &self.color,
+            bank,
+        };
+        self.vic.phi1(&mem);
+        self.phi1_data = self.vic.phi1_data;
+    }
+
+    /// VIC φ2 half (after the CPU's access): c-access.
+    #[inline]
+    pub fn vic_phi2(&mut self) {
+        let bank = self.vic_bank();
+        let mem = VicMem {
+            ram: &self.ram,
+            chargen: &self.roms.chargen,
+            color: &self.color,
+            bank,
+        };
+        self.vic.phi2(&mem);
     }
 }
 
 impl Bus for C64Bus {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
+        if (0xD000..0xD400).contains(&addr) && self.map.read[0xD] == Target::Io {
+            return self.vic.read(addr as u8);
+        }
         if (0xDC00..0xDE00).contains(&addr) && self.map.read[(addr >> 12) as usize] == Target::Io {
             let reg = addr as u8;
             let cia = if addr < 0xDD00 { 1 } else { 2 };
@@ -267,7 +299,7 @@ impl C64 {
         self.cpu.reset();
         self.bus.port = CpuPort::new();
         self.bus.update_map();
-        self.bus.vic = VicStub::new();
+        // The VIC-II has no reset input: it keeps running and keeps its registers.
         self.bus.cia1 = Cia::new(self.bus.cia1.model);
         self.bus.cia2 = Cia::new(self.bus.cia2.model);
         self.bus.sid = SidStub::default();
@@ -276,9 +308,12 @@ impl C64 {
     #[inline]
     pub fn tick(&mut self) {
         self.bus.now = self.cpu.cycles;
+        self.bus.vic_phi1();
+        self.cpu.rdy = !self.bus.vic.ba_low;
         self.cpu.irq = self.bus.vic.irq() || self.bus.cia1.irq;
         self.cpu.nmi = self.bus.cia2.irq || self.bus.input.restore;
         self.cpu.tick(&mut self.bus);
+        self.bus.vic_phi2();
         self.bus.cia1.tick();
         self.bus.cia2.tick();
         self.tod_phase += PAL_TOD_HZ;
@@ -293,7 +328,6 @@ impl C64 {
                 self.typer = None;
             }
         }
-        self.bus.vic.tick();
     }
 
     /// Run `n` cycles.
@@ -433,12 +467,18 @@ mod tests {
     }
 
     #[test]
-    fn raster_stub_counts_pal_lines() {
+    fn raster_counts_pal_lines() {
         let mut m = c64();
-        m.run_cycles(63 * 311);
+        m.run_cycles(63 * 311 + 1);
         assert_eq!(m.peek(0xD012), (311 & 0xFF) as u8);
         assert_eq!(m.peek(0xD011) & 0x80, 0x80);
         m.run_cycles(63);
+        assert_eq!(
+            m.peek(0xD012),
+            (311 & 0xFF) as u8,
+            "line 0 cycle 1 still reads 311"
+        );
+        m.run_cycles(1);
         assert_eq!(m.peek(0xD012), 0);
     }
 }

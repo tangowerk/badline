@@ -1,0 +1,103 @@
+//! C64 palette after Pepto's "colodore" model (2017): every color is a luma level
+//! plus a hue on a 16-sector color wheel, rendered as PAL YUV, then gamma corrected
+//! from the PAL CRT (2.8) to sRGB (2.2). Own implementation of the published model.
+
+/// Luma levels (6569R3 and later, 0..32 scale) per color index.
+const LUMA: [f64; 16] = [
+    0.0, 32.0, 10.0, 20.0, 12.0, 16.0, 8.0, 24.0, 12.0, 8.0, 16.0, 10.0, 15.0, 24.0, 15.0, 20.0,
+];
+
+/// Hue sector (0..16) per color index; `None` for the greys.
+const HUE: [Option<u8>; 16] = [
+    None,
+    None,
+    Some(4),
+    Some(12),
+    Some(2),
+    Some(10),
+    Some(15),
+    Some(7),
+    Some(5),
+    Some(6),
+    Some(4),
+    None,
+    None,
+    Some(10),
+    Some(15),
+    None,
+];
+
+/// Picture controls in percent, like a monitor's knobs (defaults 50/100/50).
+#[derive(Clone, Copy, Debug)]
+pub struct PaletteParams {
+    pub brightness: f64,
+    pub contrast: f64,
+    pub saturation: f64,
+}
+
+impl Default for PaletteParams {
+    fn default() -> Self {
+        PaletteParams {
+            brightness: 50.0,
+            contrast: 100.0,
+            saturation: 50.0,
+        }
+    }
+}
+
+/// Compute the 16 RGB colors.
+pub fn colodore(p: PaletteParams) -> [[u8; 3]; 16] {
+    const SECTOR: f64 = 360.0 / 16.0;
+    const ORIGIN: f64 = SECTOR / 2.0;
+    const SCREEN: f64 = 1.0 / 5.0;
+    let brightness = p.brightness - 50.0;
+    let contrast = p.contrast / 100.0 + SCREEN;
+    let saturation = p.saturation * (1.0 - SCREEN);
+    let mut out = [[0u8; 3]; 16];
+    for (i, rgb) in out.iter_mut().enumerate() {
+        let (u, v) = match HUE[i] {
+            Some(h) => {
+                let a = (ORIGIN + h as f64 * SECTOR).to_radians();
+                (a.cos() * saturation, a.sin() * saturation)
+            }
+            None => (0.0, 0.0),
+        };
+        let y = (8.0 * LUMA[i] + brightness) * contrast;
+        let (u, v) = (u * contrast, v * contrast);
+        let r = y + 1.140 * v;
+        let g = y - 0.396 * u - 0.581 * v;
+        let b = y + 2.029 * u;
+        *rgb = [r, g, b].map(gamma);
+    }
+    out
+}
+
+/// PAL CRT gamma (2.8) to sRGB (2.2), clamped to 0..255.
+fn gamma(c: f64) -> u8 {
+    let c = c.clamp(0.0, 255.0) / 255.0;
+    (255.0 * c.powf(2.8 / 2.2)).round() as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_colodore_defaults() {
+        // Published colodore.com values at default settings.
+        let expect: [u32; 16] = [
+            0x000000, 0xFFFFFF, 0x813338, 0x75CEC8, 0x8E3C97, 0x56AC4D, 0x2E2C9B, 0xEDF171,
+            0x8E5029, 0x553800, 0xC46C71, 0x4A4A4A, 0x7B7B7B, 0xA9FF9F, 0x706DEB, 0xB2B2B2,
+        ];
+        let pal = colodore(PaletteParams::default());
+        for (i, (got, want)) in pal.iter().zip(expect).enumerate() {
+            let want = [(want >> 16) as u8, (want >> 8) as u8, want as u8];
+            for c in 0..3 {
+                assert!(
+                    got[c].abs_diff(want[c]) <= 2,
+                    "color {i}: got {got:02X?}, want {want:02X?}"
+                );
+            }
+        }
+    }
+}

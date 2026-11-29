@@ -13,7 +13,7 @@ use badline_core::machine::{BareMachine, Machine};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
 
-use crate::{roms, util};
+use crate::{roms, screenshot, util};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_RUN_CYCLES: u64 = 2_000_000_000;
@@ -167,9 +167,9 @@ impl State {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "badline M3: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, stock ROMs; \
-                VIC-II and SID are stubs, no video yet) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
-                C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text; keys/joystick for direct input. \
+                    "instructions": "badline M4a: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
+                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border (no sprites yet), stock ROMs; SID is a stub) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick for direct input. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
             }
@@ -178,9 +178,14 @@ impl State {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                let r = self.call_tool(name, &args);
+                let r = if name == "screenshot" {
+                    self.screenshot(&args)
+                } else {
+                    self.call_tool(name, &args)
+                        .map(|text| json!([{"type":"text","text":text}]))
+                };
                 Ok(match r {
-                    Ok(text) => json!({"content":[{"type":"text","text":text}]}),
+                    Ok(content) => json!({"content": content}),
                     Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
                 })
             }
@@ -190,6 +195,48 @@ impl State {
             Ok(r) => json!({"jsonrpc":"2.0","id":id,"result":r}),
             Err(e) => json!({"jsonrpc":"2.0","id":id,"error":e}),
         })
+    }
+
+    /// C64 screenshot as MCP image content (PNG), optionally also written to `path`.
+    fn screenshot(&mut self, a: &Value) -> Result<Value, String> {
+        use base64::Engine;
+        let m = self.m.c64()?;
+        if let Some(frames) = a.get("frames").map(num).transpose()? {
+            let target = m.bus.vic.frame + frames.min(1000);
+            while m.bus.vic.frame < target {
+                m.tick();
+            }
+        }
+        let live = a.get("live").and_then(Value::as_bool).unwrap_or(false);
+        let fb = if live {
+            &m.bus.vic.fb[..]
+        } else {
+            &m.bus.vic.last_frame[..]
+        };
+        let crop =
+            screenshot::Crop::by_name(a.get("crop").and_then(Value::as_str).unwrap_or("visible"))?;
+        let scale = a.get("scale").map(num).transpose()?.unwrap_or(2) as usize;
+        let png = screenshot::png(fb, crop, scale)?;
+        let mut text = format!(
+            "frame {} ({}), raster line {} cycle {}",
+            m.bus.vic.frame,
+            if live {
+                "live, partly drawn"
+            } else {
+                "last complete"
+            },
+            m.bus.vic.line,
+            m.bus.vic.cycle
+        );
+        if let Some(path) = a.get("path").and_then(Value::as_str) {
+            std::fs::write(path, &png).map_err(|e| format!("{path}: {e}"))?;
+            text.push_str(&format!(", written to {path}"));
+        }
+        let data = base64::engine::general_purpose::STANDARD.encode(&png);
+        Ok(json!([
+            {"type":"image","data":data,"mimeType":"image/png"},
+            {"type":"text","text":text}
+        ]))
     }
 
     fn call_tool(&mut self, name: &str, a: &Value) -> Result<String, String> {
@@ -260,6 +307,34 @@ impl State {
                 *self.m.dynm().breakpoints_mut() = bps;
                 out.push_str(&util::regs_line(self.m.dynm().cpu()));
                 return Ok(out);
+            }
+            "vic_state" => {
+                let bus = &self.m.c64()?.bus;
+                let v = &bus.vic;
+                let mut regs = String::new();
+                for r in 0..0x2F_u8 {
+                    if r % 16 == 0 {
+                        regs.push_str(&format!("\n$D0{r:02X}:"));
+                    }
+                    regs.push_str(&format!(" {:02X}", v.peek(r)));
+                }
+                return Ok(format!(
+                    "frame {} line {} cycle {} (RASTER {}), bad line {}, BA {}, {} state, VC={:03X} VCBASE={:03X} RC={} VMLI={}, IRQ latch {:X} mask {:X}, bank ${:04X}{regs}",
+                    v.frame,
+                    v.line,
+                    v.cycle,
+                    v.raster_y,
+                    v.bad_line,
+                    if v.ba_low { "low" } else { "high" },
+                    if v.display_state { "display" } else { "idle" },
+                    v.vc,
+                    v.vcbase,
+                    v.rc,
+                    v.vmli,
+                    v.irq_latch,
+                    v.regs[0x1A] & 0x0F,
+                    bus.vic_bank()
+                ));
             }
             "screen_text" => {
                 let m = self.m.c64()?;
@@ -617,6 +692,10 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
         {"name":"load_file","description":"Load a binary or .prg from the local filesystem. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). Optionally set PC.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"}},"required":["path"]}},
+        {"name":"screenshot","description":"C64: PNG of the VIC-II output (Colodore palette). Default: last complete frame, crop 'visible' (384x272 incl. border), scale 2. crop 'full' = raw 504x312 incl. blanking, 'window' = 320x200. frames=N runs N more frames first; live=true shows the frame being drawn; path also writes the PNG to disk.",
+         "inputSchema":{"type":"object","properties":{"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer","minimum":1,"maximum":8},"frames":{"type":"integer"},"live":{"type":"boolean"},"path":{"type":"string"}}}},
+        {"name":"vic_state","description":"C64: VIC-II internals (raster line/cycle, bad line, BA, display/idle state, VC/RC/VMLI, IRQ) and registers $D000-$D02E.",
+         "inputSchema":{"type":"object","properties":{}}},
         {"name":"screen_text","description":"C64: the 40x25 text screen as ASCII (screen codes decoded, reverse video ignored).",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"type_text","description":"C64: type text ('\\n' or a newline = RETURN; letters of either case type the unshifted key), run until done plus settle_cycles (default 200000), return the screen. mode 'matrix' (default) presses keys in the keyboard matrix (~80k cycles per key, works with any program scanning the keyboard); 'buffer' fills the KERNAL keyboard buffer directly (fast, KERNAL input only).",
