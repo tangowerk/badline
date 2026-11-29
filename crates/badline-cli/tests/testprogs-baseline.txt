@@ -116,8 +116,6 @@ VICII/split-tests/fetchsplit/fetchsplit.prg:screenshot+vicii-pal+vicii-old | vic
 VICII/split-tests/lightpen/lightpen.prg | fail | exit code $FF
 VICII/split-tests/modesplit/modesplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 3932 pixels differ, first at (297, 42)
 VICII/split-tests/spritescan/spritescan.prg+vicii-pal | fail | exit code $FF
-VICII/spritebug/spritebug-104.prg:screenshot+vicii-pal | fail | 4 pixels differ, first at (159, 53)
-VICII/spritebug/spritebug-106.prg:screenshot+vicii-pal | fail | 12 pixels differ, first at (159, 53)
 VICII/spriteenable/spriteenable1.prg:screenshot+vicii-pal | vice-fails | 412 pixels differ, first at (96, 35)
 VICII/spriteenable/spriteenable2.prg:screenshot+vicii-pal | vice-fails | 191 pixels differ, first at (96, 35)
 VICII/spriteenable/spriteenable3.prg:screenshot+vicii-pal | vice-fails | 36 pixels differ, first at (43, 36)
@@ -137,10 +135,6 @@ VICII/spritesplit/ss-mc-color1.prg:screenshot+vicii-pal+vicii-old | vice-fails |
 VICII/spritesplit/ss-mc-color2.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1067 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-mc-hires-exp.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1056 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-mc-hires.prg:screenshot+vicii-pal+vicii-old | vice-fails | 990 pixels differ, first at (121, 16)
-VICII/spritesplit/ss-pri-exp.prg:screenshot+vicii-pal+vicii-old | fail | 264 pixels differ, first at (126, 39)
-VICII/spritesplit/ss-pri-mc-exp.prg:screenshot+vicii-pal+vicii-old | fail | 528 pixels differ, first at (126, 39)
-VICII/spritesplit/ss-pri-mc.prg:screenshot+vicii-pal+vicii-old | fail | 418 pixels differ, first at (126, 39)
-VICII/spritesplit/ss-pri.prg:screenshot+vicii-pal+vicii-old | fail | 220 pixels differ, first at (127, 39)
 VICII/spritesplit/ss-unexp-exp-hires.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1397 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-unexp-exp-mc.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1683 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-xpos.prg:screenshot+vicii-pal+vicii-old | vice-fails | 2772 pixels differ, first at (121, 16)
