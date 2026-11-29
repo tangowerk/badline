@@ -115,7 +115,6 @@ VICII/sequencer-bug/bug.prg:screenshot+vicii-pal | vice-fails | 13162 pixels dif
 VICII/split-tests/fetchsplit/fetchsplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 267 pixels differ, first at (172, 42)
 VICII/split-tests/lightpen/lightpen.prg | fail | exit code $FF
 VICII/split-tests/modesplit/modesplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 3932 pixels differ, first at (297, 42)
-VICII/split-tests/spritescan/spritescan.prg+vicii-pal | fail | exit code $FF
 VICII/spriteenable/spriteenable1.prg:screenshot+vicii-pal | vice-fails | 412 pixels differ, first at (96, 35)
 VICII/spriteenable/spriteenable2.prg:screenshot+vicii-pal | vice-fails | 191 pixels differ, first at (96, 35)
 VICII/spriteenable/spriteenable3.prg:screenshot+vicii-pal | vice-fails | 36 pixels differ, first at (43, 36)
@@ -139,8 +138,6 @@ VICII/spritesplit/ss-unexp-exp-hires.prg:screenshot+vicii-pal+vicii-old | vice-f
 VICII/spritesplit/ss-unexp-exp-mc.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1683 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-xpos.prg:screenshot+vicii-pal+vicii-old | vice-fails | 2772 pixels differ, first at (121, 16)
 VICII/spritevssprite/spritevssprite.prg+vicii-pal | vice-fails | exit code $FF
-VICII/spritex/demusinterruptus.prg+vicii-pal | fail | exit code $FF
-VICII/spritex/testsuite.prg+vicii-pal | fail | exit code $FF
 VICII/vicii_timing/vicii_reg_timing-a5.prg:screenshot+vicii-pal+vicii-old | vice-fails | 15043 pixels differ, first at (73, 28)
 VICII/vicii_timing/vicii_reg_timing-ff.prg:screenshot+vicii-pal+vicii-old | vice-fails | 15064 pixels differ, first at (73, 28)
 VICII/vicii_timing/vicii_reg_timing.prg:screenshot+vicii-pal+vicii-old | vice-fails | 15036 pixels differ, first at (73, 28)
