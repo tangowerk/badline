@@ -594,20 +594,20 @@ impl Vic {
 
     /// Second half of the cycle (after the CPU's access): 8 pixels, c-access or s-access.
     pub fn phi2(&mut self, mem: &VicMem) {
-        self.draw();
         let c = self.cycle;
         let slot = SPRITE_SLOT[c as usize];
-        if slot != NO_SPRITE {
-            let n = (slot & 7) as usize;
-            if self.sp_dma & (1 << n) != 0 {
-                if slot & 8 == 0 {
-                    self.s_access(mem, n, 16);
-                } else {
-                    self.s_access(mem, n, 0);
-                    // The third byte completes the line's data.
-                    self.sp_armed |= self.sp_display & (1 << n);
-                }
-            }
+        let n = (slot & 7) as usize;
+        let dma = slot != NO_SPRITE && self.sp_dma & (1 << n) != 0;
+        if dma && slot & 8 != 0 {
+            // The third byte completes the line's data: the sprite can start at an X
+            // match from the window's last pixel on (spritex test 16: X = 367 for
+            // sprite 0), see [`Self::sprite_starts`].
+            self.s_access(mem, n, 0);
+            self.sp_armed |= self.sp_display & (1 << n);
+        }
+        self.draw();
+        if dma && slot & 8 == 0 {
+            self.s_access(mem, n, 16);
         }
         if self.bad_line && (15..=54).contains(&c) {
             let i = self.vmli as usize;
@@ -786,8 +786,17 @@ impl Vic {
         let (left_at, right_at) = (left_at as usize, right_at as usize);
 
         // Sprites starting or shifting in this window.
+        // Sprite whose s-accesses run in this cycle (`load_p`: first cycle, `load_s`:
+        // second cycle).
+        let slot = SPRITE_SLOT[cycle];
+        let (load_p, load_s) = if slot == NO_SPRITE {
+            (0, 0)
+        } else {
+            let bit = (1u8 << (slot & 7)) & self.sp_dma;
+            if slot & 8 == 0 { (bit, 0) } else { (0, bit) }
+        };
         let sp_starts = if self.sp_armed != 0 {
-            self.sprite_starts(window_x(cycle))
+            self.sprite_starts(window_x(cycle), load_p, load_s)
         } else {
             0
         };
@@ -802,7 +811,7 @@ impl Vic {
             let fg;
             (out, fg) = self.draw_gfx(mode, load_at, left_at, &cols);
             if sprites {
-                out = self.draw_sprites(out, fg, sp_starts, &cols);
+                out = self.draw_sprites(out, fg, sp_starts, load_p, load_s, &cols);
             }
             // Border flip-flops.
             if left_at < 8 || right_at < 8 || self.main_border {
@@ -1022,14 +1031,22 @@ impl Vic {
     /// Armed sprites whose X coordinate lies in the 8 pixels starting at `x0`: bit n of
     /// the result's low byte, start pixel of sprite n in bits 8 + 3n.. (3 bits each).
     #[inline]
-    fn sprite_starts(&self, x0: u16) -> u32 {
+    fn sprite_starts(&self, x0: u16, load_p: u8, load_s: u8) -> u32 {
         let mut r = 0u32;
         for n in 0..8 {
             if self.sp_armed & (1 << n) != 0 {
                 let sx = self.sp_x[n];
                 // The PAL X counter never reaches $1F8-$1FF (sprite-sprite).
                 let off = (sx + X_WRAP - x0) % X_WRAP;
-                if off < 8 && sx < X_WRAP {
+                // No start while the shift register is being loaded (x64sc sweep).
+                let (first, end) = if load_p & (1 << n) != 0 {
+                    (0, 3)
+                } else if load_s & (1 << n) != 0 {
+                    (7, 8)
+                } else {
+                    (0, 8)
+                };
+                if (first..end).contains(&off) && sx < X_WRAP {
                     r |= 1 << n | (off as u32) << (8 + 3 * n);
                 }
             }
@@ -1039,7 +1056,21 @@ impl Vic {
 
     /// Sprite sequencers, priorities and collisions for the 8 pixels `out` with
     /// foreground bits `fg`; `starts` from [`Self::sprite_starts`].
-    fn draw_sprites(&mut self, mut out: u64, fg: u8, starts: u32, cols: &[u8; 16]) -> u64 {
+    ///
+    /// While a sprite's s-accesses load its shift register (pixels 2-7 of the first
+    /// s-access cycle's window and 0-1 of the second's: X = 354..361 for sprite 0), a
+    /// sprite still shifting holds its current pixel; at pixel 2 of the second window
+    /// it stops (demusinterruptus, x64sc sweep over the sprite X position).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sprites(
+        &mut self,
+        mut out: u64,
+        fg: u8,
+        starts: u32,
+        load_p: u8,
+        load_s: u8,
+        cols: &[u8; 16],
+    ) -> u64 {
         let mut xexp = self.sp_xexp;
         let mut mcm = self.sp_mcm;
         let mut behind = self.sp_pri;
@@ -1051,6 +1082,10 @@ impl Vic {
                 behind = self.regs[0x1B];
                 mcm = self.regs[0x1C];
                 xexp = self.regs[0x1D];
+            }
+            let hold = if i < 2 { load_s } else { load_p };
+            if i == 2 && load_s & self.sp_shifting != 0 {
+                self.sp_shifting &= !load_s;
             }
             let mut hit = 0u8;
             let mut color = 0u8;
@@ -1078,7 +1113,8 @@ impl Vic {
                 } else {
                     self.sp_xff &= !bit;
                 }
-                if self.sp_xff & bit == 0 {
+                // No shift while the shift register is being loaded.
+                if self.sp_xff & bit == 0 && hold & bit == 0 {
                     self.sp_pos[n] = b + 1;
                     if b + 1 >= 24 {
                         self.sp_shifting &= !bit;
@@ -1513,6 +1549,33 @@ mod tests {
         let row = &v.fb[70 * FB_WIDTH..];
         let lit: Vec<u16> = (90..160u16).filter(|&x| row[column_of_x(x)] == 1).collect();
         assert_eq!(lit, (100..=132).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn sprite_holds_pixel_while_its_shift_register_loads() {
+        // Sprite 0 at X = 332 ends at 355, inside its own s-access window (354..361):
+        // it holds pixel 22 (set in $02) and hits sprite 1's pixel 23 ($55).
+        let (mut v, mut m) = sprite_setup(0x02);
+        m.ram[0x07F9] = 14;
+        m.ram[0x0380..0x0380 + 63].fill(0x55);
+        for (reg, value) in [
+            (0x00, 0x4C),
+            (0x02, 0x4C),
+            (0x03, 60),
+            (0x10, 0x03),
+            (0x15, 0x03),
+        ] {
+            v.write(reg, value);
+        }
+        run(&mut v, &m, 63 * 312 * 2);
+        assert_eq!(v.read(0x1E), 0x03);
+        // Not at X = 330: sprite 0 has run out before the window.
+        v.write(0x00, 0x4A);
+        v.write(0x02, 0x4A);
+        run(&mut v, &m, 63 * 312 * 2);
+        v.read(0x1E);
+        run(&mut v, &m, 63 * 312);
+        assert_eq!(v.read(0x1E), 0x00);
     }
 
     #[test]
