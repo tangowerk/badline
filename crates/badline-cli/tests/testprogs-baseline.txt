@@ -109,7 +109,6 @@ VICII/dmadelay/test3-28-1a.prg:screenshot+vicii-pal | fail | 8236 pixels differ,
 VICII/greydot/greydot.prg:screenshot+vicii-pal | vice-fails | 77 pixels differ, first at (33, 94)
 VICII/lp-trigger/test1.prg:screenshot+vicii-pal | vice-fails | 1232 pixels differ, first at (33, 19)
 VICII/rasterirq/rasterirq_hold.prg:screenshot+vicii-pal | vice-fails | 22 pixels differ, first at (129, 2)
-VICII/sb_sprite_fetch/sbsprf24-164.prg:screenshot+vicii-pal | fail | 1456 pixels differ, first at (352, 102)
 VICII/screenpos/screenpos.prg:screenshot+vicii-pal | vice-fails | 12088 pixels differ, first at (81, 33)
 VICII/sequencer-bug/bug.prg:screenshot+vicii-pal | vice-fails | 13162 pixels differ, first at (44, 0)
 VICII/split-tests/fetchsplit/fetchsplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 267 pixels differ, first at (172, 42)
@@ -123,7 +122,6 @@ VICII/spriteenable/spriteenable5.prg:screenshot+vicii-pal | vice-fails | 36 pixe
 VICII/spritefetchbug/test-136-2a.prg:screenshot+vicii-pal+vicii-old | vice-fails | 2395 pixels differ, first at (343, 40)
 VICII/spritegap/spritegap2.prg | fail | exit code $FF
 VICII/spritegap/spritegap3.prg | fail | exit code $FF
-VICII/spriterestart/spriterestart.prg+vicii-pal | fail | exit code $FF
 VICII/spritesplit/ss-exp-unexp-hires.prg:screenshot+vicii-pal+vicii-old | vice-fails | 7392 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-exp-unexp-mc.prg:screenshot+vicii-pal+vicii-old | vice-fails | 12287 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-hires-color.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1067 pixels differ, first at (121, 16)
@@ -151,7 +149,6 @@ VICII/videomode/videomode1.prg:screenshot+vicii-pal+vicii-old | vice-fails | 22 
 VICII/videomode/videomode2.prg:screenshot+vicii-pal+vicii-old | vice-fails | 47 pixels differ, first at (109, 100)
 VICII/vsp-tester/vsp-tester.prg+vicii-pal | vice-fails | no exit code
 general/fuxxortest/ef2-inst1.prg | fail | exit code $FF
-general/fuxxortest/ef2-inst2.prg | fail | exit code $FF
 general/fuxxortest/ef2-inst4b.prg | vice-fails | exit code $FF
 general/fuxxortest/test-fuxxored.prg | vice-fails | no exit code
 interrupts/cia-int/cia-int-irq-new.prg+cia-new | fail | exit code $FF
