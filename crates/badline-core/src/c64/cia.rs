@@ -145,65 +145,70 @@ pub struct Tod {
     latch: Option<[u8; 4]>,
     /// Stopped by a write to hours until tenths are written.
     stopped: bool,
-    /// Power-line pulses since the last tenth.
+    /// Comparator output (time == alarm) after the last change.
+    alarm_eq: bool,
+    /// Power-line pulse divider (0..=5, see `tod_pulse`).
     div: u8,
 }
 
 impl Default for Tod {
     fn default() -> Self {
         Tod {
-            // Power-on value (verify; real chips start with garbage, often 1:00.00 AM).
+            // Power-on state (VICE `powerup`): 1:00:00.0 AM (real chips mostly, the
+            // hour may also come up as $11/PM), stopped until tenths are written.
             time: [0, 0, 0, 0x01],
             alarm: [0; 4],
             latch: None,
-            stopped: false,
+            stopped: true,
+            alarm_eq: false,
             div: 0,
         }
     }
 }
 
-/// Increment a BCD byte with nibble wrap; returns (value, carry) where carry is set
-/// when `v` equals `max` (and the result wraps to 0).
-fn bcd_inc(v: u8, max: u8) -> (u8, bool) {
-    if v == max {
+/// Next value of a seconds/minutes register: the digits are binary counters with
+/// carry by value comparison (VICE `fix-sec`/`fix-min`): the low digit (4 bits)
+/// carries only from 9, the high digit (3 bits) wraps on its own, and the register
+/// carries out only from exactly $59. Returns (value, carry).
+fn sexagesimal_inc(v: u8) -> (u8, bool) {
+    if v == 0x59 {
         return (0, true);
     }
-    let lo = (v & 0x0F) + 1;
-    if lo == 10 {
-        (((v & 0xF0) + 0x10) & 0xF0, false)
+    let lo = v & 0x0F;
+    if lo == 9 {
+        ((((v >> 4) + 1) & 0x07) << 4, false)
     } else {
-        ((v & 0xF0) | (lo & 0x0F), false)
+        ((v & 0x70) | ((lo + 1) & 0x0F), false)
     }
 }
 
 impl Tod {
     fn advance(&mut self) {
         let t = &mut self.time;
-        let (tenths, c) = if t[0] == 9 {
-            (0, true)
-        } else {
-            ((t[0] + 1) & 0x0F, false)
-        };
-        t[0] = tenths;
+        if t[0] != 9 {
+            t[0] = (t[0] + 1) & 0x0F;
+            return;
+        }
+        t[0] = 0;
+        let (sec, c) = sexagesimal_inc(t[1]);
+        t[1] = sec;
         if !c {
             return;
         }
-        let (s, c) = bcd_inc(t[1], 0x59);
-        t[1] = s;
+        let (min, c) = sexagesimal_inc(t[2]);
+        t[2] = min;
         if !c {
             return;
         }
-        let (m, c) = bcd_inc(t[2], 0x59);
-        t[2] = m;
-        if !c {
-            return;
-        }
+        // Hours (`fix-hour`, `hour-test`): 11 -> 12 flips AM/PM, 12 -> 1; the low
+        // digit carries into the 1-bit high digit only from 09.
         let pm = t[3] & 0x80;
         let h = t[3] & 0x1F;
         t[3] = match h {
             0x11 => 0x12 | (pm ^ 0x80),
             0x12 => 0x01 | pm,
-            _ => bcd_inc(h, 0xFF).0 | pm,
+            0x09 => 0x10 | pm,
+            _ => (h & 0x10) | ((h + 1) & 0x0F) | pm,
         };
     }
 }
@@ -328,19 +333,31 @@ impl Cia {
         if self.tod.stopped {
             return;
         }
-        self.tod.div += 1;
-        let div = if self.ta.cr & 0x80 != 0 { 5 } else { 6 };
-        if self.tod.div >= div {
+        // Ring counter 0..=5, compared with the 50/60 Hz limit only when it ticks:
+        // switching to 50 Hz at 5 misses the match and wraps (VICE `hzsync6`).
+        let last = if self.ta.cr & 0x80 != 0 { 4 } else { 5 };
+        if self.tod.div == last {
             self.tod.div = 0;
             self.tod.advance();
             self.check_alarm();
+        } else {
+            self.tod.div = if self.tod.div >= 5 {
+                0
+            } else {
+                self.tod.div + 1
+            };
         }
     }
 
+    /// The alarm flag is raised when the comparator output *becomes* true: rewriting
+    /// a time that already equals the alarm does nothing (VICE `4tod`/`5tod`: no
+    /// alarm on the 2nd run, the clock was left stopped at the alarm time).
     fn check_alarm(&mut self) {
-        if self.tod.time == self.tod.alarm {
+        let eq = self.tod.time == self.tod.alarm;
+        if eq && !self.tod.alarm_eq {
             self.raise(ICR_ALARM);
         }
+        self.tod.alarm_eq = eq;
     }
 
     /// Advance one φ2 cycle.
@@ -481,7 +498,12 @@ impl Cia {
         let v = self.peek(reg);
         match reg & 0x0F {
             0x8 => self.tod.latch = None,
-            0xB => self.tod.latch = Some(self.tod.time),
+            // Further hour reads neither relatch nor release (VICE `read-latch`).
+            0xB => {
+                if self.tod.latch.is_none() {
+                    self.tod.latch = Some(self.tod.time);
+                }
+            }
             0xD => {
                 self.icr = 0;
                 self.irq = false;
@@ -504,7 +526,7 @@ impl Cia {
             0x7 => self.tb.write_hi(v),
             r @ 0x8..=0xB => {
                 let i = (r - 8) as usize;
-                let v = match i {
+                let mut v = match i {
                     0 => v & 0x0F,
                     1 | 2 => v & 0x7F,
                     _ => v & 0x9F,
@@ -512,12 +534,24 @@ impl Cia {
                 if self.tb.cr & 0x80 != 0 {
                     self.tod.alarm[i] = v;
                 } else {
-                    self.tod.time[i] = v;
                     match i {
-                        0 => self.tod.stopped = false,
-                        3 => self.tod.stopped = true,
+                        0 => {
+                            // Restart: the divider starts over (VICE `hzsync0/3/5`).
+                            if self.tod.stopped {
+                                self.tod.div = 0;
+                            }
+                            self.tod.stopped = false;
+                        }
+                        // Writing hour 12 flips AM/PM (VICE `hour-test`).
+                        3 => {
+                            self.tod.stopped = true;
+                            if v & 0x1F == 0x12 {
+                                v ^= 0x80;
+                            }
+                        }
                         _ => {}
                     }
+                    self.tod.time[i] = v;
                 }
                 self.check_alarm();
             }
@@ -753,5 +787,43 @@ mod tests {
             }
         }
         panic!("no SP flag");
+    }
+
+    #[test]
+    fn tod_digits_ampm_divider_and_alarm_edge() {
+        let mut c = cia();
+        assert!(c.tod.stopped, "TOD is stopped at power-on");
+        assert_eq!(sexagesimal_inc(0x0F), (0x00, false));
+        assert_eq!(sexagesimal_inc(0x79), (0x00, false));
+        assert_eq!(sexagesimal_inc(0x59), (0x00, true));
+        c.write(0xB, 0x12);
+        assert_eq!(c.tod.time[3], 0x92, "writing 12 flips AM/PM");
+        c.tod.time = [9, 0x59, 0x59, 0x19];
+        c.tod.advance();
+        assert_eq!(c.tod.time[3], 0x1A, "high hour digit only carries from 09");
+        // Divider: 60 Hz, switched to 50 Hz at 5 wraps instead of matching.
+        c.write(0x8, 0);
+        c.tod.time = [0; 4];
+        for _ in 0..5 {
+            c.tod_pulse();
+        }
+        c.write(0xE, 0x80);
+        let mut n = 0;
+        while c.tod.time[0] == 0 {
+            c.tod_pulse();
+            n += 1;
+        }
+        assert_eq!(n, 6);
+        // Alarm only on the transition to equality.
+        c.write(0xB, 0);
+        c.write(0xA, 0);
+        c.write(0x9, 0);
+        c.write(0x8, 0);
+        c.tick();
+        assert_eq!(c.read(0xD) & ICR_ALARM, ICR_ALARM);
+        c.write(0xB, 0);
+        c.write(0x8, 0);
+        c.tick();
+        assert_eq!(c.read(0xD) & ICR_ALARM, 0, "already equal: no new alarm");
     }
 }
