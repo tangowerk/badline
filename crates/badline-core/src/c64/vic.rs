@@ -294,6 +294,11 @@ pub struct Vic {
     shift_c: u16,
     mc_phase: bool,
     mc_pair: u8,
+    /// Mode bits (ECM BMM MCM) the sequencer ended the last window with: a mode
+    /// write acts a few pixels into its window ([`Self::draw_gfx_split`]).
+    gmode: u8,
+    /// $D011 as seen in the previous cycle's φ1.
+    g_ctrl: u8,
 
     main_border: bool,
     vert_border: bool,
@@ -385,6 +390,8 @@ impl Vic {
             shift_c: 0,
             mc_phase: false,
             mc_pair: 0,
+            gmode: 0,
+            g_ctrl: 0,
             main_border: true,
             vert_border: true,
             gfx_blank: true,
@@ -633,6 +640,7 @@ impl Vic {
                 }
             },
         };
+        self.g_ctrl = self.ctrl1();
 
         self.ba_low =
             (self.bad_line && (12..=54).contains(&c)) || self.sp_dma & SPRITE_BA[c as usize] != 0;
@@ -696,13 +704,24 @@ impl Vic {
         let ctrl1 = self.ctrl1();
         let ecm = ctrl1 & 0x40 != 0;
         let bmm = ctrl1 & 0x20 != 0;
+        // BMM cleared by the previous cycle's write (ECM has no such effect here:
+        // vicii_reg_timing/videomode-z vs modesplit/videomode-x disagree).
+        let bmm_fell = self.g_ctrl & !ctrl1 & 0x20 != 0;
         let (data, c) = if display {
             let c = self.vmatrix[self.vmli as usize];
-            let mut addr = if bmm {
-                (((self.regs[0x18] & 0x08) as u16) << 10) | (self.vc << 3) | self.rc as u16
-            } else {
-                (((self.regs[0x18] & 0x0E) as u16) << 10) | ((c & 0xFF) << 3) | self.rc as u16
-            };
+            let bm_addr =
+                (((self.regs[0x18] & 0x08) as u16) << 10) | (self.vc << 3) | self.rc as u16;
+            let ch_addr =
+                (((self.regs[0x18] & 0x0E) as u16) << 10) | ((c & 0xFF) << 3) | self.rc as u16;
+            let mut addr = if bmm { bm_addr } else { ch_addr };
+            if bmm_fell {
+                // BMM cleared by the previous cycle's write: the address lines switch to
+                // the character address at different speeds – bits 8, 9, 12 and 13
+                // already have, bits 3-7, 10 and 11 still come from the bitmap address
+                // (fitted to 18 cases in videomode2/-v/-x/-y and vicii_reg_timing, all
+                // real-6569 references; verify).
+                addr = (ch_addr & 0x3307) | (bm_addr & 0x0CF8);
+            }
             if ecm {
                 addr &= 0x39FF;
             }
@@ -884,6 +903,7 @@ impl Vic {
             // Whole window in the border: only advance the sequencer.
             out = border;
             self.advance_hidden(mode, load_at);
+            self.gmode = mode;
         } else {
             let fg;
             (out, fg) = self.draw_gfx(mode, load_at, left_at, &cols);
@@ -934,6 +954,12 @@ impl Vic {
         let bg = [cols[1], cols[2], cols[3], cols[4]];
         let mut out = 0u64;
         let fg: u8;
+        if mode != self.gmode {
+            let old = self.gmode;
+            self.gmode = mode;
+            let (out, fg) = self.draw_gfx_split(old, mode, load_at, &bg);
+            return self.blank(left_at, c_before, old, &bg, out, fg);
+        }
         let (pal0, mc0) = Self::colors(mode, self.shift_c, &bg);
         let (pal1, mc1) = match self.glatch.get() {
             Some((_, c)) if load_at < 8 => Self::colors(mode, c, &bg),
@@ -968,6 +994,20 @@ impl Vic {
                 (out, fg) = (o0, f0);
             }
         }
+        self.blank(left_at, c_before, mode, &bg, out, fg)
+    }
+
+    /// Apply the vertical border's sequencer blanking to a window's output.
+    #[inline]
+    fn blank(
+        &mut self,
+        left_at: usize,
+        c_before: u16,
+        mode: u8,
+        bg: &[u8; 4],
+        out: u64,
+        fg: u8,
+    ) -> (u64, u8) {
         if left_at < 8 {
             self.gfx_blank = self.vert_border;
         }
@@ -975,10 +1015,70 @@ impl Vic {
             // Blanked by the vertical border flip-flop: background color of the c-data
             // that was in the sequencer before (visible where the main border is open).
             self.shift_c = c_before;
+            let pal0 = Self::colors(mode, c_before, bg).0;
             (pal0[0] as u64 * 0x0101_0101_0101_0101, 0)
         } else {
             (out, fg)
         }
+    }
+
+    /// Window in which the mode bits changed, pixel by pixel (videomode, real 6569
+    /// references). Rising bits act faster than falling ones: ECM/BMM set act from
+    /// pixel 4, cleared from pixel 6. MCM switches the sequencer between bits and pairs
+    /// at pixel 5 when set (that pixel already shows the next pair) and at pixel 4 when
+    /// cleared (pixel 5 repeats pixel 4's bit, out of an invalid mode pixel 7 also
+    /// repeats pixel 6's); for the black output of the invalid modes MCM counts from
+    /// pixel 4 when set and from pixel 5 when cleared.
+    #[cold]
+    fn draw_gfx_split(&mut self, old: u8, new: u8, load_at: usize, bg: &[u8; 4]) -> (u64, u8) {
+        let set = new & !old;
+        let clr = old & !new;
+        let mut out = 0u64;
+        let mut fg = 0u8;
+        let mut hold = 0u8;
+        let mut was_mc = false;
+        for i in 0..8 {
+            if i == load_at {
+                self.load_shifter();
+            }
+            let at = |bit: u8, on: usize, off: usize| {
+                let p = if set & bit != 0 {
+                    on
+                } else if clr & bit != 0 {
+                    off
+                } else {
+                    0
+                };
+                if i < p { old & bit } else { new & bit }
+            };
+            let em = at(0b100, 4, 6) | at(0b010, 4, 6);
+            let mcm = at(0b001, 5, 4);
+            let black = em & 0b100 != 0 && (em & 0b010 != 0 || at(0b001, 4, 5) != 0);
+            let (pal, mc) = Self::colors(em | mcm, self.shift_c, bg);
+            if i == 4 {
+                was_mc = clr & 1 != 0 && Self::multicolor(old, self.shift_c);
+            }
+            let b = if mc {
+                if i == 5 && set & 1 != 0 {
+                    self.mc_pair = (self.shifter << 1) >> 6;
+                } else if !self.mc_phase {
+                    self.mc_pair = self.shifter >> 6;
+                }
+                self.mc_pair
+            } else if was_mc && (i == 5 || (i == 7 && old & 0b100 != 0)) {
+                // Pixel pairs after a multicolor character (videomode-v/-y/1/-z).
+                hold
+            } else {
+                self.shifter >> 7
+            };
+            hold = b;
+            self.shifter <<= 1;
+            self.mc_phase = !self.mc_phase;
+            let px = if black { 0 } else { pal[b as usize] };
+            out |= (px as u64) << (8 * i);
+            fg |= (b >> (mc as u8)) << i;
+        }
+        (out, fg)
     }
 
     /// Sequencer state after a window without output (whole window in the border).
@@ -1096,8 +1196,8 @@ impl Vic {
             for i in from..to {
                 if !self.mc_phase {
                     self.mc_pair = self.shifter >> 6;
-                    self.shifter <<= 2;
                 }
+                self.shifter <<= 1;
                 self.mc_phase = !self.mc_phase;
                 out |= (pal[self.mc_pair as usize] as u64) << (8 * i);
                 fg |= (self.mc_pair >> 1) << i;
@@ -1280,16 +1380,15 @@ impl Vic {
     #[inline]
     fn advance(&mut self, n: usize, mc: bool) {
         if mc {
-            // A new pair every pixel with phase false.
-            let pairs = if self.mc_phase { n / 2 } else { n.div_ceil(2) };
-            if pairs > 0 {
-                let sh = self.shifter as u32;
-                self.mc_pair = ((sh << (2 * (pairs - 1))) >> 6) as u8 & 3;
-                self.shifter = (sh << (2 * pairs)) as u8;
+            // A new pair is latched at every pixel with phase false; the last one
+            // of the run stays.
+            let o = self.mc_phase as usize;
+            if n > o {
+                let k = o + ((n - 1 - o) & !1);
+                self.mc_pair = (((self.shifter as u32) << k) >> 6) as u8 & 3;
             }
-        } else {
-            self.shifter = ((self.shifter as u32) << n) as u8;
         }
+        self.shifter = ((self.shifter as u32) << n) as u8;
         self.mc_phase ^= n & 1 != 0;
     }
 
@@ -1841,6 +1940,28 @@ mod tests {
         // Cycle 30's window starts at column 29 * 8 - 4 = 228; pixel 0 keeps the old color.
         assert!(row[..229].iter().all(|&p| p == 2));
         assert!(row[229..].iter().all(|&p| p == 7));
+    }
+
+    #[test]
+    fn bmm_acts_from_pixel_4_when_set_and_pixel_6_when_cleared() {
+        let mut m = Mem::new();
+        m.ram[0x0400..0x07E8].fill(0x45); // bitmap colors 4 (bits 1) / 5 (bits 0)
+        let mut v = Vic::new();
+        v.write(0x11, 0x1B);
+        v.write(0x16, 0x08);
+        v.write(0x18, 0x14); // VM $0400, chargen $1000, bitmap $0000 (all zero)
+        v.write(0x21, 6);
+        run(&mut v, &m, 63 * 312);
+        to(&mut v, &m, 0x34, 30);
+        cycle_with_write(&mut v, &m, 0x11, 0x3B);
+        to(&mut v, &m, 0x34, 40);
+        cycle_with_write(&mut v, &m, 0x11, 0x1B);
+        to(&mut v, &m, 0, 2);
+        let row = &v.last_frame[0x34 * FB_WIDTH..0x35 * FB_WIDTH];
+        // Cycle 30's window starts at column 228, cycle 40's at 308.
+        assert!(row[200..232].iter().all(|&p| p == 6));
+        assert!(row[232..314].iter().all(|&p| p == 5));
+        assert!(row[314..340].iter().all(|&p| p == 6));
     }
 
     #[test]
