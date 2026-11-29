@@ -47,6 +47,10 @@ pub fn column_of_x(x: u16) -> usize {
 /// Light pen X latch: offset from the first pixel of the trigger cycle (verify).
 const LP_X_OFFSET: u16 = 8;
 
+/// Cycles a light pen device keeps the LP input low after the cycle in which the beam
+/// passed its pixel: a short photodiode pulse.
+pub const PEN_PULSE: u8 = 2;
+
 /// Light pen X latched when the input is already low at the re-arm in line 0 (from the
 /// split-tests/lightpen 6569 dump; the mechanism behind the odd value is unknown).
 const LP_REARM_X: u16 = 0x1A2;
@@ -323,6 +327,15 @@ pub struct Vic {
     lp_triggered: bool,
     pub lpx: u8,
     pub lpy: u8,
+    /// Light pen device (see [`Self::set_pen`]): cycle (0 = no pen) and line whose
+    /// window draws the pen's pixel, its column and line, brightness gate, and the
+    /// remaining cycles it keeps the LP input low after a hit.
+    pen_cycle: u8,
+    pen_draw_line: u16,
+    pen_col: u16,
+    pen_line: u16,
+    pen_min_luma: u8,
+    pen_hold: u8,
 
     /// Value read in the last φ1 access (seen by the CPU as open bus).
     pub phi1_data: u8,
@@ -404,6 +417,12 @@ impl Vic {
             lp_triggered: false,
             lpx: 0,
             lpy: 0,
+            pen_cycle: 0,
+            pen_draw_line: 0,
+            pen_col: 0,
+            pen_line: 0,
+            pen_min_luma: 0,
+            pen_hold: 0,
             phi1_data: 0xFF,
             frame: 0,
             fb: Box::new([0; FB_WIDTH * FB_HEIGHT]),
@@ -674,6 +693,9 @@ impl Vic {
             self.sp_armed |= self.sp_display & (1 << n);
         }
         self.draw();
+        if c == self.pen_cycle && self.line == self.pen_draw_line {
+            self.pen_sense();
+        }
         if dma && slot & 8 == 0 {
             self.s_access(mem, n, 16);
         } else if idle && slot & 8 == 0 {
@@ -820,7 +842,11 @@ impl Vic {
     /// once with X = [`LP_REARM_X`] (split-tests/lightpen 6569 dump: X/2 = $D1 for
     /// every pulse that covers the re-arm, $D2 for an edge one cycle later).
     #[inline]
-    pub fn set_lightpen(&mut self, low: bool) {
+    pub fn set_lightpen(&mut self, mut low: bool) {
+        if self.pen_hold != 0 {
+            self.pen_hold -= 1;
+            low = true;
+        }
         if low && !self.lp_low && !self.lp_triggered {
             let x = (X_ORIGIN + (self.cycle as u16 - 1) * 8 + LP_X_OFFSET) % X_WRAP;
             // Latched with the next cycle's position: after cycle 63 the next line.
@@ -841,6 +867,53 @@ impl Vic {
         if self.lp_low {
             self.lightpen_latch(LP_REARM_X, 0);
         }
+    }
+
+    /// Attach (or remove) a light pen device at framebuffer column `col`, raster line
+    /// `line`. It fires when the beam draws that pixel with a color of luma level
+    /// (0..32, see [`palette::luma_level`]) of at least `min_luma`: the LP input goes low
+    /// for the rest of that cycle and [`PEN_PULSE`] more (wired-AND with CIA1 PB4) and, on a falling edge with the
+    /// latch armed, latches X/2 and Y of the pen's own position – the pen's latency is
+    /// taken as zero, like x64sc's pens with a button on Up/Left (black-box).
+    ///
+    /// [`palette::luma_level`]: super::palette::luma_level
+    pub fn set_pen(&mut self, pen: Option<(u16, u16, u8)>) {
+        self.pen_cycle = 0;
+        if let Some((col, line, min_luma)) = pen {
+            let (col, line) = (col % FB_WIDTH as u16, line % LINES);
+            // Cycle c draws columns (c−1)·8−4 ..= (c−1)·8+3 (see `store`); the last
+            // four columns belong to cycle 1 of the next line.
+            let c = (col + 4) / 8 + 1;
+            (self.pen_cycle, self.pen_draw_line) = if c > CYCLES_PER_LINE as u16 {
+                (1, (line + 1) % LINES)
+            } else {
+                (c as u8, line)
+            };
+            self.pen_col = col;
+            self.pen_line = line;
+            self.pen_min_luma = min_luma;
+        }
+    }
+
+    /// The beam has just drawn the pen's pixel (end of φ2 of its cycle).
+    #[cold]
+    fn pen_sense(&mut self) {
+        let i = self.pen_line as usize * FB_WIDTH + self.pen_col as usize;
+        // Cycle 1 of line 0 has already swapped the frame buffers.
+        let buf = if self.line == 0 && self.pen_line != 0 {
+            &self.last_frame
+        } else {
+            &self.fb
+        };
+        if super::palette::luma_level(buf[i]) < self.pen_min_luma {
+            return;
+        }
+        if !self.lp_low && !self.lp_triggered {
+            let x = (X_ORIGIN + self.pen_col) % X_WRAP;
+            self.lightpen_latch(x, self.pen_line);
+        }
+        self.lp_low = true;
+        self.pen_hold = PEN_PULSE;
     }
 
     #[cold]
@@ -1498,6 +1571,47 @@ mod tests {
         v.phi1(&m.view());
         v.write(reg, value);
         v.phi2(&m.view());
+    }
+
+    /// Run like `C64::tick`: CIA1 PB4 held high, light pen device as set.
+    fn run_pen(v: &mut Vic, m: &Mem, cycles: usize) {
+        for _ in 0..cycles {
+            v.phi1(&m.view());
+            v.set_lightpen(false);
+            v.phi2(&m.view());
+        }
+    }
+
+    #[test]
+    fn pen_device_latches_its_position() {
+        let m = Mem::new();
+        let mut v = Vic::new();
+        to(&mut v, &m, 90, 1);
+        // Column 502 is drawn in cycle 1 of the next line; still latches its own line.
+        v.set_pen(Some((502, 100, 0)));
+        while !(v.line == 101 && v.cycle == 1) {
+            run_pen(&mut v, &m, 1);
+            assert_eq!(v.peek(0x19) & 0x08, 0, "line {} cycle {}", v.line, v.cycle);
+        }
+        run_pen(&mut v, &m, 1);
+        assert_eq!(
+            (v.peek(0x13), v.peek(0x14)),
+            (((0x194 + 502) % 504 / 2) as u8, 100)
+        );
+        assert!(v.lp_low, "pulse holds the line low");
+        run_pen(&mut v, &m, PEN_PULSE as usize);
+        assert!(v.lp_low);
+        run_pen(&mut v, &m, 1);
+        assert!(!v.lp_low, "pulse over");
+        // Gate: black pixels never fire.
+        v.set_pen(Some((0, 200, 1)));
+        to(&mut v, &m, 10, 1);
+        v.set_pen(Some((0, 200, 1)));
+        run_pen(&mut v, &m, 63 * 200);
+        assert_eq!(v.peek(0x14), 100);
+        v.set_pen(Some((0, 200, 0)));
+        run_pen(&mut v, &m, 63 * 312);
+        assert_eq!((v.peek(0x13), v.peek(0x14)), ((0x194 / 2) as u8, 200));
     }
 
     #[test]

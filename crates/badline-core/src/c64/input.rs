@@ -152,7 +152,61 @@ pub struct Input {
     /// Joystick in port 1 (CIA1 port B) and port 2 (CIA1 port A).
     pub joy1: u8,
     pub joy2: u8,
+    /// Light pen button lines in port 1 (ORed with `joy1`, see [`LightPen`]).
+    pub pen_joy: u8,
     pub restore: bool,
+}
+
+/// Where a light pen's button is wired in control port 1 (the pen itself always
+/// drives the fire/LP line).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PenKind {
+    /// Button on the joystick Up line (x64sc "Light Pen (up trigger)").
+    #[default]
+    ButtonUp,
+    /// Button on the joystick Left line (x64sc "Light Pen (left trigger)").
+    ButtonLeft,
+    /// No button.
+    NoButton,
+}
+
+impl PenKind {
+    /// Port 1 joystick bits pulled low while the button is pressed.
+    pub fn button_bits(self) -> u8 {
+        match self {
+            PenKind::ButtonUp => JOY_UP,
+            PenKind::ButtonLeft => JOY_LEFT,
+            PenKind::NoButton => 0,
+        }
+    }
+}
+
+/// Default brightness gate of a light pen: luma level 8 (0..32 scale) = every color
+/// except black.
+pub const PEN_MIN_LUMA: u8 = 8;
+
+/// A light pen held to the screen at a raw framebuffer position (504×312, column 0 =
+/// first pixel of cycle 1). It fires when the beam draws that pixel with a color of
+/// luma level ≥ `min_luma` (see [`crate::c64::palette::luma_level`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightPen {
+    pub x: u16,
+    pub y: u16,
+    pub kind: PenKind,
+    pub button: bool,
+    pub min_luma: u8,
+}
+
+impl LightPen {
+    pub fn new(x: u16, y: u16) -> Self {
+        LightPen {
+            x,
+            y,
+            kind: PenKind::default(),
+            button: false,
+            min_luma: PEN_MIN_LUMA,
+        }
+    }
 }
 
 impl Input {
@@ -173,7 +227,7 @@ impl Input {
     /// driven levels), joystick 1 fire, or a pressed key in row 4 whose column is low.
     #[inline]
     pub fn lightpen_low(&self, pa: u8, pb: u8) -> bool {
-        if (pb & !self.joy1) & 0x10 == 0 {
+        if (pb & !(self.joy1 | self.pen_joy)) & 0x10 == 0 {
             return true;
         }
         let pa_drv = pa & !(self.joy2 & 0x1F);
@@ -186,7 +240,7 @@ impl Input {
     /// no ghosting through multiple keys yet).
     pub fn cia1_pins(&self, pa: u8, pb: u8) -> (u8, u8) {
         let pa_drv = pa & !(self.joy2 & 0x1F);
-        let pb_drv = pb & !(self.joy1 & 0x1F);
+        let pb_drv = pb & !((self.joy1 | self.pen_joy) & 0x1F);
         let mut pa_pins = pa_drv;
         let mut pb_pins = pb_drv;
         for (col, &rows) in self.matrix.iter().enumerate() {

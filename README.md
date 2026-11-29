@@ -35,7 +35,8 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
   mirrors, open bus.
 - CIA 6526 (old) and 6526A/8521 (new), selectable: cycle-exact timers incl.
   cascading, one-shot and PB6/PB7 output, ICR/IRQ/NMI timing, TOD clock with
-  alarm, serial shift register output; keyboard matrix, joysticks, RESTORE.
+  alarm, serial shift register output; keyboard matrix, joysticks, RESTORE,
+  light pen (port 1, button on Up/Left, brightness gate).
 - Passes all 307 programs of the
   [Lorenz C64 Emulator Test Suite 2.15](https://sourceforge.net/p/vice-emu/code/HEAD/tree/testprogs/general/Lorenz-2.15/)
   (CPU, CIA and CPU-port tests; old and new CIA variants).
@@ -85,8 +86,9 @@ badline mcp                                                  # MCP server on 127
 `badline mcp` serves the [Model Context Protocol](https://modelcontextprotocol.io)
 over streamable HTTP (localhost only). It runs a C64 when ROMs are available,
 otherwise the bare 6510 machine. Tools: `machine_reset`, `load_file`,
-`screen_text`, `type_text`, `write_memory`, `read_memory`, `get_registers`,
-`set_registers`, `step`, `run`, `breakpoints`, `disassemble`.
+`screen_text`, `screenshot`, `vic_state`, `type_text`, `keys`, `joystick`,
+`lightpen`, `write_memory`, `read_memory`, `get_registers`, `set_registers`,
+`step`, `run`, `breakpoints`, `disassemble`.
 
 ```sh
 claude mcp add --transport http badline http://127.0.0.1:6464/mcp
