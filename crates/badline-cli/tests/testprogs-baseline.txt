@@ -96,15 +96,7 @@ CIA/tod/hzsync6.prg+vicii-pal | fail | exit code $FF
 CIA/tod/powerup.prg | fail | exit code $FF
 CIA/tod/read-latch.prg+vicii-pal | fail | exit code $FF
 VICII/banking/banking.prg:screenshot+vicii-pal | fail | 4 pixels differ, first at (0, 146)
-VICII/border/border-250.prg:screenshot+vicii-pal | fail | 704 pixels differ, first at (0, 234)
-VICII/border/border-251.prg:screenshot+vicii-pal | fail | 7728 pixels differ, first at (0, 235)
-VICII/border/border-252.prg:screenshot+vicii-pal | fail | 7728 pixels differ, first at (0, 236)
-VICII/border/border-bm-idle.prg:screenshot+vicii-pal | fail | 8100 pixels differ, first at (352, 234)
-VICII/border/border-bm-ysh.prg:screenshot+vicii-pal | fail | 5021 pixels differ, first at (352, 226)
 VICII/border/border-bm-ysh2.prg:screenshot+vicii-pal | fail | 4291 pixels differ, first at (336, 224)
-VICII/border/border-mcbm.prg:screenshot+vicii-pal | fail | 2128 pixels differ, first at (352, 226)
-VICII/border/hvborder1.prg:screenshot+vicii-pal | fail | 269 pixels differ, first at (343, 239)
-VICII/border/hvborder2.prg:screenshot+vicii-pal | fail | 1140 pixels differ, first at (352, 234)
 VICII/colorfetchbug/bitmap.prg:screenshot+vicii-pal | fail | 2094 pixels differ, first at (40, 32)
 VICII/colorfetchbug/main.prg:screenshot+vicii-pal | fail | 5233 pixels differ, first at (41, 32)
 VICII/colorfetchbug/main2.prg:screenshot+vicii-pal | fail | 5029 pixels differ, first at (48, 32)
@@ -114,11 +106,9 @@ VICII/colorsplit/colorsplit.prg:screenshot+vicii-pal | vice-fails | 352 pixels d
 VICII/dmadelay/test1-2a-18.prg:screenshot+vicii-pal | fail | 8232 pixels differ, first at (33, 35)
 VICII/dmadelay/test2-28-18.prg:screenshot+vicii-pal | fail | 8238 pixels differ, first at (33, 35)
 VICII/dmadelay/test3-28-1a.prg:screenshot+vicii-pal | fail | 8236 pixels differ, first at (33, 35)
-VICII/gfxfetch/gfxfetch.prg:screenshot+vicii-pal | fail | 448 pixels differ, first at (352, 44)
 VICII/greydot/greydot.prg:screenshot+vicii-pal | vice-fails | 77 pixels differ, first at (33, 94)
 VICII/lp-trigger/test1.prg:screenshot+vicii-pal | vice-fails | 1232 pixels differ, first at (33, 19)
 VICII/rasterirq/rasterirq_hold.prg:screenshot+vicii-pal | vice-fails | 22 pixels differ, first at (129, 2)
-VICII/sb_sprite_fetch/sbsprf24-163.prg:screenshot+vicii-pal | fail | 1268 pixels differ, first at (352, 102)
 VICII/sb_sprite_fetch/sbsprf24-164.prg:screenshot+vicii-pal | fail | 1456 pixels differ, first at (352, 102)
 VICII/screenpos/screenpos.prg:screenshot+vicii-pal | vice-fails | 12088 pixels differ, first at (81, 33)
 VICII/sequencer-bug/bug.prg:screenshot+vicii-pal | vice-fails | 13162 pixels differ, first at (44, 0)
@@ -129,20 +119,6 @@ VICII/split-tests/spritescan/spritescan.prg+vicii-pal | fail | exit code $FF
 VICII/spritebug/spritebug-104.prg:screenshot+vicii-pal | fail | 4 pixels differ, first at (159, 53)
 VICII/spritebug/spritebug-105.prg:screenshot+vicii-pal | fail | 4 pixels differ, first at (160, 53)
 VICII/spritebug/spritebug-106.prg:screenshot+vicii-pal | fail | 12 pixels differ, first at (159, 53)
-VICII/spritecollisions/sprite-gfx-collision-cycle.prg+vicii-pal | fail | exit code $FF
-VICII/spritecollisions/sprite-sprite-collision-cycle.prg+vicii-pal | fail | exit code $FF
-VICII/spritecollisions/sprite-sprite.prg+vicii-pal | fail | exit code $FF
-VICII/spritecrunch/spritecrunch-3b-00.prg:screenshot+vicii-pal | fail | 6896 pixels differ, first at (54, 72)
-VICII/spritecrunch/spritecrunch-3c-00.prg:screenshot+vicii-pal | fail | 6896 pixels differ, first at (54, 72)
-VICII/spritecrunch/spritecrunch-3d-00.prg:screenshot+vicii-pal | fail | 6896 pixels differ, first at (54, 72)
-VICII/spritecrunch/spritecrunch2-08.prg:screenshot+vicii-pal | fail | 1232 pixels differ, first at (126, 72)
-VICII/spritecrunch/spritecrunch2-25.prg:screenshot+vicii-pal | fail | 472 pixels differ, first at (126, 112)
-VICII/spritecrunch/spritecrunch2-26.prg:screenshot+vicii-pal | fail | 348 pixels differ, first at (126, 104)
-VICII/spritecrunch/spritecrunch2-27.prg:screenshot+vicii-pal | fail | 286 pixels differ, first at (126, 96)
-VICII/spritecrunch/spritecrunch2-28.prg:screenshot+vicii-pal | fail | 228 pixels differ, first at (126, 88)
-VICII/spritecrunch/spritecrunch2-29.prg:screenshot+vicii-pal | fail | 228 pixels differ, first at (126, 80)
-VICII/spritedma/d017-54.prg:screenshot+vicii-pal | fail | 504 pixels differ, first at (108, 0)
-VICII/spritedma/d017-57.prg:screenshot+vicii-pal | fail | 504 pixels differ, first at (108, 0)
 VICII/spriteenable/spriteenable1.prg:screenshot+vicii-pal | vice-fails | 412 pixels differ, first at (96, 35)
 VICII/spriteenable/spriteenable2.prg:screenshot+vicii-pal | vice-fails | 191 pixels differ, first at (96, 35)
 VICII/spriteenable/spriteenable3.prg:screenshot+vicii-pal | vice-fails | 36 pixels differ, first at (43, 36)
@@ -190,4 +166,3 @@ general/fuxxortest/ef2-inst4b.prg | vice-fails | exit code $FF
 general/fuxxortest/test-fuxxored.prg | vice-fails | no exit code
 interrupts/cia-int/cia-int-irq-new.prg+cia-new | fail | exit code $FF
 interrupts/cia-int/cia-int-nmi-new.prg+cia-new | fail | exit code $FF
-interrupts/irq-ackn-bug/irq-ack-vicii.prg+vicii-pal | fail | exit code $FF
