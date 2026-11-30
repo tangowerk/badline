@@ -75,6 +75,55 @@ pub struct DriveBus {
     pub via2: Via,
     /// Last value on the data bus (open bus reads).
     pub data: u8,
+    /// Idle-loop probe bookkeeping (see [`Drive`]): while `logging`, the first write
+    /// to each RAM address since the snapshot records its old value; `impure` = a timer
+    /// counter was read (the loop's behaviour may depend on the time).
+    logging: bool,
+    impure: bool,
+    log_len: u8,
+    log: [(u16, u8); LOG_SIZE],
+}
+
+/// RAM writes an idle-loop iteration may make (more: no fast-forward).
+const LOG_SIZE: usize = 24;
+
+impl DriveBus {
+    #[inline]
+    fn log_write(&mut self, addr: u16) {
+        let n = self.log_len as usize;
+        if n > LOG_SIZE || self.log[..n].iter().any(|&(a, _)| a == addr) {
+            return;
+        }
+        if n == LOG_SIZE {
+            self.log_len += 1; // overflow marker
+            return;
+        }
+        self.log[n] = (addr, self.ram[addr as usize]);
+        self.log_len += 1;
+    }
+
+    /// Start a new probe iteration.
+    fn log_start(&mut self) {
+        self.logging = true;
+        self.impure = false;
+        self.log_len = 0;
+    }
+
+    /// RAM is back at the snapshot values, no timer reads, no log overflow.
+    fn log_clean(&self) -> bool {
+        let n = self.log_len as usize;
+        !self.impure
+            && n <= LOG_SIZE
+            && self.log[..n]
+                .iter()
+                .all(|&(a, v)| self.ram[a as usize] == v)
+    }
+}
+
+/// VIA registers whose value changes with time (timer counters).
+#[inline]
+fn timer_reg(addr: u16) -> bool {
+    matches!(addr & 0x0F, 4 | 5 | 8 | 9)
 }
 
 impl DriveBus {
@@ -100,8 +149,14 @@ impl Bus for DriveBus {
         } else {
             match addr & 0x1C00 {
                 0x0000 | 0x0400 => self.ram[(addr & 0x7FF) as usize],
-                0x1800 => self.via1.read(addr as u8),
-                0x1C00 => self.via2.read(addr as u8),
+                0x1800 => {
+                    self.impure |= timer_reg(addr);
+                    self.via1.read(addr as u8)
+                }
+                0x1C00 => {
+                    self.impure |= timer_reg(addr);
+                    self.via2.read(addr as u8)
+                }
                 _ => self.data,
             }
         };
@@ -116,13 +171,55 @@ impl Bus for DriveBus {
             return;
         }
         match addr & 0x1C00 {
-            0x0000 | 0x0400 => self.ram[(addr & 0x7FF) as usize] = value,
+            0x0000 | 0x0400 => {
+                let a = addr & 0x7FF;
+                if self.logging {
+                    self.log_write(a);
+                }
+                self.ram[a as usize] = value;
+            }
             0x1800 => self.via1.write(addr as u8, value),
             0x1C00 => self.via2.write(addr as u8, value),
             _ => {}
         }
     }
 }
+
+/// Exact idle-loop fast-forward.
+///
+/// At an instruction boundary reached by a backward jump the drive takes a snapshot
+/// (CPU, both VIAs, open bus; RAM writes are logged from then on). When the CPU comes
+/// back to the same PC and everything equals the snapshot except the two timer
+/// counters per VIA – no timer counter read, no VIA event (underflow, edge, shift),
+/// disk and head standing still – the iteration of `period` cycles is a pure function
+/// of that state and repeats exactly while the inputs stay constant. [`Iec`] then jumps
+/// over whole iterations up to the next VIA event (counters advance linearly) –
+/// bit-identical to ticking. Host changes to a drive must call
+/// [`Drive::invalidate_idle`].
+#[derive(Clone, Default)]
+struct IdleProbe {
+    active: bool,
+    pc: u16,
+    cpu: Cpu,
+    via1: Via,
+    via2: Via,
+    data: u8,
+    mech: (u8, u8, u8, u32, u16, u8, u8, u8, bool, bool),
+    /// Drive cycle of the snapshot.
+    since: u64,
+    /// Verified iteration length at this instant (0 = none); consumed by `Iec::run`.
+    period: u64,
+    /// PC whose last comparison failed: no new snapshot there until another one.
+    failed_pc: Option<u16>,
+    /// Last loop head that verified: after a failed comparison there (an interrupt or
+    /// a state change) it is probed again at once.
+    good_pc: Option<u16>,
+    /// PC of the previous instruction boundary.
+    prev_pc: u16,
+}
+
+/// Longest idle-loop iteration that is probed (drive cycles).
+const MAX_PERIOD: u64 = 8192;
 
 /// One 1541.
 #[derive(Clone)]
@@ -133,6 +230,7 @@ pub struct Drive {
     pub device: u8,
     /// Disk, head and read electronics.
     pub mech: Mechanics,
+    idle: IdleProbe,
 }
 
 impl Drive {
@@ -145,9 +243,14 @@ impl Drive {
                 via1: Via::new(),
                 via2: Via::new(),
                 data: 0xFF,
+                logging: false,
+                impure: false,
+                log_len: 0,
+                log: [(0, 0); LOG_SIZE],
             },
             device,
             mech: Mechanics::new(),
+            idle: IdleProbe::default(),
         };
         d.update_inputs(0);
         d
@@ -155,6 +258,7 @@ impl Drive {
 
     /// Reset line (IEC RESET, pulled by the C64's reset).
     pub fn reset(&mut self) {
+        self.invalidate_idle();
         self.cpu.reset();
         self.bus.via1.reset();
         self.bus.via2.reset();
@@ -217,12 +321,30 @@ impl Drive {
     /// Insert (or eject with `None`) a disk with the timed light-barrier sequence;
     /// returns the previous one with all writes.
     pub fn insert(&mut self, disk: Option<Disk>) -> Option<Disk> {
+        self.invalidate_idle();
         self.mech.insert(disk)
     }
 
     /// Put a disk in at once (as if inserted before power-on); returns the previous one.
     pub fn attach(&mut self, disk: Option<Disk>) -> Option<Disk> {
+        self.invalidate_idle();
         self.mech.attach(disk)
+    }
+
+    /// Set the mechanical parameters (RPM, inertia, wobble, noise, seed).
+    pub fn set_config(&mut self, cfg: crate::drive::MechConfig) {
+        self.invalidate_idle();
+        self.mech.set_config(cfg);
+    }
+
+    /// Drop the idle-loop probe; required after any change to the drive's state from
+    /// outside (memory, registers, disk, mechanics, IEC inputs).
+    pub fn invalidate_idle(&mut self) {
+        self.idle.active = false;
+        self.idle.period = 0;
+        self.idle.failed_pc = None;
+        self.idle.good_pc = None;
+        self.bus.logging = false;
     }
 
     /// One drive cycle with the given IEC line state.
@@ -234,6 +356,87 @@ impl Drive {
         self.cpu.tick(&mut self.bus);
         self.bus.via1.tick();
         self.bus.via2.tick();
+        if self.cpu.at_instruction_boundary() {
+            let pc = self.cpu.pc;
+            let back = pc < self.idle.prev_pc;
+            self.idle.prev_pc = pc;
+            if back {
+                self.idle_probe(pc);
+            }
+        }
+    }
+
+    /// A backward jump landed on `pc` (instruction boundary): compare with or take the
+    /// idle snapshot.
+    #[inline(never)]
+    fn idle_probe(&mut self, pc: u16) {
+        let now = self.cpu.cycles;
+        if self.idle.active {
+            if pc == self.idle.pc {
+                let i = &self.idle;
+                let same = self.bus.log_clean()
+                    && self.mech.frozen()
+                    && self.bus.data == i.data
+                    && self.mech.idle_key() == i.mech
+                    && self.cpu.same_state(&i.cpu)
+                    && self.bus.via1.same_except_counters(&i.via1)
+                    && self.bus.via2.same_except_counters(&i.via2);
+                if same {
+                    self.idle.period = now - self.idle.since;
+                    self.idle.good_pc = Some(pc);
+                    self.idle_snapshot(pc);
+                } else if self.idle.good_pc == Some(pc) && self.mech.frozen() {
+                    self.idle_snapshot(pc);
+                } else {
+                    self.idle.active = false;
+                    self.bus.logging = false;
+                    self.idle.failed_pc = Some(pc);
+                }
+                return;
+            }
+            if now - self.idle.since <= MAX_PERIOD {
+                return;
+            }
+        }
+        if self.idle.failed_pc != Some(pc) && self.mech.frozen() {
+            self.idle.failed_pc = None;
+            self.idle_snapshot(pc);
+        }
+    }
+
+    fn idle_snapshot(&mut self, pc: u16) {
+        let i = &mut self.idle;
+        i.active = true;
+        i.pc = pc;
+        i.cpu = self.cpu;
+        i.via1 = self.bus.via1;
+        i.via2 = self.bus.via2;
+        i.data = self.bus.data;
+        i.mech = self.mech.idle_key();
+        i.since = self.cpu.cycles;
+        self.bus.log_start();
+    }
+
+    /// Jump over whole verified idle iterations, at most `budget` cycles and never
+    /// past the next VIA event. Returns the cycles skipped.
+    #[inline]
+    fn idle_skip(&mut self, budget: u64) -> u64 {
+        let l = std::mem::take(&mut self.idle.period);
+        if l == 0 {
+            return 0;
+        }
+        let quiet = self.bus.via1.quiet_ticks().min(self.bus.via2.quiet_ticks());
+        let n = budget.min(quiet) / l * l;
+        if n == 0 {
+            return 0;
+        }
+        self.cpu.cycles += n;
+        self.bus.via1.advance(n);
+        self.bus.via2.advance(n);
+        // The snapshot stays valid (same state), only its time moves.
+        self.idle.since += n;
+        self.idle.cpu.cycles += n;
+        n
     }
 
     /// Drive LED (VIA2 PB3).
@@ -258,6 +461,10 @@ pub struct Iec {
     pub drives: [Option<Box<Drive>>; 2],
     /// Drive cycles run so far (all drives tick in lockstep).
     ticks: u64,
+    /// C64 line state of the last catch-up (idle probes need constant inputs).
+    lines: u8,
+    /// Drive cycles jumped over by the idle fast-forward (statistics only).
+    pub idle_skipped: u64,
 }
 
 impl Iec {
@@ -272,6 +479,9 @@ impl Iec {
         self.ticks = self.ticks.max(t / DRIVE_CYCLE_UNITS);
         let slot = (device.clamp(8, 9) - 8) as usize;
         self.drives[slot] = drive.map(Box::new);
+        for d in self.drives.iter_mut().flatten() {
+            d.invalidate_idle();
+        }
     }
 
     /// Lines the drives pull low with the given ATN state (the ATN acknowledge logic is
@@ -302,6 +512,26 @@ impl Iec {
     #[inline(never)]
     fn run(&mut self, target: u64, c64: u8) {
         let atn = c64 & IEC_ATN != 0;
+        if c64 != self.lines {
+            // The inputs changed: an iteration in flight saw the old ones.
+            self.lines = c64;
+            for d in self.drives.iter_mut().flatten() {
+                d.invalidate_idle();
+            }
+        }
+        // Idle fast-forward only with one drive (two drives would see each other's
+        // outputs change inside a skipped stretch).
+        if let [Some(d), None] | [None, Some(d)] = &mut self.drives {
+            while self.ticks < target {
+                self.ticks += 1;
+                let lines = c64 | d.pulls(atn);
+                d.tick(lines);
+                let n = d.idle_skip(target - self.ticks);
+                self.ticks += n;
+                self.idle_skipped += n;
+            }
+            return;
+        }
         while self.ticks < target {
             self.ticks += 1;
             let lines = c64 | self.pulls(atn);

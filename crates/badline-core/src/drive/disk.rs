@@ -325,6 +325,35 @@ impl Mechanics {
         }
     }
 
+    /// Nothing moves: no disk change, head at rest, disk standing still with the motor
+    /// off, not writing. With constant VIA2 outputs [`Mechanics::tick`] is then a no-op.
+    #[inline]
+    pub fn frozen(&self) -> bool {
+        self.change_left == 0
+            && self.step_left == 0
+            && self.speed == 0
+            && self.speed_target == 0
+            && !self.writing
+    }
+
+    /// Head, disk and read-logic state for idle-loop comparison (only meaningful while
+    /// [`Mechanics::frozen`]).
+    #[inline]
+    pub fn idle_key(&self) -> (u8, u8, u8, u32, u16, u8, u8, u8, bool, bool) {
+        (
+            self.half_track,
+            self.phase,
+            self.target,
+            self.angle,
+            self.shift,
+            self.uf4,
+            self.ue7,
+            self.bitcnt,
+            self.sync,
+            self.byte_ready,
+        )
+    }
+
     /// Whether a disk change sequence is running.
     pub fn changing(&self) -> bool {
         self.change != Change::Idle

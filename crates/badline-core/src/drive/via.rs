@@ -13,7 +13,7 @@ pub const IRQ_CB1: u8 = 0x10;
 pub const IRQ_T2: u8 = 0x20;
 pub const IRQ_T1: u8 = 0x40;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Via {
     pub ora: u8,
     pub orb: u8,
@@ -65,6 +65,10 @@ pub struct Via {
     /// Pulse mode: return high after this tick.
     ca2_pulse: bool,
     cb2_pulse: bool,
+
+    /// Counts everything that is not a plain timer decrement (underflows, T2 flag, SR
+    /// shifts, CA1/CB1 edges): an idle-loop iteration must not see any.
+    events: u32,
 }
 
 impl Default for Via {
@@ -110,6 +114,7 @@ impl Via {
             cb2_hs: true,
             ca2_pulse: false,
             cb2_pulse: false,
+            events: 0,
         }
     }
 
@@ -196,6 +201,7 @@ impl Via {
             return;
         }
         self.ca1 = level;
+        self.events = self.events.wrapping_add(1);
         if level == (self.pcr & 1 != 0) {
             self.ifr |= IRQ_CA1;
             self.ira_latch = self.pa_pins();
@@ -212,6 +218,7 @@ impl Via {
             return;
         }
         self.cb1 = level;
+        self.events = self.events.wrapping_add(1);
         if level == (self.pcr & 0x10 != 0) {
             self.ifr |= IRQ_CB1;
             self.irb_latch = self.pb_pins();
@@ -392,6 +399,7 @@ impl Via {
 
     /// One shift-register clock (rising edge of the shift clock).
     fn sr_shift(&mut self) {
+        self.events = self.events.wrapping_add(1);
         let mode = (self.acr >> 2) & 7;
         if mode & 4 != 0 {
             // Shift out: MSB first, recirculating (CB2 shows the bit).
@@ -409,6 +417,90 @@ impl Via {
         }
     }
 
+    /// Same state as `other` except for the two timer counters (idle-loop detection).
+    pub fn same_except_counters(&self, other: &Via) -> bool {
+        let mut o = *other;
+        o.t1_counter = self.t1_counter;
+        o.t2_counter = self.t2_counter;
+        if !self.t1_armed && !o.t1_armed {
+            // Unarmed T1 just cycles through latch..0, $FFFF (reload).
+            o.t1_reload = self.t1_reload;
+        }
+        *self == o
+    }
+
+    /// How many ticks are plain counter decrements from now on (no underflow, flag,
+    /// reload, shift or handshake), i.e. how far [`Via::advance`] may jump. 0 when a
+    /// pipeline stage is pending.
+    pub fn quiet_ticks(&self) -> u64 {
+        let sr_busy = self.sr_count != 0 || (self.acr >> 2) & 7 == 4;
+        if self.t1_load
+            || (self.t1_reload && self.t1_armed)
+            || self.t2_load
+            || self.ca2_pulse
+            || self.cb2_pulse
+            || sr_busy
+            || self.t2_pulse_mode != (self.acr & 0x20 != 0)
+        {
+            return 0;
+        }
+        let mut n = if self.t1_armed {
+            self.t1_counter as u64
+        } else {
+            u64::MAX
+        };
+        if self.t2_pulse_mode {
+            if self.pb6_prev != (self.pb_pins() & 0x40 != 0) {
+                return 0;
+            }
+        } else if self.t2_armed {
+            n = n.min(self.t2_counter as u64);
+        }
+        n
+    }
+
+    /// `n` ticks at once; only valid for `n <= quiet_ticks()`.
+    pub fn advance(&mut self, n: u64) {
+        debug_assert!(n <= self.quiet_ticks());
+        if self.t1_armed {
+            self.t1_counter -= n as u16;
+        } else {
+            self.t1_free_run(n);
+        }
+        if !self.t2_pulse_mode {
+            self.t2_counter = self.t2_counter.wrapping_sub(n as u16);
+        }
+    }
+
+    /// `n` ticks of an unarmed T1: count down to 0, then $FFFF with the reload flag,
+    /// then the latch – a cycle of latch + 2 ticks.
+    fn t1_free_run(&mut self, mut n: u64) {
+        if !self.t1_reload {
+            let c = self.t1_counter as u64;
+            if n <= c {
+                self.t1_counter = (c - n) as u16;
+                return;
+            }
+            n -= c + 1;
+            self.t1_counter = 0xFFFF;
+            self.t1_reload = true;
+        }
+        if n == 0 {
+            return;
+        }
+        // Reload tick, then n − 1 ticks into the cycle starting at the latch.
+        n -= 1;
+        let latch = self.t1_latch as u64;
+        n %= latch + 2;
+        self.t1_reload = false;
+        if n <= latch {
+            self.t1_counter = (latch - n) as u16;
+        } else {
+            self.t1_counter = 0xFFFF;
+            self.t1_reload = true;
+        }
+    }
+
     /// Advance one φ2 cycle (after the CPU access of the cycle).
     #[inline]
     pub fn tick(&mut self) {
@@ -420,6 +512,10 @@ impl Via {
             self.t1_reload = false;
             self.t1_counter = self.t1_latch;
         } else if self.t1_counter == 0 {
+            // An unarmed underflow only reloads the counter (nothing else sees it).
+            if self.t1_armed {
+                self.events = self.events.wrapping_add(1);
+            }
             self.t1_counter = 0xFFFF;
             self.t1_reload = true;
             // Only an armed timeout (T1C-H written; free-running keeps it armed) flags
@@ -455,6 +551,7 @@ impl Via {
                     t2_low_underflow = true;
                 }
                 if self.t2_counter == 0 && self.t2_armed {
+                    self.events = self.events.wrapping_add(1);
                     self.ifr |= IRQ_T2;
                     self.t2_armed = false;
                 }
@@ -498,6 +595,44 @@ impl Via {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `advance(n)` equals n ticks in every quiet state (armed/unarmed T1, T2 armed or
+    /// wrapping, pulse mode), for many latch values, start phases and jump lengths.
+    #[test]
+    fn advance_matches_ticks() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut rnd = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for case in 0..3000 {
+            let mut v = Via::new();
+            v.acr = [0x00, 0x40, 0x80, 0xC0, 0x20][case % 5];
+            v.write(4, rnd(256) as u8);
+            v.write(5, rnd(3) as u8);
+            if rnd(2) == 0 {
+                v.write(8, rnd(256) as u8);
+                v.write(9, rnd(4) as u8);
+            }
+            for _ in 0..rnd(2000) {
+                v.tick();
+            }
+            let q = v.quiet_ticks();
+            if q == 0 {
+                continue;
+            }
+            let n = rnd(q.min(5000)) + 1;
+            let mut a = v;
+            a.advance(n);
+            let mut b = v;
+            for _ in 0..n {
+                b.tick();
+            }
+            assert_eq!(a, b, "case {case}: n {n} from {v:?}");
+        }
+    }
 
     #[test]
     fn t1_one_shot_flags_after_n_plus_1_5() {

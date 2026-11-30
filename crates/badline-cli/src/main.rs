@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use badline_core::PAL_CPU_HZ;
 use badline_core::c64::C64;
+use badline_core::drive::MechConfig;
 use badline_core::machine::BareMachine;
 use clap::{Parser, Subcommand};
 
@@ -144,6 +145,16 @@ enum Cmd {
         /// check for optimizations; timing then includes the hashing).
         #[arg(long)]
         hash: bool,
+        /// With --heavy: attach an idle true-drive 1541-II (no disk, ideal mechanics).
+        #[arg(long)]
+        drive: bool,
+        /// Active-load scenario: autoload this disk image on a true-drive 1541-II
+        /// (ideal mechanics) and time `--cycles` cycles from absolute cycle `--from`.
+        #[arg(long)]
+        disk: Option<PathBuf>,
+        /// Start of the timed window for --disk (cycles since power-on).
+        #[arg(long, default_value_t = 20_000_000)]
+        from: u64,
         #[arg(long)]
         roms: Option<PathBuf>,
     },
@@ -303,10 +314,15 @@ fn main() -> ExitCode {
             c64,
             heavy,
             hash,
+            drive,
+            disk,
+            from,
             roms,
         } => {
-            if heavy {
-                bench_heavy(cycles, hash, roms.as_deref())
+            if let Some(disk) = disk {
+                bench_disk(&disk, from, cycles, hash, roms.as_deref())
+            } else if heavy {
+                bench_heavy(cycles, hash, drive, roms.as_deref())
             } else if c64 {
                 bench_c64(cycles, roms.as_deref())
             } else {
@@ -561,9 +577,82 @@ fn sid(
 /// Heavy bench scenario PRG (source: `bench/heavy.asm`, own code).
 const HEAVY_PRG: &[u8] = include_bytes!("../bench/heavy.prg");
 
-fn bench_heavy(cycles: u64, hash: bool, roms_dir: Option<&std::path::Path>) -> Result<(), String> {
+/// FNV-1a accumulator for the bench bit-identity hashes.
+struct Fnv(u64);
+
+impl Fnv {
+    fn new() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+    fn add(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    /// RAM, CPU and (if attached) drive 8's RAM and CPU.
+    fn add_machine(&mut self, m: &mut C64) {
+        self.add(&m.bus.ram[..]);
+        let c = &m.cpu;
+        self.add(&[c.a, c.x, c.y, c.s, c.p]);
+        self.add(&c.pc.to_le_bytes());
+        self.add(&c.cycles.to_le_bytes());
+        m.sync_drives();
+        if let Some(d) = m.drive(8) {
+            self.add(&d.bus.ram[..]);
+            let c = &d.cpu;
+            self.add(&[c.a, c.x, c.y, c.s, c.p]);
+            self.add(&c.pc.to_le_bytes());
+            self.add(&c.cycles.to_le_bytes());
+        }
+    }
+}
+
+/// Run `cycles` in frame-sized chunks, collecting audio (and hashing audio + frames).
+/// Returns (seconds, samples, chunks with drive 8's motor on, chunks).
+fn bench_run(m: &mut C64, cycles: u64, h: Option<&mut Fnv>) -> (f64, usize, u32, u32) {
+    let t = Instant::now();
+    let mut left = cycles;
+    let mut samples = 0usize;
+    let (mut motor, mut chunks) = (0, 0);
+    let mut h = h;
+    while left > 0 {
+        let n = left.min(19_656);
+        m.run_cycles(n);
+        let audio = m.take_audio();
+        samples += audio.len();
+        if let Some(h) = h.as_deref_mut() {
+            for s in &audio {
+                h.add(&s.to_bits().to_le_bytes());
+            }
+            h.add(&m.bus.vic.last_frame[..]);
+        }
+        motor += m.drive(8).is_some_and(|d| d.motor()) as u32;
+        chunks += 1;
+        left -= n;
+    }
+    (t.elapsed().as_secs_f64(), samples, motor, chunks)
+}
+
+fn bench_heavy(
+    cycles: u64,
+    hash: bool,
+    drive: bool,
+    roms_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
     let roms = roms::load(&roms::resolve_dir(roms_dir))?;
+    let dos = if drive {
+        Some(roms::load_dos(
+            &roms::resolve_dir(roms_dir),
+            roms::DriveModel::by_name("ii")?,
+        )?)
+    } else {
+        None
+    };
     let mut m = Box::new(C64::new(roms));
+    if let Some(dos) = dos {
+        m.set_drive(8, Some(dos));
+        m.set_drive_config(8, MechConfig::ideal());
+    }
     if !m.run_until_ready(10_000_000) {
         return Err("no READY.".into());
     }
@@ -571,45 +660,74 @@ fn bench_heavy(cycles: u64, hash: bool, roms_dir: Option<&std::path::Path>) -> R
     m.type_text_buffered("RUN\n", 10_000_000);
     m.run_cycles(1_000_000);
     m.set_audio_rate(48_000);
-    let t = Instant::now();
-    let mut left = cycles;
-    let mut samples = 0usize;
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    let mut fnv = |bytes: &[u8]| {
-        for &b in bytes {
-            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
-        }
-    };
-    while left > 0 {
-        let n = left.min(19_656);
-        m.run_cycles(n);
-        let audio = m.take_audio();
-        samples += audio.len();
-        if hash {
-            for s in &audio {
-                fnv(&s.to_bits().to_le_bytes());
-            }
-            fnv(&m.bus.vic.last_frame[..]);
-        }
-        left -= n;
+    let mut h = hash.then(Fnv::new);
+    let (secs, samples, _, _) = bench_run(&mut m, cycles, h.as_mut());
+    if let Some(mut h) = h {
+        h.add_machine(&mut m);
+        println!("hash {:016x}", h.0);
     }
-    if hash {
-        fnv(&m.bus.ram[..]);
-        let c = &m.cpu;
-        fnv(&[c.a, c.x, c.y, c.s, c.p]);
-        fnv(&c.pc.to_le_bytes());
-        fnv(&c.cycles.to_le_bytes());
-        println!("hash {h:016x}");
+    if drive {
+        let total = m.drive(8).map_or(0, |d| d.cpu.cycles).max(1);
+        println!(
+            "drive idle fast-forward: {}%",
+            m.bus.iec.idle_skipped * 100 / total
+        );
     }
-    let secs = t.elapsed().as_secs_f64();
     println!(
-        "{cycles} cycles in {secs:.3} s = {:.1} MHz = {:.1}x PAL realtime (C64 heavy, {samples} samples)",
+        "{cycles} cycles in {secs:.3} s = {:.1} MHz = {:.1}x PAL realtime (C64 heavy{}, {samples} samples)",
         cycles as f64 / secs / 1e6,
-        cycles as f64 / secs / PAL_CPU_HZ
+        cycles as f64 / secs / PAL_CPU_HZ,
+        if drive { " + idle 1541" } else { "" }
     );
     if m.bus.peek(0x0426) == m.bus.ram[0x0426] && m.cpu.pc < 0x0801 {
         return Err("heavy PRG not running".into());
     }
+    Ok(())
+}
+
+/// Active-load scenario: autoload `image` on a true drive and time a window of
+/// `cycles` starting at absolute cycle `from` (same window as `xtask bench-vs-x64sc`).
+fn bench_disk(
+    image: &Path,
+    from: u64,
+    cycles: u64,
+    hash: bool,
+    roms_dir: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let dir = roms::resolve_dir(roms_dir);
+    let roms = roms::load(&dir)?;
+    let dos = roms::load_dos(&dir, roms::DriveModel::by_name("ii")?)?;
+    let img = std::fs::read(image).map_err(|e| format!("{}: {e}", image.display()))?;
+    let disk = badline_core::media::Disk::from_image(&img)?;
+    let mut m = Box::new(C64::new(roms));
+    m.set_drive(8, Some(dos));
+    m.set_drive_config(8, MechConfig::ideal());
+    if !m.run_until_ready(10_000_000) {
+        return Err("no READY.".into());
+    }
+    m.attach_disk(8, Some(disk));
+    m.autoload(8, from.max(100_000_000))?;
+    m.run_cycles(from.saturating_sub(m.cpu.cycles));
+    let start = m.cpu.cycles;
+    m.set_audio_rate(48_000);
+    let mut h = hash.then(Fnv::new);
+    let skipped = m.bus.iec.idle_skipped;
+    let (secs, samples, motor, chunks) = bench_run(&mut m, cycles, h.as_mut());
+    if let Some(mut h) = h {
+        h.add_machine(&mut m);
+        println!("hash {:016x}", h.0);
+    }
+    println!(
+        "drive idle fast-forward: {}% of the window",
+        (m.bus.iec.idle_skipped - skipped) * 100 / (cycles * 1_000_000 / 985_248).max(1)
+    );
+    println!(
+        "{cycles} cycles in {secs:.3} s = {:.1} MHz = {:.1}x PAL realtime (C64 + 1541 loading {}, from cycle {start}, {samples} samples, motor on {}%)",
+        cycles as f64 / secs / 1e6,
+        cycles as f64 / secs / PAL_CPU_HZ,
+        image.display(),
+        motor * 100 / chunks.max(1)
+    );
     Ok(())
 }
 
