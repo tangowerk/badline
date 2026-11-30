@@ -1,4 +1,5 @@
-//! `badline` – headless runner, benchmark and MCP server.
+//! `badline` – desktop emulator (no subcommand), headless runner, benchmark and MCP
+//! server.
 
 mod mcp;
 
@@ -18,11 +19,33 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "badline",
     version,
-    about = "badline – cycle-exact C64 emulator (headless tools)"
+    about = "badline – cycle-exact C64 emulator",
+    args_conflicts_with_subcommands = true
 )]
 struct Cli {
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
+    /// Without a subcommand: open the emulator window and autostart this file
+    /// (.prg, .d64/.g64/.scp/.p64, .sid).
+    file: Option<PathBuf>,
+    #[command(flatten)]
+    gui: GuiArgs,
+}
+
+/// Options of the emulator window (no subcommand).
+#[derive(clap::Args)]
+struct GuiArgs {
+    #[arg(long)]
+    roms: Option<PathBuf>,
+    /// Picture region: visible (384×272), full (504×312) or window (320×200).
+    #[arg(long, default_value = "visible")]
+    crop: String,
+    /// Show each frame as is instead of blending 50 Hz frames to the display rate.
+    #[arg(long)]
+    no_blend: bool,
+    /// Scale by whole numbers only.
+    #[arg(long)]
+    integer_scale: bool,
 }
 
 #[derive(Subcommand)]
@@ -239,9 +262,34 @@ enum RomsCmd {
     Fetch,
 }
 
+#[cfg(feature = "gui")]
+fn gui(file: Option<PathBuf>, args: GuiArgs) -> Result<(), String> {
+    badline_cli::gui::run(badline_cli::gui::Options {
+        file,
+        roms: args.roms,
+        crop: screenshot::Crop::by_name(&args.crop)?,
+        blend: !args.no_blend,
+        integer_scale: args.integer_scale,
+    })
+}
+
+#[cfg(not(feature = "gui"))]
+fn gui(_file: Option<PathBuf>, _args: GuiArgs) -> Result<(), String> {
+    Err("built without the `gui` feature – use a subcommand (see --help)".into())
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = match cli.cmd {
+    let Some(cmd) = cli.cmd else {
+        return match gui(cli.file, cli.gui) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    };
+    let result = match cmd {
         Cmd::Run {
             file,
             load,

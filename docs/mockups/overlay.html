@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>badline – Overlay v2 (dicht, Schriftvarianten)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=Pixelify+Sans:wght@400;600&family=Silkscreen&family=VT323&family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root { --blue:#352879; --lblue:#6c5eb5; --acc:#8f84e8; --green:#9ad284; --red:#ff3b30; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:#0d0d12; color:#ddd; font-family:Inter, system-ui, sans-serif; }
+  header { padding:20px 28px 4px; }
+  header h1 { margin:0 0 6px; font-size:20px; font-weight:600; }
+  header p { margin:0; color:#999; font-size:13px; max-width:1000px; line-height:1.5; }
+  .card { padding:18px 28px 30px; }
+  .card h2 { font-size:15px; margin:0 0 3px; font-weight:600; }
+  .card .desc { font-size:12.5px; color:#999; margin:0 0 10px; }
+
+  .stage { position:relative; width:1000px; height:708px; overflow:hidden; border-radius:8px; background:var(--lblue); }
+  .scr { position:absolute; left:10.4%; top:12.9%; width:83.3%; height:73.5%; background:var(--blue); }
+  .dim { position:absolute; inset:0; background:rgba(8,8,16,.35); }
+
+  /* ---------- overlay ---------- */
+  .ov { position:absolute; left:24px; right:24px; top:20px; bottom:40px; display:grid; grid-template-columns:168px 1fr 250px;
+        background:rgba(16,16,26,.86); backdrop-filter:blur(16px); border:1px solid rgba(255,255,255,.08);
+        border-radius:14px; color:#e6e6f0; box-shadow:0 24px 70px rgba(0,0,0,.55); overflow:hidden; font-size:12.5px; }
+  .nav { background:rgba(0,0,0,.25); padding:14px 8px; border-right:1px solid rgba(255,255,255,.06); display:flex; flex-direction:column; gap:2px; }
+  .logo { padding:2px 10px 14px; font-size:15px; color:#fff; letter-spacing:.5px; }
+  .logo small { display:block; font-size:9.5px; color:#99a; letter-spacing:0; margin-top:4px; font-family:Inter, sans-serif; }
+  .ni { padding:7px 10px; border-radius:7px; color:#aab; display:flex; justify-content:space-between; }
+  .ni.on { background:var(--lblue); color:#fff; }
+  .ni .kb { font-size:10px; opacity:.55; font-family:"JetBrains Mono", monospace; }
+  .ni.off { opacity:.35; }
+  .navsp { flex:1; }
+
+  .main { padding:14px 16px; overflow:hidden; display:flex; flex-direction:column; gap:12px; }
+  .h { font-size:11px; color:#fff; text-transform:uppercase; letter-spacing:1px; margin-bottom:6px; display:flex; justify-content:space-between; align-items:baseline; }
+  .h span { color:#889; font-size:10.5px; text-transform:none; letter-spacing:0; font-family:Inter, sans-serif; }
+  .drives { display:grid; grid-template-columns:1.15fr 1fr; gap:10px; }
+  .dc { background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.07); border-radius:10px; padding:10px; }
+  .dc .t { display:flex; align-items:center; gap:8px; margin-bottom:8px; }
+  .dc .t b { font-size:12.5px; color:#fff; white-space:nowrap; }
+  .led { width:9px; height:9px; border-radius:50%; background:var(--red); box-shadow:0 0 7px var(--red); display:inline-block; }
+  .led.dim2 { background:#4a2020; box-shadow:none; }
+  .pill { font-size:10px; padding:1px 7px; border-radius:99px; background:rgba(143,132,232,.2); color:#c9c3ff; }
+  .pill.w { background:rgba(255,180,60,.18); color:#ffcf7a; }
+  .kv { display:grid; grid-template-columns:auto 1fr auto 1fr; gap:3px 10px; font-size:11.5px; }
+  .kv i { font-style:normal; color:#889; }
+  .kv em { white-space:nowrap; font-style:normal; font-family:"JetBrains Mono", monospace; font-size:11px; color:#e6e6f0; }
+  .img { font-family:"JetBrains Mono", monospace; font-size:11px; background:rgba(0,0,0,.25); padding:5px 7px; border-radius:6px; margin:8px 0; color:#dde; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .btns { display:flex; gap:6px; flex-wrap:wrap; }
+  .btn { padding:4px 9px; font-size:11.5px; border-radius:6px; background:rgba(255,255,255,.07); border:1px solid rgba(255,255,255,.09); }
+  .btn.pri { background:var(--lblue); border-color:var(--acc); color:#fff; }
+  .seg { display:inline-flex; background:rgba(0,0,0,.3); border-radius:6px; padding:2px; }
+  .seg span { padding:2px 8px; border-radius:5px; font-size:11px; color:#aab; }
+  .seg span.on { background:var(--lblue); color:#fff; }
+
+  table { width:100%; border-collapse:collapse; font-size:11.5px; }
+  th { text-align:left; font-weight:500; color:#889; font-size:10.5px; padding:4px 6px; border-bottom:1px solid rgba(255,255,255,.08); }
+  td { padding:4px 6px; border-bottom:1px solid rgba(255,255,255,.04); }
+  td.m { font-family:"JetBrains Mono", monospace; font-size:11px; color:#bbc; }
+  tr.hl td { background:rgba(108,94,181,.22); }
+  .tag { font-size:9.5px; padding:0 5px; border-radius:4px; background:rgba(255,255,255,.08); color:#ccd; font-family:"JetBrains Mono", monospace; }
+
+  .side { border-left:1px solid rgba(255,255,255,.06); padding:14px 14px; display:flex; flex-direction:column; gap:12px; background:rgba(0,0,0,.12); }
+  .stat { display:grid; grid-template-columns:1fr auto; gap:3px 8px; font-size:11.5px; }
+  .stat i { font-style:normal; color:#889; }
+  .stat em { font-style:normal; font-family:"JetBrains Mono", monospace; font-size:11px; text-align:right; }
+  .bar { height:6px; border-radius:3px; background:rgba(255,255,255,.08); overflow:hidden; margin-top:3px; }
+  .bar > div { height:100%; background:linear-gradient(90deg,var(--lblue),var(--acc)); }
+  .spark { height:34px; display:flex; align-items:flex-end; gap:2px; }
+  .spark div { flex:1; background:rgba(143,132,232,.55); border-radius:1px; }
+  .ports { display:grid; grid-template-columns:auto 1fr; gap:4px 8px; font-size:11.5px; }
+  .ports i { font-style:normal; color:#889; }
+
+  .status { position:absolute; left:0; right:0; bottom:0; height:26px; display:flex; align-items:center; gap:18px; padding:0 12px;
+            background:rgba(10,10,18,.66); backdrop-filter:blur(8px); color:#c8c8d8; font-size:11.5px; }
+  .status .sp { flex:1; }
+  .status .led { width:8px; height:8px; margin-right:5px; vertical-align:-0.5px; }
+
+  /* ---------- font variants (headline/label font) ---------- */
+  .fA .logo, .fA .h, .fA .ni, .fA .dc .t b, .fA .status { font-family:"Press Start 2P", monospace; }
+  .fA .logo { font-size:12px; } .fA .h { font-size:9px; } .fA .ni { font-size:9px; padding:9px 10px; } .fA .dc .t b { font-size:9px; } .fA .status { font-size:8.5px; }
+  .fB .logo, .fB .h, .fB .ni, .fB .dc .t b, .fB .status, .fB .btn, .fB .seg span { font-family:"Pixelify Sans", sans-serif; }
+  .fB .logo { font-size:18px; } .fB .ni { font-size:14px; } .fB .h { font-size:12.5px; } .fB .dc .t b { font-size:14px; } .fB .status { font-size:13px; } .fB .btn { font-size:13px; }
+  .fC .logo, .fC .h, .fC .ni, .fC .dc .t b, .fC .status { font-family:"Silkscreen", monospace; }
+  .fC .logo { font-size:16px; } .fC .ni { font-size:12px; } .fC .h { font-size:11px; } .fC .dc .t b { font-size:12px; } .fC .status { font-size:11px; }
+  .fD .ov, .fD .status { font-family:"VT323", monospace; font-size:16px; }
+  .fD .ov * { font-family:"VT323", monospace !important; }
+  .fD .kv, .fD table, .fD .stat, .fD .ports, .fD .btn, .fD .img, .fD .seg span { font-size:15px !important; }
+  .fD th, .fD .tag, .fD .pill, .fD .logo small, .fD .h span, .fD .ni .kb { font-size:13px !important; }
+  .fD .h { font-size:15px; } .fD .ni { font-size:17px; } .fD .logo { font-size:22px; } .fD .status { font-size:15px; }
+  .fE .logo, .fE .h, .fE .ni, .fE .dc .t b, .fE .status { font-family:"JetBrains Mono", monospace; font-weight:600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>badline – Overlay v2: Stil A, dichtes Layout, Schriftvarianten</h1>
+  <p>Großes Overlay (F12) über dem abgedunkelten Bild: links Navigation (mit Platz für spätere Bereiche), in der Mitte der aktive Bereich (hier „Laufwerke &amp; Medien“), rechts eine feste Spalte mit Live-Status. Die Varianten unterscheiden sich nur in der Schrift für Überschriften, Navigation und Statuszeile; Werte und Tabellen bleiben in einer gut lesbaren Mono-/Systemschrift. Alle Schriften stehen unter der SIL Open Font License.</p>
+</header>
+<div id="cards"></div>
+
+<template id="tpl">
+<div class="card">
+  <h2></h2><p class="desc"></p>
+  <div class="stage">
+    <div class="scr"></div><div class="dim"></div>
+    <div class="ov">
+      <div class="nav">
+        <div class="logo">BADLINE<small>C64 · PAL 6569R3 · 6581</small></div>
+        <div class="ni"><span>Medien</span><span class="kb">⌃O</span></div>
+        <div class="ni on"><span>Laufwerke</span><span class="kb">8 · 9</span></div>
+        <div class="ni"><span>Maschine</span><span class="kb"></span></div>
+        <div class="ni"><span>Eingabe</span><span class="kb"></span></div>
+        <div class="ni"><span>Video</span><span class="kb"></span></div>
+        <div class="ni"><span>Audio</span><span class="kb"></span></div>
+        <div class="ni off"><span>Savestates</span><span class="kb">P2b</span></div>
+        <div class="ni off"><span>Debugger</span><span class="kb">später</span></div>
+        <div class="ni off"><span>Archive</span><span class="kb">P4</span></div>
+        <div class="navsp"></div>
+        <div class="ni"><span>Hilfe / Tasten</span><span class="kb">F1?</span></div>
+      </div>
+
+      <div class="main">
+        <div>
+          <div class="h">Laufwerke <span>Echte 1541 emuliert · Mechanik realistisch</span></div>
+          <div class="drives">
+            <div class="dc">
+              <div class="t"><span class="led"></span><b>#8 · 1541-II</b><span class="pill">echt</span><span class="pill w">geändert</span></div>
+              <div class="img">LAST NINJA 3 – side 1.d64</div>
+              <div class="kv">
+                <i>Spur</i><em>18.0</em><i>Motor</i><em>an · 300.1 U/min</em>
+                <i>Sektor</i><em>~7</em><i>LED</i><em>83 %</em>
+                <i>Modus</i><em>lesen</em><i>Schutz</i><em>aus</em>
+                <i>DOS</i><em>CBM DOS V2.6</em><i>Format</i><em>D64 · 35 Sp.</em>
+              </div>
+              <div class="btns" style="margin-top:8px"><span class="btn pri">Wechseln…</span><span class="btn">Speichern</span><span class="btn">Auswerfen</span><span class="btn">Schutz</span></div>
+            </div>
+            <div class="dc">
+              <div class="t"><span class="led dim2"></span><b>#9 · virtuell</b><span class="pill">vdrive</span></div>
+              <div class="img">~/c64/projekte/ (Host-Ordner)</div>
+              <div class="kv">
+                <i>Status</i><em>00, OK,00,00</em><i>Traps</i><em>an</em>
+                <i>Dateien</i><em>23</em><i>Frei</i><em>—</em>
+                <i>Kanäle</i><em>0 offen</em><i>Typ</i><em>Host</em>
+              </div>
+              <div style="margin-top:8px; display:flex; gap:8px; align-items:center"><span class="seg"><span>aus</span><span>1541</span><span class="on">virtuell</span></span></div>
+              <div class="btns" style="margin-top:8px"><span class="btn">Ordner…</span><span class="btn">Image…</span><span class="btn">Auswerfen</span></div>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <div class="h">Inhalt #8 <span>LOAD"…",8,1 per Doppelklick · 664 Blöcke frei</span></div>
+          <table>
+            <tr><th style="width:46px">Blöcke</th><th>Name</th><th style="width:44px">Typ</th><th style="width:70px">Spur/Sek.</th><th></th></tr>
+            <tr class="hl"><td class="m">1</td><td class="m">"LAST NINJA 3"</td><td class="m">PRG</td><td class="m">17/00</td><td><span class="tag">Start</span></td></tr>
+            <tr><td class="m">165</td><td class="m">"NINJA3.MAIN"</td><td class="m">PRG</td><td class="m">17/01</td><td></td></tr>
+            <tr><td class="m">40</td><td class="m">"LEVEL1"</td><td class="m">SEQ</td><td class="m">19/04</td><td></td></tr>
+            <tr><td class="m">12</td><td class="m">"HISCORE"</td><td class="m">USR</td><td class="m">22/10</td><td><span class="tag">geändert</span></td></tr>
+          </table>
+        </div>
+
+        <div>
+          <div class="h">Zuletzt verwendet <span>Ziehen &amp; Ablegen überall möglich</span></div>
+          <table>
+            <tr><th>Datei</th><th style="width:44px">Art</th><th style="width:80px">Ordner</th><th style="width:70px">Zuletzt</th></tr>
+            <tr><td>Last Ninja 3 – side 1</td><td class="m">D64</td><td class="m">games/</td><td class="m">heute</td></tr>
+            <tr><td>Edge of Disgrace</td><td class="m">G64</td><td class="m">demos/</td><td class="m">gestern</td></tr>
+            <tr><td>Commando</td><td class="m">SID</td><td class="m">hvsc/</td><td class="m">28.11.</td></tr>
+          </table>
+        </div>
+      </div>
+
+      <div class="side">
+        <div>
+          <div class="h">Leistung</div>
+          <div class="stat"><i>Geschwindigkeit</i><em>100 %</em><i>Bild</i><em>50.12 Hz → 60 Hz</em><i>Blending</i><em>an</em><i>CPU-Last</i><em>31 %</em></div>
+          <div class="spark"><div style="height:60%"></div><div style="height:62%"></div><div style="height:58%"></div><div style="height:65%"></div><div style="height:61%"></div><div style="height:70%"></div><div style="height:59%"></div><div style="height:63%"></div><div style="height:60%"></div><div style="height:64%"></div><div style="height:58%"></div><div style="height:62%"></div><div style="height:61%"></div><div style="height:66%"></div><div style="height:60%"></div><div style="height:59%"></div></div>
+        </div>
+        <div>
+          <div class="h">Audio</div>
+          <div class="stat"><i>Latenz</i><em>20 ms</em><i>Rate</i><em>48 000 Hz +0.12 %</em><i>Puffer</i><em>19.6 ms</em></div>
+          <div class="bar"><div style="width:62%"></div></div>
+          <div class="stat" style="margin-top:6px"><i>Unterläufe</i><em>0</em></div>
+        </div>
+        <div>
+          <div class="h">Eingabe</div>
+          <div class="ports"><i>Port 1</i><span>—</span><i>Port 2</i><span>Pad 1 (8BitDo)</span><i>Tastatur</i><span>PC DE (symbolisch)</span><i>Ziffernblock</i><span>aus</span></div>
+          <div class="btns" style="margin-top:8px"><span class="btn">Ports tauschen F9</span></div>
+        </div>
+        <div>
+          <div class="h">Maschine</div>
+          <div class="btns"><span class="btn">Reset</span><span class="btn">Hard-Reset</span><span class="btn">Warp F10</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="status"><span><span class="led"></span>8: T18.0</span><span>9: vdrive</span><span class="sp"></span><span>P2: Pad 1</span><span>DE</span><span>100 %</span><span>50 fps</span></div>
+  </div>
+</div>
+</template>
+
+<script>
+const v = [
+  ["fA","1 · Press Start 2P","Kräftige 8×8-Pixelschrift im Stil der Heimcomputer-Ära – am nächsten am C64-Gefühl, aber nur in kleinen Dosen gut lesbar (Überschriften, Navigation, Statuszeile)."],
+  ["fB","2 · Pixelify Sans","Moderne Pixelschrift mit normaler Laufweite – C64-Anmutung, deutlich besser lesbar, auch für Knöpfe."],
+  ["fC","3 · Silkscreen","Kleine, kantige Pixel-Versalien – dezent retro, sehr kompakt."],
+  ["fD","4 · VT323 überall","Durchgehend Terminal-Pixelschrift, auch für Werte und Tabellen – maximal retro, dichter Terminal-Look."],
+  ["fE","5 · Referenz: ohne Pixelschrift","Stil A wie bisher mit Mono-Überschriften – zum Vergleich."],
+];
+const c = document.getElementById("cards"), t = document.getElementById("tpl");
+for (const [cls,title,desc] of v) { const n=t.content.cloneNode(true); n.querySelector(".card").classList.add(cls); n.querySelector("h2").textContent=title; n.querySelector(".desc").textContent=desc; c.appendChild(n); }
+</script>
+</body>
+</html>
