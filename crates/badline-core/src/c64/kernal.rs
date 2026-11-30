@@ -149,7 +149,12 @@ impl C64 {
     /// Type `LOAD"*",<device>,1`, wait for the load to finish (a `READY.` below the
     /// LOAD line) and type `RUN`. Returns the KERNAL status line on failure.
     pub fn autoload(&mut self, device: u8, max_cycles: u64) -> Result<(), String> {
-        let cmd = format!("LOAD\"*\",{device},1");
+        self.autoload_file(device, "*", max_cycles)
+    }
+
+    /// Like [`C64::autoload`], but loads the file `name` (ASCII, typed as is).
+    pub fn autoload_file(&mut self, device: u8, name: &str, max_cycles: u64) -> Result<(), String> {
+        let cmd = format!("LOAD\"{name}\",{device},1");
         if !self.type_text_buffered(&format!("{cmd}\n"), 2_000_000) {
             return Err("keyboard buffer not consumed (LOAD)".into());
         }

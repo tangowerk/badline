@@ -70,7 +70,7 @@ enum Cmd {
         /// Sample rate for --wav.
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
-        /// Disk image (.d64/.g64/.scp) to insert; attaches a true-drive 1541. A
+        /// Disk image (.d64/.g64/.scp/.p64) to insert; attaches a true-drive 1541. A
         /// directory attaches a virtual drive on it (PRG/SEQ/USR files, writes go back).
         #[arg(long)]
         disk: Option<PathBuf>,
@@ -94,7 +94,7 @@ enum Cmd {
         #[arg(long)]
         write_protect: bool,
         /// After the run, save the disk (with everything written to it) to this new
-        /// file; .d64 if every sector decodes cleanly, .g64 always works, .scp keeps
+        /// file; .d64 if every sector decodes cleanly, .g64 always works, .scp/.p64 keep
         /// the exact flux.
         #[arg(long)]
         save_disk: Option<PathBuf>,
@@ -192,6 +192,9 @@ enum Cmd {
         /// Write each test's final RAM image to `<diff-dir>/<id>.ram`.
         #[arg(long)]
         dump_ram: bool,
+        /// DOS ROM of the true drive in drive tests: ii (1541-II, default) or original.
+        #[arg(long, default_value = "ii")]
+        dos: String,
         /// Print the screen of failing tests.
         #[arg(short, long)]
         verbose: bool,
@@ -357,6 +360,7 @@ fn main() -> ExitCode {
             diff_dir,
             unsupported,
             dump_ram,
+            dos,
             verbose,
             jobs,
             roms,
@@ -368,6 +372,7 @@ fn main() -> ExitCode {
             diff_dir,
             unsupported,
             dump_ram,
+            dos,
             verbose,
             jobs,
             roms,
@@ -842,6 +847,7 @@ struct TestprogsArgs {
     diff_dir: PathBuf,
     unsupported: bool,
     dump_ram: bool,
+    dos: String,
     verbose: bool,
     jobs: Option<usize>,
     roms: Option<PathBuf>,
@@ -874,7 +880,11 @@ fn testprogs_cmd(a: &TestprogsArgs) -> Result<(), String> {
     let runnable: Vec<tp::Entry> = runnable.into_iter().cloned().collect();
     let mut baseline = tp::Baseline::load(&a.baseline)?;
     let rom_dir = roms::resolve_dir(a.roms.as_deref());
-    let dos = roms::load_dos(&rom_dir, roms::DriveModel::Ii).ok();
+    let model = roms::DriveModel::by_name(&a.dos)?;
+    if a.update_baseline && model != roms::DriveModel::Ii {
+        return Err("--update-baseline only with the default DOS ROM (ii)".into());
+    }
+    let dos = roms::load_dos(&rom_dir, model).ok();
     let booted = tp::boot(roms::load(&rom_dir)?, dos)?;
     let workers = a
         .jobs

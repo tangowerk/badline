@@ -19,6 +19,7 @@ SID/env_test/env_test_ra_0100.prg | vice-fails | exit code $FF
 SID/noisewriteback/noise_writeback_test2-old.prg+sid-old | vice-fails | exit code $FF
 SID/osc_topbit/osc_topbit_test_triangle_old.prg+sid-old | vice-fails | exit code $FF
 SID/resid-test/envdelay.prg | vice-fails | exit code $FF
+SID/resid-test/envsample.prg@envsample.d64 | vice-fails | exit code $FF (93/24576 decay samples one step low – env phase, M6)
 SID/resid-test/oscsample1-6581.prg+sid-old | vice-fails | exit code $FF
 SID/waveforms/waveforms-40-6581.prg+sid-old | vice-fails | exit code $FF
 SID/wb_testsuite/noise_writeback_check_8_to_9_old.prg+sid-old | vice-fails | exit code $FF
