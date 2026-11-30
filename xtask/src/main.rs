@@ -31,6 +31,7 @@ const TESTPROGS_SCOPE: &[&str] = &[
     "C64/",
     "SID/",
     "drive/",
+    "vdrive/",
 ];
 
 fn root() -> PathBuf {
@@ -183,7 +184,7 @@ fn fetch_testprogs(dir: &Path) -> Result<(), String> {
             || !TESTPROGS_SCOPE.iter().any(|s| rel.starts_with(s))
             || rel.starts_with("C64/carts")
             || other_mount
-            || (!images.is_empty() && !rel.starts_with("drive/"))
+            || (!images.is_empty() && !rel.starts_with("drive/") && !rel.starts_with("vdrive/"))
         {
             continue;
         }

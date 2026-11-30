@@ -459,6 +459,9 @@ fn c64(
             );
         }
         v.traps = !disk.no_traps;
+        // M-R of the ROM area (drive detection) reads the real DOS ROM if available.
+        v.dos
+            .set_rom(roms::load_dos(&dir, roms::DriveModel::Ii).ok());
         m.set_vdrive(device, Some(v));
     } else if disk.disk.is_some() || disk.drive.is_some() {
         let model = roms::DriveModel::by_name(&disk.dos)?;

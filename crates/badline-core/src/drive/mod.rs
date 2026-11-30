@@ -43,6 +43,12 @@ pub const IEC_DATA: u8 = 0x04;
 #[derive(Clone)]
 pub struct DosRom(pub Box<[u8; DOS_ROM_SIZE]>);
 
+impl std::fmt::Debug for DosRom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DosRom(16 KiB)")
+    }
+}
+
 impl DosRom {
     /// A 16 KiB image (1541-II 251968-03) or the two 8 KiB halves of the original
     /// 1541 (325302-01 at $C000 + 901229-0x at $E000) concatenated.

@@ -3,7 +3,7 @@
 //! Behaviour from the 1541 user's guide / "Inside Commodore DOS" (verify details
 //! against x64sc's vdrive or a real 1541 where programs depend on them).
 
-use super::fs::{self, Code, Image, PRG, REL, SEQ, USR};
+use super::fs::{self, Code, Image, PRG, REL, Rel, SEQ, USR};
 use super::host::HostDir;
 
 /// What the drive holds.
@@ -187,6 +187,21 @@ impl Storage {
         }
     }
 
+    fn image_mut(&mut self) -> Result<(&mut Image, &mut bool), Code> {
+        match self {
+            Storage::Empty => Err(74),
+            Storage::Host(_) => Err(74),
+            Storage::Image { img, dirty, .. } => Ok((img, dirty)),
+        }
+    }
+
+    fn image(&self) -> Result<&Image, Code> {
+        match self {
+            Storage::Image { img, .. } => Ok(img),
+            _ => Err(74),
+        }
+    }
+
     /// Directory header: name (16) and ID + DOS type (5), $A0 padded.
     fn header(&self) -> ([u8; 16], [u8; 5]) {
         let mut name = [0xA0; 16];
@@ -269,6 +284,35 @@ fn parse_spec(raw: &[u8]) -> Spec {
     spec
 }
 
+/// The record length of `name,L…,<len>`: the byte right after the comma that ends the
+/// `L` parameter (the 1541 takes only the first character of a parameter, so
+/// `name,Lxyz,<len>` works too); `None` if there is no such comma.
+fn rel_length(raw: &[u8]) -> Option<u8> {
+    let mut i = raw.iter().position(|&c| c == b',')?;
+    loop {
+        if raw.get(i + 1) == Some(&b'L') {
+            let j = i + 2 + raw[i + 2..].iter().position(|&c| c == b',')?;
+            return raw.get(j + 1).copied();
+        }
+        i += 1 + raw[i + 1..].iter().position(|&c| c == b',')?;
+    }
+}
+
+/// Decimal parameters of a block command: `[:]ch drive t s`, separated by spaces,
+/// commas, colons or cursor-right.
+fn block_args(args: &[u8]) -> Vec<u16> {
+    args.split(|&c| matches!(c, b' ' | b',' | b':' | 0x1D))
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            p.iter()
+                .take_while(|c| c.is_ascii_digit())
+                .fold(0u16, |n, &c| {
+                    n.wrapping_mul(10).wrapping_add((c - b'0') as u16)
+                })
+        })
+        .collect()
+}
+
 fn has_wildcards(name: &[u8]) -> bool {
     name.iter().any(|&c| c == b'*' || c == b'?')
 }
@@ -316,7 +360,29 @@ enum Chan {
         data: Vec<u8>,
         replace: bool,
     },
+    /// Direct-access buffer `buf` (drive RAM $0300 + buf·$100).
+    Direct {
+        buf: u8,
+        /// Byte pointer and last readable byte (EOI there, then the pointer wraps to 1).
+        ptr: u8,
+        lim: u8,
+        /// The buffer number, sent as the first byte after OPEN.
+        first: Option<u8>,
+    },
+    /// Relative file: record/byte pointer and the bytes of a record being written.
+    Rel {
+        rel: Box<Rel>,
+        rec: usize,
+        pos: usize,
+        wbuf: Vec<u8>,
+    },
 }
+
+/// Direct-access buffers the DOS hands out for `#` (highest free first; buffer 4 holds
+/// the BAM on a 1541 – verify).
+const DIRECT_BUFFERS: u8 = 4;
+/// Drive RAM size (mirrored up to $17FF).
+const RAM_SIZE: usize = 0x800;
 
 /// What the current LISTEN secondary address is collecting.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -339,6 +405,17 @@ pub struct Dos {
     status_pos: usize,
     listen: Listen,
     name: Vec<u8>,
+    /// DOS ROM for M-R reads of $C000-$FFFF (zeros without one).
+    rom: Option<std::sync::Arc<crate::drive::DosRom>>,
+    /// Drive RAM: direct-access buffers live at $0300-$07FF; M-W writes, M-R reads it.
+    /// The DOS variables themselves are not modelled (only the bus addresses $77/$78).
+    ram: Box<[u8; RAM_SIZE]>,
+    /// Pending M-R reply (bytes + CR), sent on channel 15 before the status message.
+    mem_reply: Vec<u8>,
+    device: u8,
+    /// No disk access since reset: the DOS has no BAM/ID in memory yet, B-A/B-F fail
+    /// with 29 DISK ID MISMATCH (true-drive 1541).
+    fresh: bool,
 }
 
 impl Default for Dos {
@@ -351,6 +428,11 @@ impl Default for Dos {
             status_pos: 0,
             listen: Listen::None,
             name: Vec::new(),
+            rom: None,
+            ram: Box::new([0; RAM_SIZE]),
+            mem_reply: Vec::new(),
+            device: 8,
+            fresh: true,
         };
         d.reset();
         d
@@ -363,7 +445,37 @@ impl Dos {
         self.chans = Default::default();
         self.cmd.clear();
         self.listen = Listen::None;
+        self.mem_reply.clear();
+        self.fresh = true;
+        self.ram.fill(0);
+        self.set_device(self.device);
         self.set_status(73, 0, 0);
+    }
+
+    /// Device number (the DOS keeps its LISTEN/TALK addresses at $77/$78).
+    pub fn set_device(&mut self, device: u8) {
+        self.device = device;
+        self.ram[0x77] = 0x20 + (device & 0x1F);
+        self.ram[0x78] = 0x40 + (device & 0x1F);
+    }
+
+    fn mem_read(&self, addr: u16) -> u8 {
+        match addr {
+            0x0000..=0x17FF => self.ram[addr as usize % RAM_SIZE],
+            0xC000..=0xFFFF => self.rom.as_ref().map_or(0, |r| r.0[addr as usize - 0xC000]),
+            // VIAs and unmapped space: not modelled, open bus reads the high byte.
+            _ => (addr >> 8) as u8,
+        }
+    }
+
+    fn buffer(&mut self, buf: u8) -> &mut [u8] {
+        let o = 0x300 + 0x100 * buf as usize;
+        &mut self.ram[o..o + 0x100]
+    }
+
+    /// The DOS ROM image M-R reads from (`None`: ROM area reads as zeros).
+    pub fn set_rom(&mut self, rom: Option<crate::drive::DosRom>) {
+        self.rom = rom.map(std::sync::Arc::new);
     }
 
     pub fn set_status(&mut self, code: Code, a: u8, b: u8) {
@@ -398,16 +510,27 @@ impl Dos {
         }
     }
 
-    /// A data byte from the bus while listening.
-    pub fn listen_byte(&mut self, b: u8) {
+    /// A data byte from the bus while listening (`eoi`: the talker flagged it as the
+    /// last one – ends a REL record).
+    pub fn listen_byte(&mut self, b: u8, eoi: bool) {
         match self.listen {
             Listen::Name(_) => self.name.push(b),
             Listen::Data(15) => self.cmd.push(b),
-            Listen::Data(sa) => {
-                if let Chan::Write { data, .. } = &mut self.chans[sa as usize] {
-                    data.push(b);
+            Listen::Data(sa) => match &mut self.chans[sa as usize] {
+                Chan::Write { data, .. } => data.push(b),
+                Chan::Direct { buf, ptr, .. } => {
+                    let (buf, p) = (*buf, *ptr);
+                    *ptr = p.wrapping_add(1);
+                    self.buffer(buf)[p as usize] = b;
                 }
-            }
+                Chan::Rel { wbuf, .. } => {
+                    wbuf.push(b);
+                    if eoi {
+                        self.rel_flush(sa);
+                    }
+                }
+                _ => {}
+            },
             Listen::None => {}
         }
     }
@@ -425,6 +548,7 @@ impl Dos {
                     self.command(&cmd);
                 }
             }
+            Listen::Data(sa) => self.rel_flush(sa),
             _ => {}
         }
     }
@@ -432,6 +556,9 @@ impl Dos {
     /// The next byte a TALK on `sa` would send, and whether it is the last one.
     pub fn talk_peek(&self, sa: u8) -> Option<(u8, bool)> {
         if sa == 15 {
+            if let Some(&b) = self.mem_reply.first() {
+                return Some((b, self.mem_reply.len() == 1));
+            }
             let b = *self.status.get(self.status_pos)?;
             return Some((b, self.status_pos + 1 == self.status.len()));
         }
@@ -440,6 +567,27 @@ impl Dos {
                 let b = *data.get(*pos)?;
                 Some((b, pos + 1 == data.len()))
             }
+            Chan::Direct {
+                buf,
+                ptr,
+                lim,
+                first,
+            } => Some(match first {
+                Some(n) => (*n, false),
+                None => (
+                    self.ram[0x300 + 0x100 * *buf as usize + *ptr as usize],
+                    ptr == lim,
+                ),
+            }),
+            Chan::Rel { rel, rec, pos, .. } => {
+                if *rec >= rel.records() {
+                    return Some((0x0D, true));
+                }
+                let r = rel.record(*rec);
+                // EOI on the last non-zero byte of the record.
+                let end = r.iter().rposition(|&c| c != 0).unwrap_or(0);
+                Some((r[*pos], *pos >= end))
+            }
             _ => None,
         }
     }
@@ -447,14 +595,87 @@ impl Dos {
     /// The byte from [`Dos::talk_peek`] was acknowledged by the listener.
     pub fn talk_consume(&mut self, sa: u8) {
         if sa == 15 {
+            if !self.mem_reply.is_empty() {
+                self.mem_reply.remove(0);
+                return;
+            }
             self.status_pos += 1;
             if self.status_pos >= self.status.len() {
                 self.set_error(0);
             }
             return;
         }
-        if let Chan::Read { pos, .. } = &mut self.chans[sa as usize] {
-            *pos += 1;
+        let Some((_, last)) = self.talk_peek(sa) else {
+            return;
+        };
+        match &mut self.chans[sa as usize] {
+            Chan::Read { pos, .. } => *pos += 1,
+            Chan::Direct {
+                ptr, lim, first, ..
+            } => {
+                if first.take().is_none() {
+                    *ptr = if *ptr == *lim { 1 } else { ptr.wrapping_add(1) };
+                }
+            }
+            Chan::Rel { rel, rec, pos, .. } => {
+                if *rec >= rel.records() {
+                    self.set_error(50);
+                } else if last {
+                    *rec += 1;
+                    *pos = 0;
+                } else {
+                    *pos += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Finish the REL record being written on channel `sa` (EOI or UNLISTEN): the
+    /// bytes go to the record from the byte pointer on, the rest of the record is
+    /// zero-filled, the file grows if the record did not exist, the pointer moves on.
+    fn rel_flush(&mut self, sa: u8) {
+        let Chan::Rel {
+            rel,
+            rec,
+            pos,
+            wbuf,
+        } = &mut self.chans[sa as usize]
+        else {
+            return;
+        };
+        if wbuf.is_empty() {
+            return;
+        }
+        let data = std::mem::take(wbuf);
+        let mut err = None;
+        if let Err(e) = rel.expand(*rec + 1) {
+            self.set_error(e);
+            return;
+        }
+        let r = rel.record_mut(*rec);
+        let room = r.len() - *pos;
+        if data.len() > room {
+            err = Some(51);
+        }
+        let n = data.len().min(room);
+        r[*pos..*pos + n].copy_from_slice(&data[..n]);
+        r[*pos + n..].fill(0);
+        *rec += 1;
+        *pos = 0;
+        let mut rel2 = std::mem::replace(rel, Box::new(Rel::empty()));
+        let stored = self.storage.image_mut().and_then(|(img, dirty)| {
+            *dirty = true;
+            img.rel_store(&mut rel2)
+        });
+        if let Chan::Rel { rel, .. } = &mut self.chans[sa as usize] {
+            *rel = rel2;
+        }
+        if let Err(e) = stored {
+            err = Some(e);
+        }
+        if let Some(e) = err {
+            self.set_error(e);
         }
     }
 
@@ -481,6 +702,7 @@ impl Dos {
             return;
         }
         self.chans[sa as usize] = Chan::Closed;
+        self.fresh = false;
         match self.open_chan(sa, raw) {
             Ok(c) => {
                 self.chans[sa as usize] = c;
@@ -503,14 +725,13 @@ impl Dos {
             });
         }
         if raw[0] == b'#' {
-            // Direct-access buffers come with the block commands (M7c S2b).
-            return Err(70);
+            return self.open_direct(&raw[1..]);
         }
         let spec = parse_spec(raw);
         let mode = spec.mode.unwrap_or(if sa == 1 { b'W' } else { b'R' });
-        if spec.ftype == Some(REL) {
-            // REL files: M7c S2b.
-            return Err(64);
+        let existing = self.find(&spec.name, None);
+        if spec.ftype == Some(REL) || existing.as_ref().is_ok_and(|f| f.ftype() == REL) {
+            return self.open_rel(&spec, rel_length(raw), existing.ok());
         }
         match mode {
             b'W' => {
@@ -550,6 +771,76 @@ impl Dos {
         }
     }
 
+    /// `#` / `#n`: a direct-access buffer (any free one, highest first).
+    fn open_direct(&mut self, arg: &[u8]) -> Result<Chan, Code> {
+        let used: Vec<u8> = self
+            .chans
+            .iter()
+            .filter_map(|c| match c {
+                Chan::Direct { buf, .. } => Some(*buf),
+                _ => None,
+            })
+            .collect();
+        let buf = match arg.first() {
+            Some(d @ b'0'..=b'9') => {
+                let n = d - b'0';
+                if n >= DIRECT_BUFFERS || used.contains(&n) {
+                    return Err(70);
+                }
+                n
+            }
+            _ => (0..DIRECT_BUFFERS)
+                .rev()
+                .find(|b| !used.contains(b))
+                .ok_or(70u8)?,
+        };
+        Ok(Chan::Direct {
+            buf,
+            ptr: 1,
+            lim: 0xFF,
+            first: Some(buf),
+        })
+    }
+
+    /// Open or create a relative file (`name,L,<len>`).
+    fn open_rel(
+        &mut self,
+        spec: &Spec,
+        reclen: Option<u8>,
+        existing: Option<FileInfo>,
+    ) -> Result<Chan, Code> {
+        let rel = match existing {
+            Some(f) => {
+                if f.ftype() != REL {
+                    return Err(64);
+                }
+                let img = self.storage.image()?;
+                let e = &img.entries()[f.index];
+                if reclen.is_some_and(|l| l != e.reclen) {
+                    return Err(50);
+                }
+                img.rel_open(e)?
+            }
+            None => {
+                let reclen = reclen.filter(|&l| l != 0).ok_or(62u8)?;
+                if spec.name.is_empty() || has_wildcards(&spec.name) {
+                    return Err(33);
+                }
+                self.storage.writable()?;
+                let (img, dirty) = self.storage.image_mut().map_err(|_| 64u8)?;
+                let rel = img.rel_create(&spec.name, reclen)?;
+                *dirty = true;
+                rel
+            }
+        };
+        Ok(Chan::Rel {
+            rel: Box::new(rel),
+            rec: 0,
+            pos: 0,
+            wbuf: Vec::new(),
+        })
+    }
+
     /// Write a finished file; `replace` scratches an existing one first.
     fn commit(&mut self, name: &[u8], ftype: u8, data: Vec<u8>, replace: bool) -> Result<(), Code> {
         if let Ok(f) = self.find(name, None) {
@@ -574,6 +865,7 @@ impl Dos {
             }
             return;
         }
+        self.rel_flush(sa);
         if let Chan::Write {
             name,
             ftype,
@@ -668,7 +960,17 @@ impl Dos {
     // ---- commands ----
 
     fn command(&mut self, raw: &[u8]) {
+        // Commands with binary arguments use the raw bytes (a CR may be an argument).
+        match raw {
+            [b'M', b'-', op, args @ ..] => return self.memory_command(*op, args),
+            [b'P', args @ ..] => return self.position(args),
+            _ => {}
+        }
         let cmd = trim_cr(raw);
+        if let [b'B', b'-', op, args @ ..] = cmd {
+            return self.block_command(*op, args);
+        }
+        self.fresh = false;
         let r = match cmd.first() {
             Some(b'I') => self.storage.ready(),
             Some(b'V') => self.validate(),
@@ -683,13 +985,19 @@ impl Dos {
             Some(b'R') => self.rename(strip_drive(cmd)),
             Some(b'C') => self.copy(strip_drive(cmd)),
             Some(b'U') => match cmd.get(1) {
-                Some(b'J' | b':' | b'I') if cmd.get(2).is_some_and(|&c| c == b'+' || c == b'-') => {
+                Some(b'1' | b'A') => return self.block_command(b'R' | 0x80, &cmd[2..]),
+                Some(b'2' | b'B') => return self.block_command(b'W' | 0x80, &cmd[2..]),
+                Some(b'J' | b':' | b'I' | b'9')
+                    if cmd.get(2).is_some_and(|&c| c == b'+' || c == b'-') =>
+                {
                     Ok(())
                 }
-                Some(b'J' | b':' | b'I') => {
+                Some(b'J' | b':' | b'I' | b'9') => {
                     self.reset();
                     return;
                 }
+                // U3-U8 jump into buffer code: no drive CPU, ignored.
+                Some(b'3'..=b'8' | b'C'..=b'H') => Ok(()),
                 _ => Err(31),
             },
             _ => Err(31),
@@ -698,6 +1006,173 @@ impl Dos {
             Ok(()) => 0,
             Err(e) => e,
         });
+    }
+
+    /// `P` ch rec_lo rec_hi [pos]: position a REL channel (record and byte 1-based).
+    fn position(&mut self, args: &[u8]) {
+        let sa = args.first().map_or(0, |c| c & 0x0F);
+        let rec = u16::from_le_bytes([
+            args.get(1).copied().unwrap_or(1),
+            args.get(2).copied().unwrap_or(0),
+        ]);
+        // A trailing CR from PRINT# without `;` is not a byte position.
+        let pos = match args.get(3) {
+            Some(&0x0D) if args.len() == 4 => 1,
+            Some(&p) => p,
+            None => 1,
+        };
+        self.rel_flush(sa);
+        let code = match &mut self.chans[sa as usize % 15] {
+            Chan::Rel {
+                rel,
+                rec: r,
+                pos: p,
+                ..
+            } if sa < 15 => {
+                *r = rec.max(1) as usize - 1;
+                *p = pos.max(1) as usize - 1;
+                if *p >= rel.reclen as usize {
+                    *p = 0;
+                    51
+                } else if *r >= rel.records() {
+                    50
+                } else {
+                    0
+                }
+            }
+            Chan::Closed => 70,
+            _ => 64,
+        };
+        self.set_error(code);
+    }
+
+    /// M-R addr [n] / M-W addr n data / M-E addr.
+    fn memory_command(&mut self, op: u8, args: &[u8]) {
+        let addr = u16::from_le_bytes([
+            args.first().copied().unwrap_or(0),
+            args.get(1).copied().unwrap_or(0),
+        ]);
+        match op {
+            b'R' => {
+                // No count (or the CR of PRINT#) reads 1 byte, 0 reads 256.
+                let n = match args.get(2) {
+                    None => 1,
+                    Some(&0x0D) if args.len() == 3 => 1,
+                    Some(&0) => 256,
+                    Some(&n) => n as usize,
+                };
+                self.mem_reply = (0..n as u16)
+                    .map(|i| self.mem_read(addr.wrapping_add(i)))
+                    .collect();
+                self.mem_reply.push(0x0D);
+            }
+            b'W' => {
+                let n = args.get(2).copied().unwrap_or(0) as usize;
+                for (i, &b) in args.iter().skip(3).take(n).enumerate() {
+                    let a = addr.wrapping_add(i as u16);
+                    if a < 0x1800 {
+                        self.ram[a as usize % RAM_SIZE] = b;
+                    }
+                }
+            }
+            // M-E: there is no drive CPU to run the code (fast loaders need a true drive).
+            b'E' => {}
+            _ => return self.set_error(31),
+        }
+        // Like every command, the status becomes 00 (read after an M-R reply).
+        self.set_error(0);
+    }
+
+    /// B-R/B-W/B-A/B-F/B-P/B-E; `op | 0x80` = U1/U2 (whole block, no count byte).
+    fn block_command(&mut self, op: u8, args: &[u8]) {
+        let n = block_args(args);
+        let arg = |i: usize| n.get(i).copied().unwrap_or(0);
+        let r = match op {
+            b'A' | b'F' => self.block_alloc(op == b'A', arg(1) as u8, arg(2) as u8),
+            b'P' => match &mut self.chans[(arg(0) & 0x0F) as usize % 15] {
+                Chan::Direct { ptr, first, .. } if arg(0) & 0x0F < 15 => {
+                    *ptr = arg(1) as u8;
+                    *first = None;
+                    Ok(())
+                }
+                _ => Err((70, 0, 0)),
+            },
+            b'R' | b'W' | 0xD2 | 0xD7 => {
+                self.block_io(op, arg(0) as u8, arg(2) as u8, arg(3) as u8)
+            }
+            // B-E: no drive CPU.
+            b'E' => Ok(()),
+            _ => Err((31, 0, 0)),
+        };
+        match r {
+            Ok(()) => self.set_error(0),
+            Err((c, t, s)) => self.set_status(c, t, s),
+        }
+    }
+
+    fn block_alloc(&mut self, alloc: bool, t: u8, s: u8) -> Result<(), (Code, u8, u8)> {
+        self.storage.writable().map_err(|c| (c, 0, 0))?;
+        if self.fresh {
+            return Err((29, 0, 0));
+        }
+        let (img, dirty) = self.storage.image_mut().map_err(|c| (c, 0, 0))?;
+        let r = if alloc {
+            img.block_allocate(t, s)
+        } else {
+            img.block_free(t, s)
+        };
+        if r.is_ok() {
+            *dirty = true;
+        }
+        r
+    }
+
+    fn block_io(&mut self, op: u8, ch: u8, t: u8, s: u8) -> Result<(), (Code, u8, u8)> {
+        self.fresh = false;
+        let write = op & 0x7F == b'W';
+        let Some(Chan::Direct { buf, ptr, .. }) = self.chans.get((ch & 0x0F) as usize).cloned()
+        else {
+            return Err((70, 0, 0));
+        };
+        if write {
+            self.storage.writable().map_err(|c| (c, 0, 0))?;
+            if op == b'W' {
+                // B-W stores the byte pointer as the block's count byte.
+                self.buffer(buf)[0] = ptr.wrapping_sub(1);
+            }
+            let block: Vec<u8> = self.buffer(buf).to_vec();
+            let (img, dirty) = self.storage.image_mut().map_err(|c| (c, t, s))?;
+            img.write(t, s, &block).map_err(|c| (c, t, s))?;
+            *dirty = true;
+            if let Chan::Direct { ptr, .. } = &mut self.chans[(ch & 0x0F) as usize] {
+                *ptr = 1;
+            }
+            return Ok(());
+        }
+        self.storage.ready().map_err(|c| (c, 0, 0))?;
+        let block = self
+            .storage
+            .image()
+            .map_err(|c| (c, t, s))?
+            .read(t, s)
+            .map_err(|c| (c, t, s))?
+            .to_vec();
+        self.buffer(buf).copy_from_slice(&block);
+        if let Chan::Direct {
+            ptr, lim, first, ..
+        } = &mut self.chans[(ch & 0x0F) as usize]
+        {
+            *first = None;
+            if op == b'R' {
+                // B-R: byte 0 is the count of bytes to read, starting at byte 1.
+                *ptr = 1;
+                *lim = if block[0] == 0 { 0xFF } else { block[0] };
+            } else {
+                *ptr = 0;
+                *lim = 0xFF;
+            }
+        }
+        Ok(())
     }
 
     fn validate(&mut self) -> Result<(), Code> {
@@ -873,7 +1348,7 @@ mod tests {
     fn cmd(d: &mut Dos, c: &[u8]) -> String {
         d.listen_secondary(0x6F);
         for &b in c {
-            d.listen_byte(b);
+            d.listen_byte(b, false);
         }
         d.unlisten();
         String::from_utf8(read_all(d, 15)).unwrap()
@@ -894,7 +1369,7 @@ mod tests {
         assert_eq!(d.status_text(), "62, FILE NOT FOUND,00,00");
         d.listen_secondary(0xF2);
         for &b in b"0:NOTES,P,R" {
-            d.listen_byte(b);
+            d.listen_byte(b, false);
         }
         d.unlisten();
         assert_eq!(d.status_text(), "64, FILE TYPE MISMATCH,00,00");
@@ -940,5 +1415,90 @@ mod tests {
             *write_protect = true;
         }
         assert_eq!(d.save(b"X", &[1, 2]), Err(26));
+    }
+
+    fn open(d: &mut Dos, sa: u8, name: &[u8]) {
+        d.listen_secondary(0xF0 | sa);
+        for &b in name {
+            d.listen_byte(b, false);
+        }
+        d.unlisten();
+    }
+
+    fn write(d: &mut Dos, sa: u8, data: &[u8]) {
+        d.listen_secondary(0x60 | sa);
+        for (i, &b) in data.iter().enumerate() {
+            d.listen_byte(b, i + 1 == data.len());
+        }
+        d.unlisten();
+    }
+
+    #[test]
+    fn rel_records() {
+        let mut d = dos_with_disk();
+        open(&mut d, 2, b"DB,L,\x0A");
+        assert_eq!(d.status_text(), "00, OK,00,00");
+        assert_eq!(
+            cmd(&mut d, b"P\x62\x28\x00\x01"),
+            "50, RECORD NOT PRESENT,00,00\r"
+        );
+        write(&mut d, 2, b"FORTY");
+        assert_eq!(cmd(&mut d, b"P\x62\x01\x00\x01"), "00, OK,00,00\r");
+        write(&mut d, 2, b"ONE\r");
+        write(&mut d, 2, b"TOO LONG RECORD");
+        assert_eq!(read_all(&mut d, 15), b"51, OVERFLOW IN RECORD,00,00\r");
+        assert_eq!(cmd(&mut d, b"P\x62\x01\x00"), "00, OK,00,00\r");
+        assert_eq!(read_all(&mut d, 2), b"ONE\r");
+        assert_eq!(read_all(&mut d, 2), b"TOO LONG R");
+        assert_eq!(read_all(&mut d, 2), [0xFF]);
+        open(&mut d, 2, b"DB");
+        cmd(&mut d, b"P\x62\x28\x00\x01");
+        assert_eq!(read_all(&mut d, 2), b"FORTY");
+        // 40 records of 10 bytes fill 2 blocks: 50 records, + side sector.
+        let Storage::Image { img, .. } = &d.storage else {
+            unreachable!()
+        };
+        let e = img.entries().into_iter().find(|e| e.name == b"DB").unwrap();
+        assert_eq!((e.kind, e.blocks, e.reclen), (0x84, 3, 10));
+        assert_eq!(img.rel_open(&e).unwrap().records(), 50);
+        open(&mut d, 3, b"DB,L,\x09");
+        assert_eq!(d.status_text(), "50, RECORD NOT PRESENT,00,00");
+        assert_eq!(rel_length(b"N4,L\x11,\x17"), Some(0x17));
+        assert_eq!(rel_length(b"N6,L,,\x11"), Some(b','));
+        assert_eq!(rel_length(b"N8,L\x11"), None);
+    }
+
+    #[test]
+    fn direct_buffers_and_memory() {
+        let mut d = dos_with_disk();
+        open(&mut d, 2, b"#");
+        assert_eq!(read_all(&mut d, 2)[0], 3);
+        assert_eq!(cmd(&mut d, b"U1 2 0 18 0"), "00, OK,00,00\r");
+        let bam = read_all(&mut d, 2);
+        assert_eq!((bam.len(), &bam[..3]), (256, &[18, 1, 0x41][..]));
+        // B-W stores pointer−1 as count byte; B-R reads bytes 1..=count.
+        cmd(&mut d, b"B-P 2 1");
+        write(&mut d, 2, b"XYZ");
+        assert_eq!(cmd(&mut d, b"B-W 2 0 1 6"), "00, OK,00,00\r");
+        assert_eq!(cmd(&mut d, b"B-R 2 0 1 6"), "00, OK,00,00\r");
+        assert_eq!(read_all(&mut d, 2), b"XYZ");
+        // The buffer lives at $0600: M-R sees it, the reply ends with CR.
+        cmd(&mut d, b"M-W\x00\x06\x02QR");
+        d.listen_secondary(0x6F);
+        for &b in b"M-R\x00\x06\x03" {
+            d.listen_byte(b, false);
+        }
+        d.unlisten();
+        assert_eq!(read_all(&mut d, 15), b"QRY\r");
+        assert_eq!(read_all(&mut d, 15), b"00, OK,00,00\r");
+        assert_eq!(cmd(&mut d, b"B-A 0 18 0"), "65, NO BLOCK,18,02\r");
+        assert_eq!(
+            cmd(&mut d, b"U1 2 0 36 0"),
+            "66, ILLEGAL TRACK OR SECTOR,36,00\r"
+        );
+        for sa in 3..=6 {
+            open(&mut d, sa, b"#");
+        }
+        assert_eq!(d.status_text(), "70, NO CHANNEL,00,00");
     }
 }

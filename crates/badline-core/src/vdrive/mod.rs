@@ -25,8 +25,12 @@ const EOI_TIMEOUT: u64 = 200;
 const EOI_ACK: u64 = 60;
 /// Listener: frame acknowledge after the 8th bit (spec: within 1 ms).
 const RX_ACK_DELAY: u64 = 20;
-/// Talker: turnaround – CLK held before the first "ready to send".
-const TURNAROUND: u64 = 80;
+/// Talker turnaround, measured on the true-drive 1541 (DOS idle): CLK pulled ~70 µs
+/// after ATN is released (and not before the C64 released CLK), released ~140 µs later.
+/// Shorter holds let C64 code that releases ATN/CLK early and only then polls for CLK
+/// low miss the pulse (VICE vdrive/bustakeover).
+const TURN_PULL: u64 = 70;
+const TURNAROUND: u64 = 140;
 /// Talker: after "ready for data", time until CLK is pulled (must stay below the
 /// C64's 256 µs EOI timeout).
 const TX_START: u64 = 40;
@@ -65,8 +69,9 @@ enum State {
     /// All 8 bits in; acknowledge at `at`.
     RxAck(u64),
     // -- talker --
-    /// After ATN: waiting for the C64 to release CLK (it holds DATA).
-    TxTurn,
+    /// After ATN: waiting for the C64 to release CLK (it holds DATA), not before the
+    /// given time.
+    TxTurn(u64),
     /// CLK pulled; "ready to send" at `at`.
     TxReadyAt(u64),
     /// CLK released ("ready to send"); waiting for the listener to release DATA.
@@ -108,9 +113,11 @@ pub struct VDrive {
 
 impl VDrive {
     pub fn new(device: u8) -> Self {
+        let mut dos = Dos::default();
+        dos.set_device(device);
         VDrive {
             device,
-            dos: Dos::default(),
+            dos,
             traps: true,
             state: State::Idle,
             clk_out: false,
@@ -188,7 +195,7 @@ impl VDrive {
             if self.talking {
                 self.data_out = true;
                 self.clk_out = false;
-                self.state = State::TxTurn;
+                self.state = State::TxTurn(now + TURN_PULL);
             } else if self.listening {
                 self.data_out = true;
                 self.state = State::RxClkLow;
@@ -261,8 +268,8 @@ impl VDrive {
                     self.received();
                 }
             }
-            State::TxTurn => {
-                if !clk_low {
+            State::TxTurn(at) => {
+                if !clk_low && now >= at {
                     self.clk_out = true;
                     self.data_out = false;
                     self.state = State::TxReadyAt(now + TURNAROUND);
@@ -357,7 +364,7 @@ impl VDrive {
         if self.atn {
             self.command(b);
         } else if self.listening {
-            self.dos.listen_byte(b);
+            self.dos.listen_byte(b, self.eoi);
         }
     }
 

@@ -30,6 +30,7 @@ const SCOPE: &[&str] = &[
     "C64/",
     "SID/",
     "drive/",
+    "vdrive/",
 ];
 
 /// Pepto's PAL palette as used by VICE for the reference screenshots (`pepto-pal.vpl`).
@@ -129,7 +130,7 @@ impl Entry {
                 "sid-new" => return Some("SID 8580".into()),
                 // Only `drive/` entries boot with a drive; the others autostart a PRG
                 // from the disk (not fetched, not supported yet).
-                "mountd64" | "mountg64" if self.needs_drive() => {}
+                "mountd64" | "mountg64" if self.needs_drive() || self.needs_vdrive() => {}
                 k if k.starts_with("mount") => return Some("disk/cartridge image".into()),
                 k => return Some(format!("option {k}")),
             }
@@ -140,6 +141,12 @@ impl Entry {
     /// Entries under `drive/` run with a true-drive 1541 as device 8.
     pub fn needs_drive(&self) -> bool {
         self.dir.starts_with("drive/") || self.dir == "drive"
+    }
+
+    /// Entries under `vdrive/` run with a virtual drive as device 8 (KERNAL traps on,
+    /// like VICE's default virtual device).
+    pub fn needs_vdrive(&self) -> bool {
+        self.dir.starts_with("vdrive/") || self.dir == "vdrive"
     }
 
     /// Disk image to insert into drive 8 (`mountd64:`/`mountg64:`), relative to the dir.
@@ -498,7 +505,22 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
         frames: None,
         ram: Vec::new(),
     };
-    if let Some(img) = e.disk_image() {
+    if e.needs_vdrive() {
+        let mut v = badline_core::vdrive::VDrive::new(8);
+        if let Some(img) = e.disk_image() {
+            let storage = std::fs::read(root.join(&e.dir).join(img))
+                .map_err(|err| format!("{img}: {err}"))
+                .and_then(|d| badline_core::vdrive::Storage::from_image(&d, false));
+            match storage {
+                Ok(st) => v.dos.storage = st,
+                Err(err) => {
+                    run.outcome = Outcome::Error(format!("disk: {err}"));
+                    return run;
+                }
+            }
+        }
+        m.set_vdrive(8, Some(v));
+    } else if let Some(img) = e.disk_image() {
         let disk = std::fs::read(root.join(&e.dir).join(img))
             .map_err(|err| format!("{img}: {err}"))
             .and_then(|d| badline_core::media::Disk::from_image(&d));

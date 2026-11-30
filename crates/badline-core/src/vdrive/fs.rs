@@ -521,6 +521,253 @@ impl Image {
     }
 }
 
+/// Side sectors per REL file and data blocks per side sector (1541 DOS 2.6).
+const REL_SIDES: usize = 6;
+const REL_PER_SIDE: usize = 120;
+
+/// An open relative file: all record bytes in memory, written back block by block
+/// ([`Image::rel_store`]) after every change.
+#[derive(Clone, Debug)]
+pub struct Rel {
+    pub reclen: u8,
+    /// Record bytes; `data.len()` is a multiple of `reclen`.
+    pub data: Vec<u8>,
+    slot: (u8, u8, u8),
+    blocks: Vec<(u8, u8)>,
+    sides: Vec<(u8, u8)>,
+}
+
+impl Rel {
+    /// Placeholder while a file is being stored.
+    pub fn empty() -> Self {
+        Rel {
+            reclen: 1,
+            data: Vec::new(),
+            slot: (0, 0, 0),
+            blocks: Vec::new(),
+            sides: Vec::new(),
+        }
+    }
+
+    pub fn records(&self) -> usize {
+        self.data.len() / self.reclen as usize
+    }
+
+    pub fn record(&self, n: usize) -> &[u8] {
+        let l = self.reclen as usize;
+        &self.data[n * l..(n + 1) * l]
+    }
+
+    pub fn record_mut(&mut self, n: usize) -> &mut [u8] {
+        let l = self.reclen as usize;
+        &mut self.data[n * l..(n + 1) * l]
+    }
+
+    /// Grow to at least `n` records like the DOS: whole blocks, every record that fits
+    /// completely is an empty record ($FF, then zeros).
+    pub fn expand(&mut self, n: usize) -> Result<(), Code> {
+        let l = self.reclen as usize;
+        if n <= self.records() {
+            return Ok(());
+        }
+        let blocks = (n * l).div_ceil(254);
+        if blocks > REL_SIDES * REL_PER_SIDE {
+            return Err(52);
+        }
+        let total = blocks * 254 / l;
+        for _ in self.records()..total {
+            self.data.push(0xFF);
+            self.data.extend(std::iter::repeat_n(0, l - 1));
+        }
+        Ok(())
+    }
+}
+
+impl Image {
+    /// Create an empty relative file: one side sector and one data block of empty
+    /// records.
+    pub fn rel_create(&mut self, name: &[u8], reclen: u8) -> Result<Rel, Code> {
+        let backup = self.data.clone();
+        let r = (|| {
+            let slot = self.free_slot()?;
+            let first = self.alloc_first().ok_or(72u8)?;
+            let mut rel = Rel {
+                reclen,
+                data: Vec::new(),
+                slot,
+                blocks: vec![first],
+                sides: Vec::new(),
+            };
+            rel.expand(1)?;
+            let e = self.entry_bytes(slot);
+            e[2..].fill(0);
+            e[2] = 0x80 | REL;
+            e[5..21].fill(0xA0);
+            for (d, &c) in e[5..21].iter_mut().zip(name) {
+                *d = c;
+            }
+            e[23] = reclen;
+            self.rel_store(&mut rel)?;
+            Ok(rel)
+        })();
+        if r.is_err() {
+            self.data = backup;
+        }
+        r
+    }
+
+    /// Load a relative file (data blocks from the side sectors).
+    pub fn rel_open(&self, e: &Entry) -> Result<Rel, Code> {
+        let reclen = e.reclen;
+        if reclen == 0 {
+            return Err(50);
+        }
+        let mut sides = Vec::new();
+        let mut blocks = Vec::new();
+        let (mut t, mut s) = e.side;
+        while t != 0 && sides.len() < REL_SIDES {
+            let b = self.read(t, s)?;
+            sides.push((t, s));
+            let end = if b[0] == 0 { b[1] as usize + 1 } else { 256 };
+            for &[bt, bs] in b[16..end.clamp(16, 256)].as_chunks::<2>().0 {
+                if bt != 0 {
+                    blocks.push((bt, bs));
+                }
+            }
+            (t, s) = (b[0], b[1]);
+        }
+        if blocks.is_empty() {
+            blocks = self.chain_blocks(e.first);
+        }
+        let mut data = Vec::with_capacity(blocks.len() * 254);
+        for (i, &(t, s)) in blocks.iter().enumerate() {
+            let b = self.read(t, s)?;
+            if i + 1 == blocks.len() && b[0] == 0 {
+                data.extend_from_slice(&b[2..(b[1] as usize + 1).clamp(2, 256)]);
+            } else {
+                data.extend_from_slice(&b[2..]);
+            }
+        }
+        data.truncate(data.len() / reclen as usize * reclen as usize);
+        Ok(Rel {
+            reclen,
+            data,
+            slot: e.slot,
+            blocks,
+            sides,
+        })
+    }
+
+    /// Write a relative file back: data blocks (allocating new ones after the last),
+    /// side sectors and the directory entry's block count.
+    pub fn rel_store(&mut self, rel: &mut Rel) -> Result<(), Code> {
+        let need = rel.data.len().div_ceil(254).max(1);
+        let backup = self.data.clone();
+        let r = self.rel_store_inner(rel, need);
+        if r.is_err() {
+            self.data = backup;
+        }
+        r
+    }
+
+    fn rel_store_inner(&mut self, rel: &mut Rel, need: usize) -> Result<(), Code> {
+        let nsides = need.div_ceil(REL_PER_SIDE);
+        if nsides > REL_SIDES {
+            return Err(52);
+        }
+        let (mut blocks, mut sides) = (rel.blocks.clone(), rel.sides.clone());
+        while blocks.len() < need || sides.len() < nsides {
+            let &(t, s) = blocks.last().or(sides.last()).ok_or(72u8)?;
+            let next = self.alloc_next(t, s).ok_or(72u8)?;
+            // A new side sector comes before the data blocks it points to.
+            if sides.len() < (blocks.len() + 1).div_ceil(REL_PER_SIDE).min(nsides)
+                || blocks.len() >= need
+            {
+                sides.push(next);
+            } else {
+                blocks.push(next);
+            }
+        }
+        for (i, &(t, s)) in blocks.iter().enumerate() {
+            let mut b = [0u8; 256];
+            let chunk =
+                &rel.data[(i * 254).min(rel.data.len())..((i + 1) * 254).min(rel.data.len())];
+            match blocks.get(i + 1) {
+                Some(&(nt, ns)) => {
+                    b[0] = nt;
+                    b[1] = ns;
+                }
+                None => b[1] = (chunk.len() + 1) as u8,
+            }
+            b[2..2 + chunk.len()].copy_from_slice(chunk);
+            self.write(t, s, &b)?;
+        }
+        for (k, &(t, s)) in sides.iter().enumerate() {
+            let mut b = [0u8; 256];
+            let ptrs = &blocks[k * REL_PER_SIDE..((k + 1) * REL_PER_SIDE).min(blocks.len())];
+            match sides.get(k + 1) {
+                Some(&(nt, ns)) => {
+                    b[0] = nt;
+                    b[1] = ns;
+                }
+                None => b[1] = (16 + 2 * ptrs.len() - 1) as u8,
+            }
+            b[2] = k as u8;
+            b[3] = rel.reclen;
+            for (j, &(st, ss)) in sides.iter().enumerate() {
+                b[4 + 2 * j] = st;
+                b[5 + 2 * j] = ss;
+            }
+            for (j, &(bt, bs)) in ptrs.iter().enumerate() {
+                b[16 + 2 * j] = bt;
+                b[17 + 2 * j] = bs;
+            }
+            self.write(t, s, &b)?;
+        }
+        let e = self.entry_bytes(rel.slot);
+        e[3] = blocks[0].0;
+        e[4] = blocks[0].1;
+        e[21] = sides[0].0;
+        e[22] = sides[0].1;
+        e[23] = rel.reclen;
+        e[30..32].copy_from_slice(&((blocks.len() + sides.len()) as u16).to_le_bytes());
+        rel.blocks = blocks;
+        rel.sides = sides;
+        Ok(())
+    }
+
+    /// B-A: allocate (t, s); if it is in use, `Err((65, t, s))` with the next free block
+    /// after it (same track upward, then the following tracks; 0/0 if none).
+    pub fn block_allocate(&mut self, t: u8, s: u8) -> Result<(), (Code, u8, u8)> {
+        if !self.valid(t, s) {
+            return Err((66, t, s));
+        }
+        if self.is_free(t, s) {
+            self.allocate(t, s);
+            return Ok(());
+        }
+        let mut next = (s + 1..sectors(t))
+            .map(|x| (t, x))
+            .find(|&(t, x)| self.is_free(t, x));
+        if next.is_none() {
+            next = (t + 1..=BAM_TRACKS)
+                .flat_map(|nt| (0..sectors(nt)).map(move |x| (nt, x)))
+                .find(|&(nt, x)| self.is_free(nt, x));
+        }
+        let (nt, ns) = next.unwrap_or((0, 0));
+        Err((65, nt, ns))
+    }
+
+    /// B-F: mark (t, s) free.
+    pub fn block_free(&mut self, t: u8, s: u8) -> Result<(), (Code, u8, u8)> {
+        if !self.valid(t, s) {
+            return Err((66, t, s));
+        }
+        self.free(t, s);
+        Ok(())
+    }
+}
+
 /// CBM name match: `?` any one character, `*` the rest; names compare up to 16 chars.
 pub fn matches(pattern: &[u8], name: &[u8]) -> bool {
     let mut i = 0;
