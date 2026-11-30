@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<title>badline – Overlay-Stilvarianten</title>
+<style>
+  :root { --c64-blue:#352879; --c64-lblue:#6c5eb5; --c64-lgreen:#9ad284; --c64-red:#9a6759; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:#111; color:#ddd; font-family: system-ui, -apple-system, "Segoe UI", Inter, sans-serif; }
+  header { padding:24px 32px 8px; }
+  header h1 { margin:0 0 6px; font-size:22px; font-weight:600; }
+  header p { margin:0; color:#999; font-size:14px; max-width:900px; line-height:1.5; }
+  .grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(640px, 1fr)); gap:28px; padding:24px 32px 48px; }
+  .card h2 { font-size:16px; margin:0 0 4px; font-weight:600; }
+  .card .desc { font-size:13px; color:#999; margin:0 0 10px; line-height:1.4; }
+
+  /* ---------- emulated C64 picture (visible crop 384x272, PAL aspect) ---------- */
+  .stage { position:relative; width:640px; height:453px; overflow:hidden; border-radius:6px; background:#000; }
+  .c64 { position:absolute; inset:0; background:var(--c64-lblue); }
+  .c64 .scr { position:absolute; left:10.4%; top:12.9%; width:83.3%; height:73.5%; background:var(--c64-blue);
+              color:var(--c64-lblue); font-family:"DejaVu Sans Mono", Menlo, Consolas, monospace; font-weight:700;
+              font-size:13.2px; line-height:14.7px; letter-spacing:0.6px; padding:0; white-space:pre; text-transform:uppercase; }
+  .cursor { background:var(--c64-lblue); color:var(--c64-lblue); animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity:0; } }
+
+  /* ---------- shared overlay structure ---------- */
+  .ov { position:absolute; left:50%; top:46%; transform:translate(-50%,-50%); width:440px; }
+  .tabs { display:flex; gap:4px; margin-bottom:10px; }
+  .tab { padding:6px 12px; font-size:13px; cursor:default; }
+  .row { display:flex; align-items:center; justify-content:space-between; padding:7px 10px; font-size:13px; }
+  .row .k { opacity:.6; font-size:12px; }
+  .sec { font-size:11px; text-transform:uppercase; letter-spacing:1px; opacity:.55; margin:10px 10px 4px; }
+  .btns { display:flex; gap:8px; padding:8px 10px 2px; flex-wrap:wrap; }
+  .btn { padding:6px 12px; font-size:13px; }
+  .drop { margin:6px 10px; padding:14px; text-align:center; font-size:12px; }
+  .toggle { width:30px; height:16px; border-radius:8px; position:relative; display:inline-block; }
+  .toggle::after { content:""; position:absolute; top:2px; left:16px; width:12px; height:12px; border-radius:6px; }
+
+  .status { position:absolute; left:0; right:0; bottom:0; height:22px; display:flex; align-items:center; gap:16px;
+            padding:0 10px; font-size:11.5px; }
+  .led { display:inline-block; width:9px; height:9px; border-radius:50%; margin-right:5px; vertical-align:-1px; }
+  .status .sp { flex:1; }
+
+  /* ===== A: Modern + C64 accents ===== */
+  .A .ov { background:rgba(18,18,28,.82); backdrop-filter: blur(14px); border:1px solid rgba(255,255,255,.08);
+           border-radius:14px; padding:12px; color:#e8e8f0; box-shadow:0 20px 60px rgba(0,0,0,.5); }
+  .A .tab { border-radius:8px; color:#aab; }
+  .A .tab.on { background:#6c5eb5; color:#fff; }
+  .A .row { border-radius:8px; }
+  .A .row:hover, .A .row.hl { background:rgba(108,94,181,.22); }
+  .A .btn { border-radius:8px; background:rgba(255,255,255,.07); border:1px solid rgba(255,255,255,.08); }
+  .A .btn.pri { background:#6c5eb5; border-color:#8a7ee0; color:#fff; }
+  .A .drop { border:1.5px dashed rgba(154,148,255,.5); border-radius:10px; color:#bbc; }
+  .A .toggle { background:#6c5eb5; } .A .toggle::after { background:#fff; }
+  .A .status { background:rgba(10,10,18,.62); backdrop-filter: blur(8px); color:#c8c8d8; }
+  .A .led { background:#ff3b30; box-shadow:0 0 6px #ff3b30; }
+
+  /* ===== B: Retro (C64-like) ===== */
+  .B .ov { background:var(--c64-blue); border:4px solid var(--c64-lblue); padding:10px; color:var(--c64-lblue);
+           font-family:"DejaVu Sans Mono", Menlo, Consolas, monospace; font-weight:700; text-transform:uppercase; border-radius:0;
+           box-shadow: 8px 8px 0 rgba(0,0,0,.55); }
+  .B .tab { border:2px solid var(--c64-lblue); }
+  .B .tab.on { background:var(--c64-lblue); color:var(--c64-blue); }
+  .B .row.hl { background:var(--c64-lblue); color:var(--c64-blue); }
+  .B .row.hl::before { content:"> "; }
+  .B .sec { opacity:1; color:#fff; }
+  .B .btn { border:2px solid var(--c64-lblue); }
+  .B .btn.pri { background:var(--c64-lblue); color:var(--c64-blue); }
+  .B .drop { border:2px dashed var(--c64-lblue); }
+  .B .toggle { border-radius:0; background:var(--c64-lblue); } .B .toggle::after { border-radius:0; background:var(--c64-blue); }
+  .B .status { background:#000; color:var(--c64-lblue); font-family:"DejaVu Sans Mono", Menlo, monospace; font-weight:700; text-transform:uppercase; }
+  .B .led { border-radius:0; background:#ff4040; }
+
+  /* ===== C: Neutral egui dark ===== */
+  .C .ov { background:#1b1b1b; border:1px solid #3c3c3c; border-radius:4px; padding:8px; color:#cfcfcf; box-shadow:0 6px 24px rgba(0,0,0,.6); }
+  .C .tab { border-radius:2px; background:#2a2a2a; }
+  .C .tab.on { background:#3c5a8a; color:#fff; }
+  .C .row.hl { background:#2e2e2e; }
+  .C .btn { background:#3c3c3c; border-radius:2px; }
+  .C .btn.pri { background:#3c5a8a; }
+  .C .drop { border:1px dashed #555; color:#999; }
+  .C .toggle { background:#3c5a8a; } .C .toggle::after { background:#ddd; }
+  .C .status { background:#1b1b1b; border-top:1px solid #3c3c3c; color:#aaa; }
+  .C .led { background:#d33; }
+
+  /* ===== D: Glass / light ===== */
+  .D .ov { background:rgba(245,245,250,.62); backdrop-filter: blur(22px) saturate(1.6); border:1px solid rgba(255,255,255,.6);
+           border-radius:20px; padding:14px; color:#1c1c28; box-shadow:0 24px 70px rgba(0,0,0,.35); }
+  .D .tabs { background:rgba(0,0,0,.06); border-radius:12px; padding:3px; }
+  .D .tab { flex:1; text-align:center; border-radius:9px; color:#555; }
+  .D .tab.on { background:#fff; color:#111; box-shadow:0 1px 4px rgba(0,0,0,.15); }
+  .D .row { border-radius:10px; }
+  .D .row.hl { background:rgba(255,255,255,.7); }
+  .D .btn { border-radius:999px; background:rgba(255,255,255,.75); }
+  .D .btn.pri { background:#352879; color:#fff; }
+  .D .drop { border:1.5px dashed rgba(53,40,121,.4); border-radius:14px; color:#556; }
+  .D .toggle { background:#34c759; } .D .toggle::after { background:#fff; }
+  .D .status { left:50%; right:auto; transform:translateX(-50%); bottom:8px; border-radius:999px; height:24px;
+               background:rgba(245,245,250,.7); backdrop-filter: blur(14px); color:#222; padding:0 14px; }
+  .D .status .sp { display:none; }
+  .D .led { background:#ff3b30; box-shadow:0 0 5px #ff3b30; }
+
+  /* ===== E: Commodore brand (breadbin) ===== */
+  .E .ov { background:#2a2420; border-radius:10px; padding:0 12px 12px; color:#e9dfcf; box-shadow:0 18px 50px rgba(0,0,0,.55);
+           border:1px solid #4a3f36; overflow:hidden; }
+  .E .stripe { height:6px; margin:0 -12px 12px; background:linear-gradient(90deg,#d43b2a 0 20%,#e8862a 20% 40%,#f2c230 40% 60%,#4aa04a 60% 80%,#2f6cc0 80%); }
+  .E .tab { border-radius:6px; color:#b9ab95; }
+  .E .tab.on { background:#c9b89a; color:#2a2420; }
+  .E .row { border-radius:6px; }
+  .E .row.hl { background:rgba(201,184,154,.16); }
+  .E .btn { border-radius:6px; background:#3a322b; }
+  .E .btn.pri { background:#c9b89a; color:#2a2420; }
+  .E .drop { border:1.5px dashed #6d5e50; border-radius:8px; color:#b9ab95; }
+  .E .toggle { background:#4aa04a; } .E .toggle::after { background:#f4ede2; }
+  .E .status { background:rgba(42,36,32,.85); color:#d9cdb8; }
+  .E .led { background:#ff3a1e; box-shadow:0 0 6px #ff3a1e; }
+
+  /* ===== F: Minimal HUD (no panel chrome, text on dim) ===== */
+  .F .dim { position:absolute; inset:0; background:rgba(0,0,0,.55); }
+  .F .ov { color:#fff; width:520px; }
+  .F .tabs { gap:22px; margin-bottom:16px; }
+  .F .tab { padding:4px 0; font-size:18px; font-weight:300; opacity:.5; }
+  .F .tab.on { opacity:1; font-weight:600; border-bottom:2px solid #9ad284; }
+  .F .row { font-size:15px; padding:8px 0; border-bottom:1px solid rgba(255,255,255,.08); }
+  .F .row.hl { color:#9ad284; }
+  .F .sec { margin-left:0; }
+  .F .btns { padding-left:0; }
+  .F .btn { border:1px solid rgba(255,255,255,.35); border-radius:3px; }
+  .F .btn.pri { border-color:#9ad284; color:#9ad284; }
+  .F .drop { margin-left:0; margin-right:0; border:1px dashed rgba(255,255,255,.3); }
+  .F .toggle { background:#9ad284; } .F .toggle::after { background:#111; }
+  .F .status { background:transparent; color:rgba(255,255,255,.85); text-shadow:0 1px 2px #000; }
+  .F .led { background:#ff4030; box-shadow:0 0 8px #ff4030; }
+</style>
+</head>
+<body>
+<header>
+  <h1>badline – Overlay & Statuszeile: Stilvarianten</h1>
+  <p>Jede Karte zeigt das C64-Bild (Ausschnitt „sichtbar“, PAL-Seitenverhältnis) mit geöffnetem Overlay (F12) und der schmalen Statuszeile unten (Laufwerks-LED, Spur, Geschwindigkeit, FPS). Inhalte sind Platzhalter für den Tab „Medien“.</p>
+</header>
+<div class="grid" id="grid"></div>
+
+<template id="tpl">
+  <div class="card">
+    <h2></h2><p class="desc"></p>
+    <div class="stage">
+      <div class="c64"><div class="scr">
+    **** COMMODORE 64 BASIC V2 ****
+
+ 64K RAM SYSTEM  38911 BASIC BYTES FREE
+
+READY.
+LOAD"*",8,1
+
+SEARCHING FOR *
+LOADING
+<span class="cursor">█</span></div></div>
+      <div class="dim"></div>
+      <div class="ov">
+        <div class="stripe"></div>
+        <div class="tabs"><span class="tab on">Medien</span><span class="tab">Maschine</span><span class="tab">Einstellungen</span></div>
+        <div class="sec">Laufwerk 8 · 1541 (echt)</div>
+        <div class="row hl"><span>LAST NINJA 3 – side 1.d64</span><span class="k">Auswerfen</span></div>
+        <div class="row"><span>Schreibschutz</span><span class="toggle"></span></div>
+        <div class="sec">Laufwerk 9</div>
+        <div class="row"><span>— leer —</span><span class="k">Einlegen…</span></div>
+        <div class="drop">Datei hierher ziehen · PRG · D64 · G64 · SID</div>
+        <div class="btns"><span class="btn pri">Öffnen…</span><span class="btn">Disk speichern</span><span class="btn">Zuletzt ▾</span></div>
+      </div>
+      <div class="status"><span><span class="led"></span>8: T18.0</span><span>9: –</span><span class="sp"></span><span>Port 2: Pad 1</span><span>100 %</span><span>50 fps</span></div>
+    </div>
+  </div>
+</template>
+
+<script>
+const variants = [
+  ["A", "A · Modern + C64-Akzente (Empfehlung)", "Dunkel, halbtransparent mit Unschärfe, Systemschrift, C64-Hellblau als Akzent."],
+  ["B", "B · Retro", "C64-Blau/Hellblau, Monospace in Großbuchstaben, harte Kanten, Auswahl invertiert wie am C64."],
+  ["C", "C · Neutral (egui-Standard)", "Das Dark-Theme von egui fast unverändert, Feinschliff später."],
+  ["D", "D · Glas, hell", "Helles Milchglas, Segment-Tabs, Pillen-Knöpfe; Statuszeile als schwebende Pille."],
+  ["E", "E · Commodore-Brotkasten", "Warmes Braun/Beige, Regenbogenstreifen als Markenakzent."],
+  ["F", "F · Minimal-HUD", "Kein Panel, nur abgedunkeltes Bild mit großer, leichter Schrift; grüner Akzent."],
+];
+const grid = document.getElementById("grid"), tpl = document.getElementById("tpl");
+for (const [cls, title, desc] of variants) {
+  const n = tpl.content.cloneNode(true);
+  n.querySelector(".card").classList.add(cls);
+  n.querySelector("h2").textContent = title;
+  n.querySelector(".desc").textContent = desc;
+  if (cls !== "E") n.querySelector(".stripe").remove();
+  if (cls !== "F") n.querySelector(".dim").remove();
+  if (cls === "B") n.querySelectorAll(".tab")[2].textContent = "Optionen";
+  grid.appendChild(n);
+}
+</script>
+</body>
+</html>

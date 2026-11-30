@@ -1,0 +1,304 @@
+//! wgpu presentation of the VIC-II framebuffer (see `shader.wgsl`).
+
+use std::sync::Arc;
+
+use badline_core::c64::palette::{PaletteParams, colodore};
+use egui_wgpu::wgpu;
+use egui_winit::winit::window::Window;
+
+use super::emu::{FRAME_H, FRAME_W, Frame};
+use crate::screenshot::Crop;
+
+/// PAL pixel aspect ratio (width / height of one C64 pixel).
+pub const PAL_ASPECT: f64 = 0.9365;
+
+/// Picture rectangle `(x, y, w, h)` in a `win_w × win_h` window: as large as fits at
+/// PAL aspect, centred; with `integer` the vertical scale is a whole number (if ≥ 1).
+pub fn fit_picture(win_w: u32, win_h: u32, crop: Crop, integer: bool) -> (f32, f32, f32, f32) {
+    let (cw, ch) = (crop.w as f64 * PAL_ASPECT, crop.h as f64);
+    let mut k = (win_w as f64 / cw).min(win_h as f64 / ch);
+    if integer && k >= 1.0 {
+        k = k.floor();
+    }
+    let (w, h) = ((cw * k).round(), (ch * k).round());
+    let x = ((win_w as f64 - w) / 2.0).floor();
+    let y = ((win_h as f64 - h) / 2.0).floor();
+    (x as f32, y as f32, w as f32, h as f32)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforms {
+    crop: [f32; 4],
+    view: [f32; 4],
+    params: [f32; 4],
+    palette: [[f32; 4]; 16],
+}
+
+pub struct Renderer {
+    pub window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    ubuf: wgpu::Buffer,
+    textures: [wgpu::Texture; 2],
+    /// Frame sequence number held by each texture.
+    loaded: [u64; 2],
+    palette: [[f32; 4]; 16],
+    pub crop: Crop,
+    pub integer: bool,
+}
+
+impl Renderer {
+    pub async fn new(window: Arc<Window>, crop: Crop) -> Result<Renderer, String> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
+                Box::new(Arc::clone(&window)),
+            ));
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .map_err(|e| e.to_string())?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("badline"),
+                required_limits: wgpu::Limits::downlevel_webgl2_defaults()
+                    .using_resolution(adapter.limits()),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let size = window.inner_size();
+        let mut config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or("surface not supported by the adapter")?;
+        // VSync; the palette is converted to linear for sRGB surfaces.
+        config.present_mode = wgpu::PresentMode::AutoVsync;
+        config.desired_maximum_frame_latency = 1;
+        surface.configure(&device, &config);
+
+        let srgb = config.format.is_srgb();
+        let palette = colodore(PaletteParams::default()).map(|[r, g, b]| {
+            let c = |v: u8| {
+                let v = v as f32 / 255.0;
+                if srgb { srgb_to_linear(v) } else { v }
+            };
+            [c(r), c(g), c(b), 1.0]
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("present"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shader.wgsl").into()),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("present"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(config.format.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let texture = |label| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: FRAME_W as u32,
+                    height: FRAME_H as u32,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let textures = [texture("frame a"), texture("frame b")];
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let views = textures
+            .each_ref()
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("present"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: ubuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&views[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&views[1]),
+                },
+            ],
+        });
+        Ok(Renderer {
+            window,
+            surface,
+            device,
+            queue,
+            config,
+            pipeline,
+            bind_group,
+            ubuf,
+            textures,
+            loaded: [0; 2],
+            palette,
+            crop,
+            integer: false,
+        })
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if w > 0 && h > 0 {
+            self.config.width = w;
+            self.config.height = h;
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
+    fn upload(&mut self, slot: usize, frame: &Frame) {
+        if self.loaded[slot] == frame.seq {
+            return;
+        }
+        self.queue.write_texture(
+            self.textures[slot].as_image_copy(),
+            &frame.pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(FRAME_W as u32),
+                rows_per_image: Some(FRAME_H as u32),
+            },
+            wgpu::Extent3d {
+                width: FRAME_W as u32,
+                height: FRAME_H as u32,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.loaded[slot] = frame.seq;
+    }
+
+    /// Draw `older` blended towards `newer` by `w` (0 = older only). Returns false
+    /// when nothing was presented (window hidden, surface being rebuilt).
+    pub fn render(&mut self, older: &Frame, newer: &Frame, w: f32) -> bool {
+        let tex = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                self.surface.configure(&self.device, &self.config);
+                return false;
+            }
+            _ => return false,
+        };
+        self.upload(0, older);
+        self.upload(1, newer);
+        let (x, y, vw, vh) = fit_picture(
+            self.config.width,
+            self.config.height,
+            self.crop,
+            self.integer,
+        );
+        let u = Uniforms {
+            crop: [
+                self.crop.x as f32,
+                self.crop.y as f32,
+                self.crop.w as f32,
+                self.crop.h as f32,
+            ],
+            view: [x, y, vw, vh],
+            params: [w, vw / self.crop.w as f32, vh / self.crop.h as f32, 0.0],
+            palette: self.palette,
+        };
+        self.queue
+            .write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
+        let view = tex
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+        self.window.pre_present_notify();
+        self.queue.present(tex);
+        true
+    }
+}
+
+fn srgb_to_linear(v: f32) -> f32 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_fits_at_pal_aspect() {
+        let crop = Crop::by_name("visible").unwrap();
+        // Wide window: height limits, picture centred horizontally.
+        let (x, y, w, h) = fit_picture(1920, 1080, crop, false);
+        assert_eq!((y, h), (0.0, 1080.0));
+        assert!((w as f64 / h as f64 - 384.0 * PAL_ASPECT / 272.0).abs() < 0.01);
+        assert_eq!(x, ((1920.0 - w) / 2.0).floor());
+        // Integer scaling: 1080 / 272 = 3.97 → 3×.
+        let (_, _, _, h) = fit_picture(1920, 1080, crop, true);
+        assert_eq!(h, 816.0);
+        // Narrow window: width limits.
+        let (x, _, w, _) = fit_picture(400, 1000, crop, false);
+        assert_eq!((x, w), (0.0, 400.0));
+    }
+}

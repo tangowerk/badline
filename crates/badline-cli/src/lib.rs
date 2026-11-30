@@ -1,8 +1,11 @@
-//! Library side of `badline-cli`: ROM lookup, screenshots and the VICE testprogs
-//! runner (shared by the `badline` binary and its integration tests).
+//! Library side of `badline-cli`: ROM lookup, screenshots, the VICE testprogs
+//! runner (shared by the `badline` binary and its integration tests) and the desktop
+//! frontend (feature `gui`).
 
 pub mod audio;
 pub mod fastloaders;
+#[cfg(feature = "gui")]
+pub mod gui;
 pub mod roms;
 pub mod screenshot;
 pub mod testprogs;

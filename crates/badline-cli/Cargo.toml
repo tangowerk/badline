@@ -1,6 +1,6 @@
 [package]
 name = "badline-cli"
-description = "badline headless runner, benchmark and MCP server"
+description = "badline emulator frontend, headless runner, benchmark and MCP server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,3 +20,15 @@ ureq = "3"
 sha2 = "0.10"
 png = "0.18"
 base64 = "0.22"
+# GUI (feature `gui`, default on). wgpu/winit come through egui's re-exports so the
+# versions always match.
+egui = { version = "0.37", optional = true }
+egui-wgpu = { version = "0.37", optional = true }
+egui-winit = { version = "0.37", optional = true }
+cpal = { version = "0.18", optional = true }
+pollster = { version = "1", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+
+[features]
+default = ["gui"]
+gui = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:cpal", "dep:pollster", "dep:bytemuck"]

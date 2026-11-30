@@ -548,6 +548,12 @@ impl C64 {
         self.bus.sid.set_sample_rate(rate);
     }
 
+    /// Nudge a running sample rate (host drift control; no filter reset, no click).
+    pub fn retune_audio_rate(&mut self, rate: u32) {
+        self.bus.sid.clock_to(self.cpu.cycles);
+        self.bus.sid.retune_sample_rate(rate);
+    }
+
     /// SID output samples (mono, -1..1) produced up to now; call regularly (per frame).
     pub fn take_audio(&mut self) -> Vec<f32> {
         self.bus.sid.clock_to(self.cpu.cycles);

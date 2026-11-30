@@ -529,6 +529,14 @@ impl Sid {
         self.n = 0;
     }
 
+    /// Change a running sample rate slightly (host drift control) without resetting
+    /// the output filter or the sample phase, so the stream stays click-free.
+    pub fn retune_sample_rate(&mut self, rate: u32) {
+        if self.rate > 0 && rate > 0 {
+            self.rate = rate;
+        }
+    }
+
     /// Collected samples (mono, -1..1); the host drains them regularly.
     pub fn take_samples(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.samples)
