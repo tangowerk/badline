@@ -14,6 +14,7 @@ pub mod sid;
 pub mod vic;
 
 use crate::cpu::{Bus, Cpu};
+use crate::drive::{self, DosRom, Drive, Iec};
 use crate::machine::Machine;
 use cia::{Cia, CiaModel};
 use input::{Input, Typer};
@@ -44,6 +45,8 @@ pub struct C64Bus {
     pub cia1: Cia,
     pub cia2: Cia,
     pub input: Input,
+    /// Serial bus with the attached drives (caught up lazily, see [`drive`]).
+    pub iec: Iec,
     /// Last value written to $D7FF (VICE debug-cartridge exit code used by test
     /// programs: $00 = pass, $FF = fail).
     pub exit_code: Option<u8>,
@@ -57,6 +60,15 @@ pub struct C64Bus {
     pub now: u64,
     map: Map,
 }
+
+/// IEC sync offsets (common time base, see [`drive`]): a CIA2 port read samples the
+/// lines half a C64 cycle before the cycle ends; a drive cycle still misses a C64 write
+/// if it ends up to a quarter C64 cycle after the C64 cycle of the write. Calibrated by
+/// a sweep over VICE `drive/selftest`, `openbus`, `iecdelay`, `interrupts/timera` and
+/// `viavarious/via1`: every combination with 0.4 <= read + write <= 1.0 cycles passes,
+/// this is the middle (verify against real hardware).
+const IEC_READ_OFFSET: u64 = drive::C64_CYCLE_UNITS / 2;
+const IEC_WRITE_OFFSET: u64 = drive::C64_CYCLE_UNITS / 4;
 
 /// Deterministic power-on RAM pattern: alternating blocks of 64 × $00 / 64 × $FF
 /// (real chips vary; verify against a typical breadbin).
@@ -82,6 +94,7 @@ impl C64Bus {
             cia1: Cia::new(CiaModel::Old),
             cia2: Cia::new(CiaModel::Old),
             input: Input::default(),
+            iec: Iec::default(),
             exit_code: None,
             phi1_data: 0xFF,
             cpu_data: 0xFF,
@@ -128,18 +141,54 @@ impl C64Bus {
         self.input.cia1_pins(self.cia1.pa_out(), self.cia1.pb_out())
     }
 
-    /// CIA2 port A pins: bits 3-5 drive ATN/CLK/DATA through inverters; bits 6/7
-    /// read CLK/DATA back. No serial devices yet, so only the C64 pulls the lines.
-    pub fn cia2_pa_pins(&self) -> u8 {
+    /// IEC lines the C64 pulls low: CIA2 PA3/4/5 drive ATN/CLK/DATA through inverters.
+    #[inline]
+    pub fn c64_iec_pulls(&self) -> u8 {
         let out = self.cia2.pa_out();
-        let mut pins = out;
+        let mut p = 0;
+        if out & 0x08 != 0 {
+            p |= drive::IEC_ATN;
+        }
         if out & 0x10 != 0 {
-            pins &= !0x40;
+            p |= drive::IEC_CLK;
         }
         if out & 0x20 != 0 {
+            p |= drive::IEC_DATA;
+        }
+        p
+    }
+
+    /// CIA2 port A pins: bits 6/7 read the CLK/DATA lines (as of the drives' last
+    /// catch-up – reads of $DD00 sync first).
+    pub fn cia2_pa_pins(&self) -> u8 {
+        let c64 = self.c64_iec_pulls();
+        let lines = c64 | self.iec.pulls(c64 & drive::IEC_ATN != 0);
+        let mut pins = self.cia2.pa_out();
+        if lines & drive::IEC_CLK != 0 {
+            pins &= !0x40;
+        }
+        if lines & drive::IEC_DATA != 0 {
             pins &= !0x80;
         }
         pins
+    }
+
+    /// Before a CIA2 port read in the current cycle: run the drive cycles that end
+    /// before the CIA samples its pins.
+    #[inline]
+    fn sync_drives_read(&mut self) {
+        let c64 = self.c64_iec_pulls();
+        let t = (self.now + 1) * drive::C64_CYCLE_UNITS - IEC_READ_OFFSET;
+        self.iec.catch_up(t, c64);
+    }
+
+    /// Before a CIA2 port write in the current cycle (the outputs change at its end):
+    /// run the drive cycles that sample their pins before that.
+    #[inline]
+    fn sync_drives_write(&mut self) {
+        let c64 = self.c64_iec_pulls();
+        let t = (self.now + 1) * drive::C64_CYCLE_UNITS + IEC_WRITE_OFFSET;
+        self.iec.catch_up(t, c64);
     }
 
     fn cia_port(&self, cia: u8, reg: u8) -> Option<u8> {
@@ -192,14 +241,20 @@ impl C64Bus {
             0x4..=0x7 => self.sid.write(reg, value, self.now),
             0x8..=0xB => self.color[(addr & 0x3FF) as usize] = value & 0x0F,
             0xC => self.cia1.write(reg, value),
-            0xD => self.cia2.write(reg, value),
+            0xD => {
+                if reg & 0x0D == 0 {
+                    // $DD00 / $DD02: the drives see the old lines up to this cycle.
+                    self.sync_drives_write();
+                }
+                self.cia2.write(reg, value)
+            }
             _ => {}
         }
     }
 
     /// VIC bank base address (CIA2 PA0/PA1 pins, inverted).
     pub fn vic_bank(&self) -> u16 {
-        ((!self.cia2_pa_pins() & 3) as u16) << 14
+        ((!self.cia2.pa_out() & 3) as u16) << 14
     }
 
     /// VIC φ1 half: fetch, BA, pixels; leaves the fetched byte on the bus.
@@ -278,6 +333,9 @@ impl C64Bus {
         if (0xDC00..0xDE00).contains(&addr) && self.map.read[(addr >> 12) as usize] == Target::Io {
             let reg = addr as u8;
             let cia = if addr < 0xDD00 { 1 } else { 2 };
+            if cia == 2 && reg & 0x0F == 0 {
+                self.sync_drives_read();
+            }
             if let Some(v) = self.cia_port(cia, reg) {
                 return v;
             }
@@ -372,6 +430,30 @@ impl C64 {
         self.bus.cia1 = Cia::new(self.bus.cia1.model);
         self.bus.cia2 = Cia::new(self.bus.cia2.model);
         self.bus.sid.reset();
+        // The reset line is on the IEC bus too.
+        self.sync_drives();
+        self.bus.iec.reset();
+    }
+
+    /// Attach a 1541 with the given DOS ROM as `device` (8 or 9), or remove it (`None`).
+    pub fn set_drive(&mut self, device: u8, rom: Option<DosRom>) {
+        let c64 = self.bus.c64_iec_pulls();
+        let drive = rom.map(|r| Drive::new(r, device));
+        let t = self.cpu.cycles * drive::C64_CYCLE_UNITS;
+        self.bus.iec.set_drive(device, drive, t, c64);
+    }
+
+    pub fn drive(&self, device: u8) -> Option<&Drive> {
+        self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref()
+    }
+
+    /// Catch the drives up to the current cycle (done automatically at `$DD00`
+    /// accesses and at the end of [`C64::run_cycles`]; call before inspecting a drive).
+    pub fn sync_drives(&mut self) {
+        let c64 = self.bus.c64_iec_pulls();
+        self.bus
+            .iec
+            .catch_up(self.cpu.cycles * drive::C64_CYCLE_UNITS, c64);
     }
 
     #[inline]
@@ -421,6 +503,7 @@ impl C64 {
         for _ in 0..n {
             self.tick();
         }
+        self.sync_drives();
     }
 }
 

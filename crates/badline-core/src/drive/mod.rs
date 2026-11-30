@@ -1,0 +1,333 @@
+//! Commodore 1541 / 1541-II disk drive: 6502, 2 KiB RAM, 16 KiB DOS ROM, two 6522 VIAs.
+//!
+//! The drive runs at exactly 1.000 MHz (16 MHz crystal / 16); the PAL C64 at
+//! 17.734475 MHz / 18. [`Iec`] owns the drives and catches them up lazily: the drive
+//! only sees the C64 through its IEC outputs (CIA2 port A writes) and the C64 only sees
+//! the drive through `$DD00` reads, so syncing before those accesses is exact.
+//!
+//! Sub-cycle rule: port pins change and are sampled at the end of a cycle (φ2 falling
+//! edge). The drive ticks that end inside C64 cycle `k` (fraction accumulator, see
+//! [`Iec::catch_up`]) therefore run *before* the C64's CPU access of cycle `k`: they
+//! don't see a C64 write of cycle `k`, and a C64 read in `k` sees their writes.
+//!
+//! Address decoding (VICE `drive/openbus`): A15 selects the ROM (16 KiB, mirrored at
+//! $8000), A13/A14 are ignored; below that A11/A12 = 00 is RAM ($0000-$07FF), A11/A12 =
+//! 11 the VIAs (A10: $1800 VIA1, $1C00 VIA2, each mirrored every 16 bytes), the rest is
+//! open bus (the last value on the data bus).
+
+pub mod via;
+
+use crate::cpu::{Bus, Cpu};
+use via::Via;
+
+/// Drive CPU clock in Hz.
+pub const DRIVE_CLOCK_HZ: u32 = 1_000_000;
+/// Common time base: one C64 cycle (17.734475 MHz / 18) and one drive cycle (1 MHz)
+/// in units of 1 / (18 * 10^6 * 17 734 475 / 25) s – both integers, so the ratio is exact.
+pub const C64_CYCLE_UNITS: u64 = 18_000_000;
+pub const DRIVE_CYCLE_UNITS: u64 = 17_734_475;
+
+pub const DOS_ROM_SIZE: usize = 0x4000;
+
+/// IEC bus lines as a bit mask of *pulled low* lines.
+pub const IEC_ATN: u8 = 0x01;
+pub const IEC_CLK: u8 = 0x02;
+pub const IEC_DATA: u8 = 0x04;
+
+/// DOS ROM image ($C000-$FFFF).
+#[derive(Clone)]
+pub struct DosRom(pub Box<[u8; DOS_ROM_SIZE]>);
+
+impl DosRom {
+    /// A 16 KiB image (1541-II 251968-03) or the two 8 KiB halves of the original
+    /// 1541 (325302-01 at $C000 + 901229-0x at $E000) concatenated.
+    pub fn new(data: &[u8]) -> Result<Self, String> {
+        let v: Box<[u8]> = data.into();
+        v.try_into()
+            .map(DosRom)
+            .map_err(|_| format!("drive ROM must be {DOS_ROM_SIZE} bytes, got {}", data.len()))
+    }
+
+    /// Synthetic ROM for tests: filled with `fill`, reset vector at `reset`.
+    pub fn synthetic(fill: u8, reset: u16) -> Self {
+        let mut r = Box::new([fill; DOS_ROM_SIZE]);
+        r[0x3FFC] = reset as u8;
+        r[0x3FFD] = (reset >> 8) as u8;
+        DosRom(r)
+    }
+}
+
+/// Everything on the drive CPU's side of the bus.
+#[derive(Clone)]
+pub struct DriveBus {
+    pub ram: Box<[u8; 0x800]>,
+    pub rom: DosRom,
+    /// VIA1 ($1800): serial bus. PB0 DATA IN, PB1 DATA OUT, PB2 CLK IN, PB3 CLK OUT,
+    /// PB4 ATN acknowledge, PB5/PB6 device number jumpers, PB7 + CA1 ATN IN.
+    pub via1: Via,
+    /// VIA2 ($1C00): disk controller. PA GCR data, PB0/1 stepper, PB2 motor, PB3 LED,
+    /// PB4 write protect, PB5/6 density, PB7 SYNC, CA1 byte ready, CA2 SO enable,
+    /// CB2 read/write mode.
+    pub via2: Via,
+    /// Last value on the data bus (open bus reads).
+    pub data: u8,
+}
+
+impl DriveBus {
+    /// Side-effect-free read (debugger).
+    pub fn peek(&self, addr: u16) -> u8 {
+        if addr & 0x8000 != 0 {
+            return self.rom.0[(addr & 0x3FFF) as usize];
+        }
+        match addr & 0x1C00 {
+            0x0000 | 0x0400 => self.ram[(addr & 0x7FF) as usize],
+            0x1800 => self.via1.peek(addr as u8),
+            0x1C00 => self.via2.peek(addr as u8),
+            _ => self.data,
+        }
+    }
+}
+
+impl Bus for DriveBus {
+    #[inline]
+    fn read(&mut self, addr: u16) -> u8 {
+        let v = if addr & 0x8000 != 0 {
+            self.rom.0[(addr & 0x3FFF) as usize]
+        } else {
+            match addr & 0x1C00 {
+                0x0000 | 0x0400 => self.ram[(addr & 0x7FF) as usize],
+                0x1800 => self.via1.read(addr as u8),
+                0x1C00 => self.via2.read(addr as u8),
+                _ => self.data,
+            }
+        };
+        self.data = v;
+        v
+    }
+
+    #[inline]
+    fn write(&mut self, addr: u16, value: u8) {
+        self.data = value;
+        if addr & 0x8000 != 0 {
+            return;
+        }
+        match addr & 0x1C00 {
+            0x0000 | 0x0400 => self.ram[(addr & 0x7FF) as usize] = value,
+            0x1800 => self.via1.write(addr as u8, value),
+            0x1C00 => self.via2.write(addr as u8, value),
+            _ => {}
+        }
+    }
+}
+
+/// One 1541.
+#[derive(Clone)]
+pub struct Drive {
+    pub cpu: Cpu,
+    pub bus: DriveBus,
+    /// Device number (8-11), wired to VIA1 PB5/PB6.
+    pub device: u8,
+}
+
+impl Drive {
+    pub fn new(rom: DosRom, device: u8) -> Self {
+        let mut d = Drive {
+            cpu: Cpu::new(),
+            bus: DriveBus {
+                ram: Box::new([0; 0x800]),
+                rom,
+                via1: Via::new(),
+                via2: Via::new(),
+                data: 0xFF,
+            },
+            device,
+        };
+        d.update_inputs(0);
+        d
+    }
+
+    /// Reset line (IEC RESET, pulled by the C64's reset).
+    pub fn reset(&mut self) {
+        self.cpu.reset();
+        self.bus.via1.reset();
+        self.bus.via2.reset();
+    }
+
+    /// IEC lines this drive pulls low, given the ATN line state (the ATN acknowledge
+    /// XOR pulls DATA while ATN IN and ATNA differ).
+    #[inline]
+    pub fn pulls(&self, atn_low: bool) -> u8 {
+        let pb = self.bus.via1.pb_out();
+        let mut p = 0;
+        if pb & 0x08 != 0 {
+            p |= IEC_CLK;
+        }
+        if pb & 0x02 != 0 || atn_low != (pb & 0x10 != 0) {
+            p |= IEC_DATA;
+        }
+        p
+    }
+
+    /// Feed the bus line state (mask of lines low) into VIA1.
+    #[inline]
+    fn update_inputs(&mut self, lines: u8) {
+        let jumpers = ((self.device.wrapping_sub(8)) & 3) << 5;
+        let mut pb = 0x1A | jumpers;
+        if lines & IEC_DATA != 0 {
+            pb |= 0x01;
+        }
+        if lines & IEC_CLK != 0 {
+            pb |= 0x04;
+        }
+        let atn = lines & IEC_ATN != 0;
+        if atn {
+            pb |= 0x80;
+        }
+        self.bus.via1.pb_in = pb;
+        self.bus.via1.set_ca1(atn);
+        // No disk mechanics yet: write protect sensor open, no SYNC.
+        self.bus.via2.pb_in = 0x9F | 0x60;
+    }
+
+    /// One drive cycle with the given IEC line state.
+    #[inline]
+    pub fn tick(&mut self, lines: u8) {
+        self.update_inputs(lines);
+        self.cpu.irq = self.bus.via1.irq() || self.bus.via2.irq();
+        self.cpu.tick(&mut self.bus);
+        self.bus.via1.tick();
+        self.bus.via2.tick();
+    }
+
+    /// Drive LED (VIA2 PB3).
+    pub fn led(&self) -> bool {
+        self.bus.via2.pb_out() & 0x08 != 0
+    }
+
+    /// Spindle motor (VIA2 PB2).
+    pub fn motor(&self) -> bool {
+        self.bus.via2.pb_out() & 0x04 != 0
+    }
+}
+
+/// The serial bus with the drives attached to it, clocked lazily against the C64.
+///
+/// Drive cycle `j` occupies `[j, j + 1) * DRIVE_CYCLE_UNITS` on the common time base,
+/// C64 cycle `k` `[k, k + 1) * C64_CYCLE_UNITS`. Port outputs change at the end of a
+/// cycle; [`Iec::catch_up`] runs every drive cycle that ends by a given time.
+#[derive(Clone, Default)]
+pub struct Iec {
+    /// Drives #8 and #9.
+    pub drives: [Option<Box<Drive>>; 2],
+    /// Drive cycles run so far (all drives tick in lockstep).
+    ticks: u64,
+}
+
+impl Iec {
+    pub fn has_drives(&self) -> bool {
+        self.drives.iter().any(Option::is_some)
+    }
+
+    /// Attach (or with `None` remove) the drive with device number 8 or 9 at time `t`
+    /// (the other drives are caught up first; `c64` = lines the C64 pulls low).
+    pub fn set_drive(&mut self, device: u8, drive: Option<Drive>, t: u64, c64: u8) {
+        self.catch_up(t, c64);
+        self.ticks = self.ticks.max(t / DRIVE_CYCLE_UNITS);
+        let slot = (device.clamp(8, 9) - 8) as usize;
+        self.drives[slot] = drive.map(Box::new);
+    }
+
+    /// Lines the drives pull low with the given ATN state (the ATN acknowledge logic is
+    /// combinational, so a C64 ATN change acts at once).
+    #[inline]
+    pub fn pulls(&self, atn_low: bool) -> u8 {
+        self.drives
+            .iter()
+            .flatten()
+            .fold(0, |p, d| p | d.pulls(atn_low))
+    }
+
+    /// Run every drive cycle that ends by time `t` (common time base). `c64` = lines
+    /// the C64 pulls low during that time.
+    #[inline]
+    pub fn catch_up(&mut self, t: u64, c64: u8) {
+        let target = t / DRIVE_CYCLE_UNITS;
+        if target <= self.ticks {
+            return;
+        }
+        if !self.has_drives() {
+            self.ticks = target;
+            return;
+        }
+        self.run(target, c64);
+    }
+
+    #[inline(never)]
+    fn run(&mut self, target: u64, c64: u8) {
+        let atn = c64 & IEC_ATN != 0;
+        while self.ticks < target {
+            self.ticks += 1;
+            let lines = c64 | self.pulls(atn);
+            for d in self.drives.iter_mut().flatten() {
+                d.tick(lines);
+            }
+        }
+    }
+
+    /// Reset line (C64 reset button / power cycle of the bus).
+    pub fn reset(&mut self) {
+        for d in self.drives.iter_mut().flatten() {
+            d.reset();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clock_ratio_is_exact() {
+        let mut iec = Iec::default();
+        iec.set_drive(
+            8,
+            Some(Drive::new(DosRom::synthetic(0xEA, 0xC000), 8)),
+            0,
+            0,
+        );
+        // 17 734 475 / 25 C64 cycles are exactly 18 * 10^6 / 25 drive cycles.
+        iec.catch_up(709_378 * C64_CYCLE_UNITS, 0);
+        assert_eq!(iec.drives[0].as_ref().unwrap().cpu.cycles, 719_998);
+        iec.catch_up(709_379 * C64_CYCLE_UNITS, 0);
+        assert_eq!(iec.drives[0].as_ref().unwrap().cpu.cycles, 720_000);
+    }
+
+    #[test]
+    fn memory_map_and_open_bus() {
+        let mut b = Drive::new(DosRom::synthetic(0x60, 0xC000), 8).bus;
+        b.write(0x0123, 0x42);
+        assert_eq!(b.read(0x2123), 0x42, "A13 ignored");
+        b.write(0x0923, 0x17);
+        assert_eq!(b.read(0x0123), 0x42, "no RAM at $0800");
+        b.write(0x07FF, 0x99);
+        b.read(0x07FF);
+        assert_eq!(b.read(0x1000), 0x99, "open bus = last bus value");
+        assert_eq!(b.read(0x8000), 0x60);
+        assert_eq!(b.read(0xBFFC), 0x00);
+        b.write(0x1803, 0x5A);
+        assert_eq!(b.read(0x1813), 0x5A, "VIA1 mirror");
+    }
+
+    #[test]
+    fn atn_acknowledge_pulls_data() {
+        let mut d = Drive::new(DosRom::synthetic(0xEA, 0xC000), 8);
+        d.bus.via1.write(2, 0x1A);
+        assert_eq!(d.pulls(false), 0);
+        assert_eq!(d.pulls(true), IEC_DATA);
+        d.bus.via1.write(0, 0x10); // ATNA
+        assert_eq!(d.pulls(true), 0);
+        assert_eq!(d.pulls(false), IEC_DATA);
+        d.bus.via1.write(0, 0x08);
+        assert_eq!(d.pulls(false), IEC_CLK);
+    }
+}

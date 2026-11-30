@@ -6,6 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use badline_core::c64::Roms;
+use badline_core::drive::DosRom;
 use sha2::{Digest, Sha256};
 
 pub struct RomInfo {
@@ -49,6 +50,79 @@ pub const STOCK: [RomInfo; 3] = [
         url: "https://www.zimmers.net/anonftp/pub/cbm/firmware/computers/c64/characters.901225-01.bin",
     },
 ];
+
+/// 1541 DOS ROMs: the 1541-II image (default) and the two halves of the original
+/// 1541 (CRC32 899fa3c5 / 29ae9752 / 361c9f37).
+pub const DRIVE: [RomInfo; 3] = [
+    RomInfo {
+        slot: "1541-II",
+        part: "251968-03",
+        size: 0x4000,
+        sha256: "326c289c38753323d7e8167897447cf61ef35189d82eb8d75210ece949adda7c",
+        names: &["1541-II.251968-03.bin", "dos1541-II"],
+        url: "https://www.zimmers.net/anonftp/pub/cbm/firmware/drives/new/1541/1541-II.251968-03.bin",
+    },
+    RomInfo {
+        slot: "1541-lo",
+        part: "325302-01",
+        size: 0x2000,
+        sha256: "6fa7b07aff92da66b0a28a52bb3c82ffe310ab0fad2cc473b40137a8d299c7e5",
+        names: &["1541-c000.325302-01.bin"],
+        url: "https://www.zimmers.net/anonftp/pub/cbm/firmware/drives/new/1541/1541-c000.325302-01.bin",
+    },
+    RomInfo {
+        slot: "1541-hi",
+        part: "901229-05",
+        size: 0x2000,
+        sha256: "f973fe75aa79efc863a2f24e3bf7a90dba802a2049a32283182c2924a3d45935",
+        names: &["1541-e000.901229-05.bin"],
+        url: "https://www.zimmers.net/anonftp/pub/cbm/firmware/drives/new/1541/1541-e000.901229-05.bin",
+    },
+];
+
+/// Drive ROM variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveModel {
+    /// 1541-II (251968-03), the default.
+    Ii,
+    /// Original 1541 (325302-01 + 901229-05).
+    Original,
+}
+
+fn read_slot(dir: &Path, info: &RomInfo) -> Result<Vec<u8>, String> {
+    let path = match find(dir, info) {
+        Found::Stock(p) | Found::Custom(p, _) => p,
+        Found::WrongSize(p, n) => {
+            return Err(format!(
+                "{}: {n} bytes, expected {}",
+                p.display(),
+                info.size
+            ));
+        }
+        Found::Missing => {
+            return Err(format!(
+                "{} ROM not found in {} – run `badline roms fetch` (downloads the \
+                 original Commodore ROMs from zimmers.net) or point --roms/BADLINE_ROMS \
+                 at your own copies",
+                info.slot,
+                dir.display()
+            ));
+        }
+    };
+    std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Load the DOS ROM of a 1541 from `dir`.
+pub fn load_dos(dir: &Path, model: DriveModel) -> Result<DosRom, String> {
+    match model {
+        DriveModel::Ii => DosRom::new(&read_slot(dir, &DRIVE[0])?),
+        DriveModel::Original => {
+            let mut d = read_slot(dir, &DRIVE[1])?;
+            d.extend(read_slot(dir, &DRIVE[2])?);
+            DosRom::new(&d)
+        }
+    }
+}
 
 fn sha256_hex(data: &[u8]) -> String {
     Sha256::digest(data)
@@ -125,33 +199,14 @@ pub fn find(dir: &Path, info: &RomInfo) -> Found {
 pub fn load(dir: &Path) -> Result<Roms, String> {
     let mut images = Vec::new();
     for info in &STOCK {
-        let path = match find(dir, info) {
-            Found::Stock(p) | Found::Custom(p, _) => p,
-            Found::WrongSize(p, n) => {
-                return Err(format!(
-                    "{}: {n} bytes, expected {}",
-                    p.display(),
-                    info.size
-                ));
-            }
-            Found::Missing => {
-                return Err(format!(
-                    "{} ROM not found in {} – run `badline roms fetch` (downloads the \
-                     original Commodore ROMs from zimmers.net) or point --roms/BADLINE_ROMS \
-                     at your own copies",
-                    info.slot,
-                    dir.display()
-                ));
-            }
-        };
-        images.push(std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?);
+        images.push(read_slot(dir, info)?);
     }
     Roms::new(&images[0], &images[1], &images[2])
 }
 
 pub fn status(dir: &Path) -> String {
     let mut out = format!("ROM directory: {}\n", dir.display());
-    for info in &STOCK {
+    for info in STOCK.iter().chain(&DRIVE) {
         let s = match find(dir, info) {
             Found::Stock(p) => format!("ok ({}, {})", info.part, p.display()),
             Found::Custom(p, sum) => format!("custom image {} (sha256 {sum})", p.display()),
@@ -167,7 +222,7 @@ pub fn status(dir: &Path) -> String {
 pub fn fetch(dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut out = String::new();
-    for info in &STOCK {
+    for info in STOCK.iter().chain(&DRIVE) {
         if !matches!(find(dir, info), Found::Missing) {
             out.push_str(&format!("{}: present, skipped\n", info.slot));
             continue;

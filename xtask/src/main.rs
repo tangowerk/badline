@@ -29,6 +29,7 @@ const TESTPROGS_SCOPE: &[&str] = &[
     "general/",
     "C64/",
     "SID/",
+    "drive/",
 ];
 
 fn root() -> PathBuf {
@@ -169,14 +170,26 @@ fn fetch_testprogs(dir: &Path) -> Result<(), String> {
             continue;
         };
         let rel = rel.trim_end_matches('/');
+        // Disk images: only D64/G64 for drive tests (P64 and cartridges are out of scope).
+        let images: Vec<&str> = f
+            .iter()
+            .filter_map(|o| o.strip_prefix("mountd64:").or(o.strip_prefix("mountg64:")))
+            .collect();
+        let other_mount = f.iter().any(|o| {
+            o.starts_with("mount") && !o.starts_with("mountd64:") && !o.starts_with("mountg64:")
+        });
         if name.is_empty()
             || !TESTPROGS_SCOPE.iter().any(|s| rel.starts_with(s))
             || rel.starts_with("C64/carts")
-            || f.iter().any(|o| o.starts_with("mount"))
+            || other_mount
+            || (!images.is_empty() && !rel.starts_with("drive/"))
         {
             continue;
         }
         let job = |p: String| (format!("{TESTPROGS_URL}/{p}"), dir.join(&p));
+        for img in images {
+            prgs.push(job(format!("{rel}/{img}")));
+        }
         match *kind {
             "exitcode" => prgs.push(job(format!("{rel}/{name}"))),
             "screenshot" => {

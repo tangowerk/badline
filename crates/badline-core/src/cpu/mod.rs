@@ -67,6 +67,8 @@ pub struct Cpu {
     pub nmi: bool,
     /// RDY input, `true` = ready. When low, read cycles are stalled (repeated next tick).
     pub rdy: bool,
+    /// SO (set overflow) input, `true` = asserted (low). A falling edge sets V.
+    pub so: bool,
     /// Magic constant ORed into A by ANE.
     pub ane_magic: u8,
     /// Magic constant ORed into A by LXA.
@@ -86,6 +88,7 @@ pub struct Cpu {
     jammed: bool,
 
     nmi_prev: bool,
+    so_prev: bool,
     nmi_pending: bool,
     /// Interrupt poll result of the previous cycle.
     int_sample: bool,
@@ -124,6 +127,7 @@ impl Cpu {
             irq: false,
             nmi: false,
             rdy: true,
+            so: false,
             ane_magic: ANE_LXA_MAGIC,
             lxa_magic: ANE_LXA_MAGIC,
             cycles: 0,
@@ -137,6 +141,7 @@ impl Cpu {
             crossed: false,
             jammed: false,
             nmi_prev: false,
+            so_prev: false,
             nmi_pending: false,
             int_sample: false,
             int_take: false,
@@ -187,6 +192,14 @@ impl Cpu {
             self.nmi_pending = true;
         }
         self.nmi_prev = self.nmi;
+        // SO edge: V is set before this cycle's work, so an instruction finishing in
+        // this cycle (CLV, PLP, ADC…) overrides it (verify against the 1541's BVC loops).
+        if self.so != self.so_prev {
+            self.so_prev = self.so;
+            if self.so {
+                self.p |= V;
+            }
+        }
         self.cycles += 1;
 
         // Still stalled on the same read: the step is a pure function of the restored

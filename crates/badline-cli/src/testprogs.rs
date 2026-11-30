@@ -29,6 +29,7 @@ const SCOPE: &[&str] = &[
     "general/",
     "C64/",
     "SID/",
+    "drive/",
 ];
 
 /// Pepto's PAL palette as used by VICE for the reference screenshots (`pepto-pal.vpl`).
@@ -131,6 +132,11 @@ impl Entry {
             }
         }
         None
+    }
+
+    /// Entries under `drive/` run with a true-drive 1541 as device 8.
+    pub fn needs_drive(&self) -> bool {
+        self.dir.starts_with("drive/") || self.dir == "drive"
     }
 
     pub fn cia_model(&self) -> CiaModel {
@@ -419,13 +425,47 @@ pub struct Run {
     pub ram: Vec<u8>,
 }
 
-/// Boot a C64 to READY (the start state every test is cloned from).
-pub fn boot(roms: badline_core::c64::Roms) -> Result<C64, String> {
-    let mut m = C64::new(roms);
-    if !m.run_until_ready(5_000_000) {
-        return Err("C64 did not reach READY".into());
+/// Start states every test is cloned from: a C64 at READY, and (if a DOS ROM is
+/// available) the same with a 1541 as device 8.
+pub struct Booted {
+    pub plain: C64,
+    pub drive: Option<C64>,
+}
+
+impl Booted {
+    pub fn for_entry(&self, e: &Entry) -> Result<&C64, String> {
+        if e.needs_drive() {
+            self.drive
+                .as_ref()
+                .ok_or_else(|| "no 1541 DOS ROM (badline roms fetch)".to_string())
+        } else {
+            Ok(&self.plain)
+        }
     }
-    Ok(m)
+}
+
+/// Boot a C64 to READY (the start state every test is cloned from).
+pub fn boot(
+    roms: badline_core::c64::Roms,
+    dos: Option<badline_core::drive::DosRom>,
+) -> Result<Booted, String> {
+    let ready = |mut m: C64| {
+        if m.run_until_ready(5_000_000) {
+            Ok(m)
+        } else {
+            Err("C64 did not reach READY".to_string())
+        }
+    };
+    let plain = ready(C64::new(roms.clone()))?;
+    let drive = match dos {
+        Some(dos) => {
+            let mut m = C64::new(roms);
+            m.set_drive(8, Some(dos));
+            Some(ready(m)?)
+        }
+        None => None,
+    };
+    Ok(Booted { plain, drive })
 }
 
 fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run {
@@ -495,8 +535,14 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
 }
 
 /// Run one entry (with start-phase retries for phase-sensitive tests).
-pub fn run_entry(booted: &C64, root: &Path, e: &Entry) -> Run {
-    let prg = match std::fs::read(e.prg_path(root)) {
+pub fn run_entry(booted: &Booted, root: &Path, e: &Entry) -> Run {
+    let prg = booted.for_entry(e).and_then(|m| {
+        Ok((
+            m,
+            std::fs::read(e.prg_path(root)).map_err(|err| err.to_string())?,
+        ))
+    });
+    let (booted, prg) = match prg {
         Ok(p) => p,
         Err(err) => {
             return Run {
@@ -528,7 +574,7 @@ pub fn run_entry(booted: &C64, root: &Path, e: &Entry) -> Run {
 
 /// Run entries on `workers` threads; `report` is called (serialised) after each one.
 pub fn run_all(
-    booted: &C64,
+    booted: &Booted,
     root: &Path,
     entries: &[Entry],
     workers: usize,

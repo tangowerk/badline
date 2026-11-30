@@ -396,7 +396,7 @@ fn u64_side(o: &Options, prg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
 
 fn badline_side(o: &Options, prg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     let roms = badline_cli::roms::load(&crate::root().join("roms"))?;
-    let mut m: C64 = tp::boot(roms)?;
+    let mut m: C64 = tp::boot(roms, None)?.plain;
     m.load_prg(prg)?;
     m.type_text_buffered("RUN\n", 1_000_000);
     let limit = m.cpu.cycles + (o.timeout * 985_248.0) as u64;
