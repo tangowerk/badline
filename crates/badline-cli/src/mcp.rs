@@ -40,6 +40,7 @@ pub fn serve(listen: &str, roms_dir: PathBuf) -> Result<(), String> {
         m,
         roms_dir,
         session: format!("badline-{}", std::process::id()),
+        host_dirs: [None, None],
     };
 
     for mut req in server.incoming_requests() {
@@ -119,6 +120,8 @@ struct State {
     m: Mach,
     roms_dir: PathBuf,
     session: String,
+    /// Host directories on virtual drives 8/9 (changes are written back after each call).
+    host_dirs: [Option<PathBuf>; 2],
 }
 
 fn header(k: &str, v: &str) -> Header {
@@ -186,6 +189,17 @@ impl State {
                 } else {
                     self.call_tool(name, &args)
                         .map(|text| json!([{"type":"text","text":text}]))
+                };
+                let r = match (r, self.sync_host_dirs()) {
+                    (Ok(c), Ok(note)) if !note.is_empty() => {
+                        let mut c = c;
+                        if let Some(arr) = c.as_array_mut() {
+                            arr.push(json!({"type":"text","text":note}));
+                        }
+                        Ok(c)
+                    }
+                    (Ok(_), Err(e)) => Err(e),
+                    (r, _) => r,
                 };
                 Ok(match r {
                     Ok(content) => json!({"content": content}),
@@ -257,6 +271,67 @@ impl State {
         Ok(())
     }
 
+    /// Write pending host-directory changes of the virtual drives back to disk.
+    fn sync_host_dirs(&mut self) -> Result<String, String> {
+        let Mach::C64(m) = &mut self.m else {
+            return Ok(String::new());
+        };
+        let mut out = String::new();
+        for (i, dir) in self.host_dirs.iter().enumerate() {
+            if let Some(dir) = dir {
+                out.push_str(&util::apply_host_changes(m, 8 + i as u8, dir)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Attach (or update) a virtual drive: storage from `path` (image or directory,
+    /// "blank" = unformatted D64, None = keep), traps on/off (None = keep, default on).
+    fn attach_vdrive(
+        &mut self,
+        device: u8,
+        path: Option<&str>,
+        write_protect: bool,
+        traps: Option<bool>,
+    ) -> Result<String, String> {
+        use badline_core::vdrive::{Storage, VDrive, fs::Image};
+        let storage = match path {
+            None => None,
+            Some("blank") => Some(Storage::Image {
+                img: Image::blank(),
+                write_protect,
+                dirty: false,
+            }),
+            Some(p) => Some(util::vdrive_storage(
+                std::path::Path::new(p),
+                write_protect,
+            )?),
+        };
+        let slot = (device - 8) as usize;
+        self.sync_host_dirs()?;
+        if path.is_some() {
+            self.host_dirs[slot] = path
+                .map(std::path::Path::new)
+                .filter(|p| p.is_dir())
+                .map(std::path::Path::to_path_buf);
+        }
+        let m = self.m.c64()?;
+        if m.vdrive(device).is_none() {
+            m.set_vdrive(device, Some(VDrive::new(device)));
+        }
+        let v = m.vdrive_mut(device).unwrap();
+        if let Some(st) = storage {
+            v.dos.storage = st;
+        }
+        if let Some(t) = traps {
+            v.traps = t;
+        }
+        Ok(match path {
+            Some(p) => format!("{p} on virtual drive {device}\n"),
+            None => String::new(),
+        })
+    }
+
     fn insert_disk(
         &mut self,
         device: u8,
@@ -264,6 +339,9 @@ impl State {
         dos: Option<&str>,
         write_protect: bool,
     ) -> Result<String, String> {
+        if dos.is_none() && self.m.c64()?.vdrive(device).is_some() {
+            return self.attach_vdrive(device, Some(path), write_protect, None);
+        }
         let mut disk = if path == "blank" {
             badline_core::media::Disk::blank()
         } else {
@@ -313,6 +391,8 @@ impl State {
                     "c64" => {
                         let power_on = flag("power_on") || !matches!(self.m, Mach::C64(_));
                         if power_on {
+                            self.sync_host_dirs()?;
+                            self.host_dirs = [None, None];
                             self.m = Mach::C64(new_c64(&self.roms_dir)?);
                             out.push_str("C64 powered on\n");
                         }
@@ -699,10 +779,33 @@ impl State {
                     return Err("device must be 8 or 9".into());
                 }
                 let mut out = String::new();
+                let path = a.get("path").and_then(Value::as_str);
+                let traps = a.get("traps").and_then(Value::as_bool);
+                let want_vdrive = flag("vdrive")
+                    || path.is_some_and(|p| std::path::Path::new(p).is_dir())
+                    || (traps.is_some() && self.m.c64()?.vdrive(device).is_some());
                 if flag("remove_drive") {
-                    self.m.c64()?.set_drive(device, None);
+                    self.sync_host_dirs()?;
+                    self.host_dirs[(device - 8) as usize] = None;
+                    let m = self.m.c64()?;
+                    m.set_drive(device, None);
+                    m.set_vdrive(device, None);
                     out.push_str(&format!("drive {device} removed\n"));
-                } else if let Some(path) = a.get("path").and_then(Value::as_str) {
+                } else if want_vdrive {
+                    out.push_str(&self.attach_vdrive(
+                        device,
+                        path,
+                        flag("write_protect"),
+                        traps,
+                    )?);
+                } else if flag("eject") && self.m.c64()?.vdrive(device).is_some() {
+                    self.sync_host_dirs()?;
+                    self.host_dirs[(device - 8) as usize] = None;
+                    if let Some(v) = self.m.c64()?.vdrive_mut(device) {
+                        v.dos.storage = badline_core::vdrive::Storage::Empty;
+                    }
+                    out.push_str("disk ejected\n");
+                } else if let Some(path) = path {
                     let dos = a.get("dos").and_then(Value::as_str);
                     out.push_str(&self.insert_disk(device, path, dos, flag("write_protect"))?);
                 } else if flag("eject") {
@@ -744,7 +847,12 @@ impl State {
                             path.display()
                         ));
                     }
-                    out.push_str(&util::save_disk(self.m.c64()?, device, path)?);
+                    let m = self.m.c64()?;
+                    if m.vdrive(device).is_some() {
+                        out.push_str(&util::save_vdrive_disk(m, device, path)?);
+                    } else {
+                        out.push_str(&util::save_disk(m, device, path)?);
+                    }
                 }
                 if flag("autoload") {
                     self.m.c64()?.autoload(device, MAX_RUN_CYCLES)?;
@@ -753,6 +861,19 @@ impl State {
                 let m = self.m.c64()?;
                 m.sync_drives();
                 for dev in 8..=9u8 {
+                    if let Some(v) = m.vdrive(dev) {
+                        out.push_str(&format!(
+                            "drive {dev}: virtual drive, {}{}, KERNAL traps {}, status \"{}\"\n",
+                            v.dos.storage.describe(),
+                            match &self.host_dirs[(dev - 8) as usize] {
+                                Some(p) => format!(" at {}", p.display()),
+                                None => String::new(),
+                            },
+                            if v.traps { "on" } else { "off" },
+                            v.dos.status_text()
+                        ));
+                        continue;
+                    }
                     match m.drive(dev) {
                         None => out.push_str(&format!("drive {dev}: not attached\n")),
                         Some(d) => out.push_str(&format!(
@@ -995,8 +1116,8 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"address":addr,"hex":{"type":"string"}},"required":["address","hex"]}},
         {"name":"read_memory","description":"Hex dump of memory (VICE monitor style), up to 4096 bytes. view: 'cpu' (default, current banking incl. ROM/I/O), 'ram' (C64: underlying RAM), 'drive8'/'drive9' (1541 CPU view: RAM, VIAs, DOS ROM).",
          "inputSchema":{"type":"object","properties":{"address":addr,"length":{"type":["string","integer"]},"view":{"type":"string","enum":["cpu","ram","drive8","drive9"]}},"required":["address"]}},
-        {"name":"disk","description":"C64 1541 true-drive emulation (devices 8/9). path = insert a .d64/.g64/.scp (attaches a drive and boots its DOS if needed; path \"blank\" = unformatted disk; write_protect=true covers the notch); save = write the disk incl. everything the drive wrote to a new file (.d64 if every sector decodes cleanly, else .g64, or .scp for the exact flux; existing files only with overwrite=true); eject=true removes the disk; remove_drive=true unplugs the drive; dos 'ii' (1541-II, default) or 'original' attaches with that ROM; autoload=true types LOAD\"*\",<device>,1, waits for it and types RUN (programs that start themselves are fine). Mechanics: rpm (250-350, default 300), wobble/noise (seeded speed wobble and read noise, both on by default), seed. Always returns the drive state (disk, head track, motor, LED, drive PC).",
-         "inputSchema":{"type":"object","properties":{"device":{"type":"integer","enum":[8,9]},"path":{"type":"string"},"eject":{"type":"boolean"},"remove_drive":{"type":"boolean"},"dos":{"type":"string","enum":["ii","original"]},"autoload":{"type":"boolean"},"write_protect":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"},"rpm":{"type":"number"},"wobble":{"type":"boolean"},"noise":{"type":"boolean"},"seed":{"type":"integer"}}}},
+        {"name":"disk","description":"C64 disk drives (devices 8/9): true-drive 1541 emulation or a virtual drive. vdrive=true (or a directory as path) attaches a virtual drive instead: DOS simulated at IEC byte level on a D64 (G64/SCP decoded to sectors) or a host directory (PRG/SEQ/USR files, written back after every call), KERNAL LOAD/SAVE trapped (instant) unless traps=false; no fast loaders. True drive: path = insert a .d64/.g64/.scp (attaches a drive and boots its DOS if needed; path \"blank\" = unformatted disk; write_protect=true covers the notch); save = write the disk incl. everything the drive wrote to a new file (.d64 if every sector decodes cleanly, else .g64, or .scp for the exact flux; existing files only with overwrite=true); eject=true removes the disk; remove_drive=true unplugs the drive; dos 'ii' (1541-II, default) or 'original' attaches with that ROM; autoload=true types LOAD\"*\",<device>,1, waits for it and types RUN (programs that start themselves are fine). Mechanics: rpm (250-350, default 300), wobble/noise (seeded speed wobble and read noise, both on by default), seed. Always returns the drive state (disk, head track, motor, LED, drive PC).",
+         "inputSchema":{"type":"object","properties":{"device":{"type":"integer","enum":[8,9]},"path":{"type":"string"},"eject":{"type":"boolean"},"remove_drive":{"type":"boolean"},"dos":{"type":"string","enum":["ii","original"]},"autoload":{"type":"boolean"},"write_protect":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"},"rpm":{"type":"number"},"wobble":{"type":"boolean"},"noise":{"type":"boolean"},"seed":{"type":"integer"},"vdrive":{"type":"boolean"},"traps":{"type":"boolean"}}}},
         {"name":"get_registers","description":"CPU registers, flags and cycle counter.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"set_registers","description":"Set CPU registers (a,x,y,s,p,pc) and input lines (irq,nmi,rdy booleans; irq/nmi true = asserted). Setting pc puts the CPU at an instruction boundary.",

@@ -70,9 +70,17 @@ enum Cmd {
         /// Sample rate for --wav.
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
-        /// Disk image (.d64/.g64/.scp) to insert; attaches a true-drive 1541.
+        /// Disk image (.d64/.g64/.scp) to insert; attaches a true-drive 1541. A
+        /// directory attaches a virtual drive on it (PRG/SEQ/USR files, writes go back).
         #[arg(long)]
         disk: Option<PathBuf>,
+        /// Use a virtual drive (IEC byte level, DOS simulated) instead of a true 1541;
+        /// no fast loaders. KERNAL LOAD/SAVE are trapped (instant) unless --no-traps.
+        #[arg(long)]
+        vdrive: bool,
+        /// Virtual drive without KERNAL traps (LOAD/SAVE over the serial bus).
+        #[arg(long)]
+        no_traps: bool,
         /// Device number of the drive (8 or 9); given alone it attaches an empty drive.
         #[arg(long)]
         drive: Option<u8>,
@@ -249,6 +257,8 @@ fn main() -> ExitCode {
             wav,
             rate,
             disk,
+            vdrive,
+            no_traps,
             drive,
             autoload,
             dos,
@@ -265,6 +275,8 @@ fn main() -> ExitCode {
             wav.as_deref().map(|p| (p, rate)),
             &DiskOpts {
                 disk,
+                vdrive,
+                no_traps,
                 drive,
                 autoload,
                 dos,
@@ -408,6 +420,8 @@ fn run(
 
 struct DiskOpts {
     disk: Option<PathBuf>,
+    vdrive: bool,
+    no_traps: bool,
     drive: Option<u8>,
     autoload: bool,
     dos: String,
@@ -433,7 +447,20 @@ fn c64(
     if !(8..=9).contains(&device) {
         return Err("--drive must be 8 or 9".into());
     }
-    if disk.disk.is_some() || disk.drive.is_some() {
+    let virtual_drive = disk.vdrive || disk.disk.as_ref().is_some_and(|p| p.is_dir());
+    if virtual_drive {
+        let mut v = badline_core::vdrive::VDrive::new(device);
+        if let Some(path) = &disk.disk {
+            v.dos.storage = util::vdrive_storage(path, disk.write_protect)?;
+            eprintln!(
+                "virtual drive {device}: {} ({})",
+                path.display(),
+                v.dos.storage.describe()
+            );
+        }
+        v.traps = !disk.no_traps;
+        m.set_vdrive(device, Some(v));
+    } else if disk.disk.is_some() || disk.drive.is_some() {
         let model = roms::DriveModel::by_name(&disk.dos)?;
         m.set_drive(device, Some(roms::load_dos(&dir, model)?));
         if !(250.0..=350.0).contains(&disk.rpm) {
@@ -459,7 +486,7 @@ fn c64(
             m.screen_text().join("\n")
         ));
     }
-    if let Some(path) = &disk.disk {
+    if let Some(path) = disk.disk.as_ref().filter(|_| !virtual_drive) {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut image = badline_core::media::Disk::from_image(&data)
             .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -515,7 +542,14 @@ fn c64(
         if path.exists() && disk.disk.as_deref().is_some_and(|d| d == path) {
             return Err("--save-disk must not overwrite the inserted image".into());
         }
-        eprint!("{}", util::save_disk(&mut m, device, path)?);
+        if virtual_drive {
+            eprint!("{}", util::save_vdrive_disk(&mut m, device, path)?);
+        } else {
+            eprint!("{}", util::save_disk(&mut m, device, path)?);
+        }
+    }
+    if let Some(dir) = disk.disk.as_ref().filter(|p| virtual_drive && p.is_dir()) {
+        eprint!("{}", util::apply_host_changes(&mut m, device, dir)?);
     }
     Ok(m)
 }
