@@ -480,7 +480,7 @@ impl C64 {
         self.sync_drives();
         match self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut() {
             Some(d) => {
-                d.mech.set_config(cfg);
+                d.set_config(cfg);
                 true
             }
             None => false,

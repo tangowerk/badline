@@ -52,7 +52,7 @@ pub const ANE_LXA_MAGIC: u8 = 0xEE;
 /// `CPU/lax` expects LXA to keep 0xEE). Lorenz ane/lxa accept both.
 pub const ANE_MAGIC_C64: u8 = 0xEF;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cpu {
     pub a: u8,
     pub x: u8,
@@ -174,6 +174,14 @@ impl Cpu {
     /// True when the next tick fetches an opcode (instruction boundary).
     pub fn at_instruction_boundary(&self) -> bool {
         self.step == 0 && !self.jammed
+    }
+
+    /// Same state as `other` apart from the cycle counter (idle-loop detection).
+    #[inline]
+    pub fn same_state(&self, other: &Cpu) -> bool {
+        let mut o = *other;
+        o.cycles = self.cycles;
+        *self == o
     }
 
     /// True if the CPU executed a JAM opcode and is halted until reset.
