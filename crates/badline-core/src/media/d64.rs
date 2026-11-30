@@ -2,7 +2,7 @@
 //! Converted to GCR on insert with the layout of a 1541 FORMAT (verify gap lengths).
 
 use super::gcr::BitWriter;
-use super::{Disk, Track, speed_zone, track_bytes};
+use super::{Disk, FluxTrack, Track, speed_zone, track_bytes};
 
 /// Sectors on a whole track (1-based).
 pub fn sectors(track: u8) -> u8 {
@@ -54,10 +54,11 @@ pub fn parse(data: &[u8]) -> Result<Disk, String> {
     for t in 1..=tracks {
         let first = offset(t, 0) / 256;
         let err = |s: u8| errors.map_or(1, |e| e[first + s as usize]);
-        disk.tracks[2 * (t as usize - 1)] = encode_track(t, id1, id2, err, |s| {
+        let cells = encode_track(t, id1, id2, err, |s| {
             let o = offset(t, s);
             &data[o..o + 256]
         });
+        disk.tracks[2 * (t as usize - 1)] = FluxTrack::from_cells(&cells);
     }
     Ok(disk)
 }
@@ -210,15 +211,22 @@ mod tests {
         img[0x16500 + 0xA3] = b'B';
         img[offset(1, 0)] = 0x12;
         let disk = parse(&img).unwrap();
-        let t = &disk.tracks[0];
-        assert_eq!(t.data.len(), 7692);
-        assert!(disk.tracks[1].data.is_empty(), "half track empty");
+        assert_eq!(disk.tracks[0].cells, 7692 * 8);
+        let t = disk.tracks[0].to_cells(7692 * 8);
+        assert!(disk.tracks[1].flux.is_empty(), "half track empty");
         assert_eq!(&t.data[..5], &[0xFF; 5], "track 1 unskewed");
         let h = decode(&t.data[5..15]).unwrap();
         assert_eq!(h, vec![0x08, 1 ^ b'A' ^ b'B', 0, 1, b'B', b'A', 0x0F, 0x0F]);
         let d = decode(&t.data[5 + 10 + 9 + 5..][..325]).unwrap();
         assert_eq!(&d[..2], &[0x07, 0x12]);
         assert_eq!(d[257], 0x12, "checksum");
-        assert_eq!(disk.tracks[2 * 34].data.len(), 6250);
+        assert_eq!(disk.tracks[2 * 34].cells, 6250 * 8);
+        static ZERO: [u8; 256] = [0; 256];
+        let t35 = encode_track(35, b'A', b'B', |_| 1, |_| &ZERO[..]);
+        assert_eq!(
+            disk.tracks[2 * 34].to_cells(t35.bits),
+            t35,
+            "flux round trip"
+        );
     }
 }
