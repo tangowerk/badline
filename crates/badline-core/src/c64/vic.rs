@@ -1314,30 +1314,38 @@ impl Vic {
     #[inline]
     fn sprite_starts(&self, x0: u16, load_p: u8, load_s: u8, late: u8, gone: u8) -> u32 {
         let mut r = 0u32;
-        for n in 0..8 {
-            if self.sp_armed & (1 << n) != 0 {
-                let sx = self.sp_x[n];
-                // The PAL X counter never reaches $1F8-$1FF (sprite-sprite).
-                let off = (sx + X_WRAP - x0) % X_WRAP;
-                // No start while the shift register is being loaded (x64sc sweep).
-                let (first, end) = if load_p & (1 << n) != 0 {
-                    (0, 3)
-                } else if load_s & (1 << n) != 0 {
-                    (7, 8)
-                } else if late & (1 << n) != 0 {
-                    // Display switched on in cycle 58: from X(58, 0) = $164 on.
-                    (4, 8)
-                } else if gone & (1 << n) != 0 {
-                    // Display switched off in cycle 58: up to X(58, 0); sprite 0,
-                    // whose p-access runs in this cycle, only up to X = $161
-                    // (spritegap3, 6569 references and x64sc).
-                    (0, if n == 0 { 2 } else { 4 })
-                } else {
-                    (0, 8)
-                };
-                if (first..end).contains(&off) && sx < X_WRAP {
-                    r |= 1 << n | (off as u32) << (8 + 3 * n);
+        let special = load_p | load_s | late | gone;
+        let mut armed = self.sp_armed;
+        while armed != 0 {
+            let n = armed.trailing_zeros() as usize;
+            armed &= armed - 1;
+            let sx = self.sp_x[n];
+            if special & (1 << n) == 0 {
+                // Plain case: the window starts at X ≡ 0 (mod 8) and ends before
+                // X_WRAP, so the start lies inside it iff the X bits above 2 match
+                // (sx < X_WRAP: the PAL X counter never reaches $1F8-$1FF).
+                if sx & !7 == x0 && sx < X_WRAP {
+                    r |= 1 << n | ((sx & 7) as u32) << (8 + 3 * n);
                 }
+                continue;
+            }
+            let off = (sx + X_WRAP - x0) % X_WRAP;
+            // No start while the shift register is being loaded (x64sc sweep).
+            let (first, end) = if load_p & (1 << n) != 0 {
+                (0, 3)
+            } else if load_s & (1 << n) != 0 {
+                (7, 8)
+            } else if late & (1 << n) != 0 {
+                // Display switched on in cycle 58: from X(58, 0) = $164 on.
+                (4, 8)
+            } else {
+                // Display switched off in cycle 58: up to X(58, 0); sprite 0, whose
+                // p-access runs in this cycle, only up to X = $161 (spritegap3, 6569
+                // references and x64sc).
+                (0, if n == 0 { 2 } else { 4 })
+            };
+            if (first..end).contains(&off) && sx < X_WRAP {
+                r |= 1 << n | (off as u32) << (8 + 3 * n);
             }
         }
         r
