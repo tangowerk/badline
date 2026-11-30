@@ -158,12 +158,19 @@ fn format_save_and_write_back() {
         d64,
         "G64 round trip"
     );
+    // SCP keeps the flux exactly.
+    let scp = disk.to_image("scp").unwrap();
+    let from_scp = Disk::from_image(&scp).unwrap();
+    for (i, (a, b)) in disk.tracks.iter().zip(&from_scp.tracks).enumerate() {
+        assert_eq!(a.flux, b.flux, "SCP round trip, half-track {i}");
+    }
+    assert_eq!(from_scp.to_image("d64").unwrap(), d64, "SCP → D64");
 
-    // Fresh machine, the saved image: LOAD and RUN.
+    // Fresh machine, the saved SCP image (the drive's own flux): LOAD and RUN.
     let Some(mut m) = c64_with_drive() else {
         return;
     };
-    assert!(m.insert_disk(8, Some(Disk::from_image(&d64).unwrap())));
+    assert!(m.insert_disk(8, Some(from_scp)));
     assert!(m.type_text_buffered("LOAD\"WRITTEN\",8\n", 2_000_000));
     assert!(wait_ready(&mut m, 2, 40), "{:#?}", m.screen_text());
     assert!(m.type_text_buffered("RUN\n", 2_000_000));

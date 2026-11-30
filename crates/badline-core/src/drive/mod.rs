@@ -20,6 +20,7 @@ pub mod via;
 
 use crate::cpu::{Bus, Cpu};
 use crate::media::Disk;
+pub use disk::MechConfig;
 use disk::Mechanics;
 use via::Via;
 

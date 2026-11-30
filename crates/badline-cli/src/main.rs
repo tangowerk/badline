@@ -4,7 +4,7 @@ mod mcp;
 
 use badline_cli::{roms, screenshot, util};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -69,7 +69,7 @@ enum Cmd {
         /// Sample rate for --wav.
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
-        /// Disk image (.d64/.g64) to insert; attaches a true-drive 1541.
+        /// Disk image (.d64/.g64/.scp) to insert; attaches a true-drive 1541.
         #[arg(long)]
         disk: Option<PathBuf>,
         /// Device number of the drive (8 or 9); given alone it attaches an empty drive.
@@ -85,9 +85,19 @@ enum Cmd {
         #[arg(long)]
         write_protect: bool,
         /// After the run, save the disk (with everything written to it) to this new
-        /// file; .d64 if every sector decodes cleanly, .g64 always works.
+        /// file; .d64 if every sector decodes cleanly, .g64 always works, .scp keeps
+        /// the exact flux.
         #[arg(long)]
         save_disk: Option<PathBuf>,
+        /// Drive spindle speed in RPM (real drives: 297-303).
+        #[arg(long, default_value_t = 300.0)]
+        rpm: f64,
+        /// Reproducible drive mechanics: no speed wobble, no read noise.
+        #[arg(long)]
+        ideal_drive: bool,
+        /// Seed for the drive's speed wobble and read noise.
+        #[arg(long, default_value_t = 0x1541)]
+        drive_seed: u64,
     },
     /// Play a PSID/RSID tune headless and record it as WAV.
     Sid {
@@ -171,6 +181,24 @@ enum Cmd {
         #[arg(long)]
         roms: Option<PathBuf>,
     },
+    /// Fast-loader smoke tests: autoload CSDb releases from testdata/fastloaders,
+    /// screenshot at fixed cycles, compare with the reference hashes.
+    Fastloaders {
+        /// Only demos whose name contains one of these substrings.
+        filter: Vec<String>,
+        #[arg(long, default_value = "testdata/fastloaders")]
+        root: PathBuf,
+        #[arg(long, default_value = "crates/badline-cli/tests/fastloaders-ref.txt")]
+        refs: PathBuf,
+        /// Screenshots go here as `<name>-<cycle>M.png`.
+        #[arg(long, default_value = "target/fastloaders")]
+        out: PathBuf,
+        /// Rewrite the reference hashes of the selected demos.
+        #[arg(long)]
+        update: bool,
+        #[arg(long)]
+        roms: Option<PathBuf>,
+    },
     /// Serve the MCP endpoint (streamable HTTP).
     Mcp {
         #[arg(long, default_value = "127.0.0.1:6464")]
@@ -215,6 +243,9 @@ fn main() -> ExitCode {
             dos,
             write_protect,
             save_disk,
+            rpm,
+            ideal_drive,
+            drive_seed,
         } => c64(
             prg.as_deref(),
             text.as_deref(),
@@ -228,6 +259,9 @@ fn main() -> ExitCode {
                 dos,
                 write_protect,
                 save_disk,
+                rpm,
+                ideal_drive,
+                drive_seed,
             },
         )
         .and_then(|m| match screenshot {
@@ -279,6 +313,14 @@ fn main() -> ExitCode {
                 bench(file.as_deref(), load, pc, cycles)
             }
         }
+        Cmd::Fastloaders {
+            filter,
+            root,
+            refs,
+            out,
+            update,
+            roms,
+        } => fastloaders_cmd(&filter, &root, &refs, &out, update, roms.as_deref()),
         Cmd::Testprogs {
             filter,
             root,
@@ -355,6 +397,9 @@ struct DiskOpts {
     dos: String,
     write_protect: bool,
     save_disk: Option<PathBuf>,
+    rpm: f64,
+    ideal_drive: bool,
+    drive_seed: u64,
 }
 
 fn c64(
@@ -375,6 +420,22 @@ fn c64(
     if disk.disk.is_some() || disk.drive.is_some() {
         let model = roms::DriveModel::by_name(&disk.dos)?;
         m.set_drive(device, Some(roms::load_dos(&dir, model)?));
+        if !(250.0..=350.0).contains(&disk.rpm) {
+            return Err("--rpm must be within 250..350".into());
+        }
+        let base = if disk.ideal_drive {
+            badline_core::drive::MechConfig::ideal()
+        } else {
+            badline_core::drive::MechConfig::default()
+        };
+        m.set_drive_config(
+            device,
+            badline_core::drive::MechConfig {
+                rpm_centi: (disk.rpm * 100.0).round() as u32,
+                seed: disk.drive_seed,
+                ..base
+            },
+        );
     }
     if !m.run_until_ready(10_000_000) {
         return Err(format!(
@@ -744,6 +805,93 @@ fn testprogs_cmd(a: &TestprogsArgs) -> Result<(), String> {
             a.baseline.display(),
             next.entries.len()
         );
+    }
+    Ok(())
+}
+
+fn fastloaders_cmd(
+    filter: &[String],
+    root: &Path,
+    refs: &Path,
+    out: &Path,
+    update: bool,
+    roms_dir: Option<&Path>,
+) -> Result<(), String> {
+    use badline_cli::fastloaders as fl;
+    let rom_dir = roms::resolve_dir(roms_dir);
+    let c64_roms = roms::load(&rom_dir)?;
+    let dos = roms::load_dos(&rom_dir, roms::DriveModel::Ii)?;
+    let old = std::fs::read_to_string(refs).unwrap_or_default();
+    let known = fl::parse_refs(&old);
+    let demos: Vec<&fl::Demo> = fl::DEMOS
+        .iter()
+        .filter(|d| filter.is_empty() || filter.iter().any(|f| d.name.contains(f.as_str())))
+        .collect();
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let t = Instant::now();
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = demos
+            .iter()
+            .map(|d| {
+                let (r, dos) = (c64_roms.clone(), dos.clone());
+                s.spawn(move || fl::run(root, d, r, dos))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut lines: Vec<String> = Vec::new();
+    let mut bad = 0;
+    for (d, res) in demos.iter().zip(results) {
+        match res {
+            Err(e) => {
+                bad += 1;
+                println!("ERROR    {} ({}): {e}", d.name, d.loader);
+            }
+            Ok(shots) => {
+                for s in shots {
+                    let name = fl::shot_name(d, s.cycle);
+                    std::fs::write(out.join(format!("{name}.png")), fl::frame_png(&s.frame)?)
+                        .map_err(|e| e.to_string())?;
+                    let want = known
+                        .iter()
+                        .find(|(n, c, _)| n == d.name && *c == s.cycle)
+                        .map(|k| k.2);
+                    let label = match want {
+                        Some(h) if h == s.hash => "OK",
+                        Some(_) => {
+                            bad += 1;
+                            "DIFF"
+                        }
+                        None => "NEW",
+                    };
+                    println!("{label:<8} {name} ({}) {:016x}", d.loader, s.hash);
+                    lines.push(format!("{}@{} {:016x}", d.name, s.cycle, s.hash));
+                }
+            }
+        }
+    }
+    eprintln!(
+        "{} demos in {:.1} s",
+        demos.len(),
+        t.elapsed().as_secs_f64()
+    );
+    if update {
+        // Keep the entries of demos that were not run.
+        let mut all: Vec<String> = known
+            .iter()
+            .filter(|(n, _, _)| !demos.iter().any(|d| d.name == n))
+            .map(|(n, c, h)| format!("{n}@{c} {h:016x}"))
+            .collect();
+        all.extend(lines);
+        all.sort();
+        let text = format!(
+            "# Fast-loader smoke test screenshots (`badline fastloaders --update`): <demo>@<cycle> <FNV-1a of the 384x272 frame>\n{}\n",
+            all.join("\n")
+        );
+        std::fs::write(refs, text).map_err(|e| e.to_string())?;
+        println!("updated {}", refs.display());
+    } else if bad > 0 {
+        return Err(format!("{bad} mismatches/errors"));
     }
     Ok(())
 }

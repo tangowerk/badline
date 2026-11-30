@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 pub const CMD_MEM_GET: u8 = 0x01;
 pub const CMD_CHECKPOINT_SET: u8 = 0x12;
 pub const CMD_REGISTERS_GET: u8 = 0x31;
+pub const CMD_REGISTERS_SET: u8 = 0x32;
 pub const CMD_BANKS_AVAILABLE: u8 = 0x82;
 pub const CMD_REGISTERS_AVAILABLE: u8 = 0x83;
 pub const CMD_DISPLAY_GET: u8 = 0x84;
@@ -101,6 +102,16 @@ impl Monitor {
     pub fn launch(port: u16, cia_new: bool) -> Result<Monitor, String> {
         let mut args = base_args(cia_new);
         args.extend(RAM_INIT.iter().map(|s| s.to_string()));
+        Self::launch_args(port, args, None)
+    }
+
+    /// Start x64sc with `args` plus the binary monitor on `port`, stopped at READY
+    /// (`display`: X display to run on instead of the desktop).
+    pub fn launch_args(
+        port: u16,
+        mut args: Vec<String>,
+        display: Option<&str>,
+    ) -> Result<Monitor, String> {
         args.extend(
             [
                 "-binarymonitor",
@@ -111,7 +122,13 @@ impl Monitor {
             ]
             .map(String::from),
         );
-        let child = Command::new("x64sc")
+        let mut cmd = Command::new("x64sc");
+        if let Some(d) = display {
+            cmd.env_remove("WAYLAND_DISPLAY")
+                .env("DISPLAY", d)
+                .env("GDK_BACKEND", "x11");
+        }
+        let child = cmd
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -241,6 +258,33 @@ impl Monitor {
         b.extend(addr.to_le_bytes());
         b.extend([1, 1, op, 0, 0]);
         self.command(CMD_CHECKPOINT_SET, &b).map(|_| ())
+    }
+
+    /// Exec checkpoint that stops once and is deleted after the hit.
+    pub fn checkpoint_once(&mut self, addr: u16) -> Result<(), String> {
+        let mut b = Vec::new();
+        b.extend(addr.to_le_bytes());
+        b.extend(addr.to_le_bytes());
+        b.extend([1, 1, 4, 1, 0]);
+        self.command(CMD_CHECKPOINT_SET, &b).map(|_| ())
+    }
+
+    /// Set a main CPU register by name (e.g. "PC").
+    pub fn set_register(&mut self, name: &str, value: u16) -> Result<(), String> {
+        let id = self
+            .reg_ids
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|r| r.1)
+            .ok_or_else(|| format!("no register {name}"))?;
+        let mut b = vec![0, 1, 0, 3, id];
+        b.extend(value.to_le_bytes());
+        self.command(CMD_REGISTERS_SET, &b).map(|_| ())
+    }
+
+    /// Wait until x64sc exits by itself (e.g. `-limitcycles`).
+    pub fn wait_exit(&mut self) -> Result<(), String> {
+        self.child.wait().map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// Autostart a PRG (run after loading); the emulator keeps running.
