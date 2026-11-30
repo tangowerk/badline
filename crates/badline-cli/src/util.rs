@@ -123,3 +123,81 @@ pub fn save_disk(
         if dirty { "" } else { " (unmodified)" }
     ))
 }
+
+/// Storage for a virtual drive: a directory becomes a host directory, a file a disk
+/// image (D64, or G64/SCP decoded to sectors).
+pub fn vdrive_storage(
+    path: &std::path::Path,
+    write_protect: bool,
+) -> Result<badline_core::vdrive::Storage, String> {
+    use badline_core::vdrive::{Storage, host::HostDir};
+    if path.is_dir() {
+        let mut files = Vec::new();
+        for e in std::fs::read_dir(path).map_err(|e| format!("{}: {e}", path.display()))? {
+            let e = e.map_err(|e| e.to_string())?;
+            let meta = e.metadata().map_err(|e| e.to_string())?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !meta.is_file() || name.starts_with('.') || meta.len() > 16 << 20 {
+                continue;
+            }
+            let data = std::fs::read(e.path()).map_err(|e| format!("{name}: {e}"))?;
+            files.push((name, data));
+        }
+        let title = path
+            .canonicalize()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "HOST".into());
+        return Ok(Storage::Host(HostDir::new(&title, files)));
+    }
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Storage::from_image(&data, write_protect).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Write the changes a program made to the host directory on `device` back to `dir`.
+pub fn apply_host_changes(
+    m: &mut badline_core::c64::C64,
+    device: u8,
+    dir: &std::path::Path,
+) -> Result<String, String> {
+    use badline_core::vdrive::host::HostChange;
+    let mut out = String::new();
+    for c in m.take_host_changes(device) {
+        let r = match &c {
+            HostChange::Write { host_name, data } => std::fs::write(dir.join(host_name), data)
+                .map(|_| format!("wrote {host_name} ({} bytes)\n", data.len())),
+            HostChange::Delete { host_name } => {
+                std::fs::remove_file(dir.join(host_name)).map(|_| format!("deleted {host_name}\n"))
+            }
+            HostChange::Rename { from, to } => std::fs::rename(dir.join(from), dir.join(to))
+                .map(|_| format!("renamed {from} -> {to}\n")),
+        };
+        out.push_str(&r.map_err(|e| format!("{}: {c:?}: {e}", dir.display()))?);
+    }
+    Ok(out)
+}
+
+/// Save the image in virtual drive `device` to `path` (.d64/.g64/.scp).
+pub fn save_vdrive_disk(
+    m: &mut badline_core::c64::C64,
+    device: u8,
+    path: &std::path::Path,
+) -> Result<String, String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let v = m
+        .vdrive_mut(device)
+        .ok_or(format!("no virtual drive {device}"))?;
+    let image = v
+        .dos
+        .storage
+        .to_image(ext)
+        .ok_or(format!("virtual drive {device} holds no disk image"))??;
+    std::fs::write(path, image).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let badline_core::vdrive::Storage::Image { dirty, .. } = &mut v.dos.storage {
+        *dirty = false;
+    }
+    Ok(format!(
+        "virtual drive {device}: image saved to {}\n",
+        path.display()
+    ))
+}

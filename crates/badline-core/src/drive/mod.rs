@@ -20,6 +20,7 @@ pub mod via;
 
 use crate::cpu::{Bus, Cpu};
 use crate::media::Disk;
+use crate::vdrive::VDrive;
 pub use disk::MechConfig;
 use disk::Mechanics;
 use via::Via;
@@ -459,6 +460,8 @@ impl Drive {
 pub struct Iec {
     /// Drives #8 and #9.
     pub drives: [Option<Box<Drive>>; 2],
+    /// Virtual drives #8 and #9 (a slot holds either a drive or a vdrive).
+    pub vdrives: [Option<Box<VDrive>>; 2],
     /// Drive cycles run so far (all drives tick in lockstep).
     ticks: u64,
     /// C64 line state of the last catch-up (idle probes need constant inputs).
@@ -469,7 +472,25 @@ pub struct Iec {
 
 impl Iec {
     pub fn has_drives(&self) -> bool {
-        self.drives.iter().any(Option::is_some)
+        self.drives.iter().any(Option::is_some) || self.vdrives.iter().any(Option::is_some)
+    }
+
+    /// Attach (or with `None` remove) a virtual drive as device 8 or 9 at time `t`; a
+    /// true drive in that slot is removed.
+    pub fn set_vdrive(&mut self, device: u8, vdrive: Option<VDrive>, t: u64, c64: u8) {
+        self.catch_up(t, c64);
+        self.ticks = self.ticks.max(t / DRIVE_CYCLE_UNITS);
+        let slot = (device.clamp(8, 9) - 8) as usize;
+        self.drives[slot] = None;
+        self.vdrives[slot] = vdrive.map(Box::new);
+        for d in self.drives.iter_mut().flatten() {
+            d.invalidate_idle();
+        }
+    }
+
+    /// Any virtual drive with KERNAL traps enabled.
+    pub fn traps(&self) -> bool {
+        self.vdrives.iter().flatten().any(|v| v.traps)
     }
 
     /// Attach (or with `None` remove) the drive with device number 8 or 9 at time `t`
@@ -479,6 +500,9 @@ impl Iec {
         self.ticks = self.ticks.max(t / DRIVE_CYCLE_UNITS);
         let slot = (device.clamp(8, 9) - 8) as usize;
         self.drives[slot] = drive.map(Box::new);
+        if self.drives[slot].is_some() {
+            self.vdrives[slot] = None;
+        }
         for d in self.drives.iter_mut().flatten() {
             d.invalidate_idle();
         }
@@ -488,10 +512,15 @@ impl Iec {
     /// combinational, so a C64 ATN change acts at once).
     #[inline]
     pub fn pulls(&self, atn_low: bool) -> u8 {
-        self.drives
+        let p = self
+            .drives
             .iter()
             .flatten()
-            .fold(0, |p, d| p | d.pulls(atn_low))
+            .fold(0, |p, d| p | d.pulls(atn_low));
+        self.vdrives
+            .iter()
+            .flatten()
+            .fold(p, |p, v| p | v.pulls(atn_low))
     }
 
     /// Run every drive cycle that ends by time `t` (common time base). `c64` = lines
@@ -519,6 +548,10 @@ impl Iec {
                 d.invalidate_idle();
             }
         }
+        if self.vdrives.iter().any(Option::is_some) {
+            self.run_mixed(target, c64);
+            return;
+        }
         // Idle fast-forward only with one drive (two drives would see each other's
         // outputs change inside a skipped stretch).
         if let [Some(d), None] | [None, Some(d)] = &mut self.drives {
@@ -541,10 +574,35 @@ impl Iec {
         }
     }
 
+    /// Drives and virtual drives together, one drive cycle at a time; stretches where
+    /// only quiet virtual drives are on the bus are skipped.
+    fn run_mixed(&mut self, target: u64, c64: u8) {
+        let atn = c64 & IEC_ATN != 0;
+        let real = self.drives.iter().any(Option::is_some);
+        while self.ticks < target {
+            let lines = c64 | self.pulls(atn);
+            if !real && self.vdrives.iter().flatten().all(|v| v.quiet(lines)) {
+                self.ticks = target;
+                return;
+            }
+            self.ticks += 1;
+            for d in self.drives.iter_mut().flatten() {
+                d.tick(lines);
+            }
+            let now = self.ticks;
+            for v in self.vdrives.iter_mut().flatten() {
+                v.tick(now, lines);
+            }
+        }
+    }
+
     /// Reset line (C64 reset button / power cycle of the bus).
     pub fn reset(&mut self) {
         for d in self.drives.iter_mut().flatten() {
             d.reset();
+        }
+        for v in self.vdrives.iter_mut().flatten() {
+            v.reset();
         }
     }
 }

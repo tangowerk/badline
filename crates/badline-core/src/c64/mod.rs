@@ -11,6 +11,7 @@ pub mod port;
 pub mod psid;
 pub mod roms;
 pub mod sid;
+mod traps;
 pub mod vic;
 
 use crate::cpu::{Bus, Cpu};
@@ -383,6 +384,8 @@ pub struct C64 {
     tod_phase: u32,
     /// Light pen held to the screen (see [`C64::set_lightpen`]).
     lightpen: Option<input::LightPen>,
+    /// A virtual drive is attached: look for KERNAL LOAD/SAVE traps.
+    trap_check: bool,
 }
 
 impl C64 {
@@ -397,6 +400,7 @@ impl C64 {
             typer: None,
             tod_phase: 0,
             lightpen: None,
+            trap_check: false,
         }
     }
 
@@ -507,6 +511,9 @@ impl C64 {
 
     #[inline]
     pub fn tick(&mut self) {
+        if self.trap_check && self.cpu.at_instruction_boundary() {
+            self.check_vdrive_trap();
+        }
         self.bus.now = self.cpu.cycles;
         self.bus.vic_phi1();
         self.cpu.rdy = !self.bus.vic.ba_low;
