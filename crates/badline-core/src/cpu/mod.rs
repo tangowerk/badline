@@ -89,6 +89,8 @@ pub struct Cpu {
 
     nmi_prev: bool,
     so_prev: bool,
+    /// SO as sampled in the previous cycle: an edge sets V one cycle late.
+    so_d: bool,
     nmi_pending: bool,
     /// Interrupt poll result of the previous cycle.
     int_sample: bool,
@@ -142,6 +144,7 @@ impl Cpu {
             jammed: false,
             nmi_prev: false,
             so_prev: false,
+            so_d: false,
             nmi_pending: false,
             int_sample: false,
             int_take: false,
@@ -200,11 +203,17 @@ impl Cpu {
             self.nmi_pending = true;
         }
         self.nmi_prev = self.nmi;
-        // SO edge: V is set before this cycle's work, so an instruction finishing in
-        // this cycle (CLV, PLP, ADC…) overrides it (verify against the 1541's BVC loops).
-        if self.so != self.so_prev {
-            self.so_prev = self.so;
-            if self.so {
+        // SO edge (sampled at the end of φ1, the edge detector needs the previous
+        // sample): a fall during cycle n sets V before cycle n+1's work, so an
+        // instruction finishing then (CLV, PLP, ADC…) overrides it. One cycle of
+        // latency is what the HLS protection check (drive/hls-protection, all tracks)
+        // needs: without it every track ≥ 18 fails; 1-3 cycles pass, 1 keeps all
+        // other drive tests and fast loaders bit-identical.
+        let so = self.so_d;
+        self.so_d = self.so;
+        if so != self.so_prev {
+            self.so_prev = so;
+            if so {
                 self.p |= V;
             }
         }

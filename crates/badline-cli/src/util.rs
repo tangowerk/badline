@@ -104,7 +104,7 @@ pub fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Save the disk in drive `device` with all writes to `path`; the extension picks
-/// the format (.d64 only if every sector decodes cleanly, else .g64; .scp = exact flux).
+/// the format (.d64 only if every sector decodes cleanly, else .g64; .scp/.p64 = exact flux).
 pub fn save_disk(
     m: &mut badline_core::c64::C64,
     device: u8,
@@ -177,7 +177,7 @@ pub fn apply_host_changes(
     Ok(out)
 }
 
-/// Save the image in virtual drive `device` to `path` (.d64/.g64/.scp).
+/// Save the image in virtual drive `device` to `path` (.d64/.g64/.scp/.p64).
 pub fn save_vdrive_disk(
     m: &mut badline_core::c64::C64,
     device: u8,

@@ -172,19 +172,19 @@ fn fetch_testprogs(dir: &Path) -> Result<(), String> {
             continue;
         };
         let rel = rel.trim_end_matches('/');
-        // Disk images: only D64/G64 for drive tests (P64 and cartridges are out of scope).
+        // Disk images (D64/G64/P64); cartridges are out of scope.
+        const DISKS: [&str; 3] = ["mountd64:", "mountg64:", "mountp64:"];
         let images: Vec<&str> = f
             .iter()
-            .filter_map(|o| o.strip_prefix("mountd64:").or(o.strip_prefix("mountg64:")))
+            .filter_map(|o| DISKS.iter().find_map(|p| o.strip_prefix(p)))
             .collect();
-        let other_mount = f.iter().any(|o| {
-            o.starts_with("mount") && !o.starts_with("mountd64:") && !o.starts_with("mountg64:")
-        });
+        let other_mount = f
+            .iter()
+            .any(|o| o.starts_with("mount") && !DISKS.iter().any(|p| o.starts_with(p)));
         if name.is_empty()
             || !TESTPROGS_SCOPE.iter().any(|s| rel.starts_with(s))
             || rel.starts_with("C64/carts")
             || other_mount
-            || (!images.is_empty() && !rel.starts_with("drive/") && !rel.starts_with("vdrive/"))
         {
             continue;
         }

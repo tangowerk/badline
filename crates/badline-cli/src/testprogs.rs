@@ -128,9 +128,8 @@ impl Entry {
                 "vicii-ntsc" | "vicii-ntscold" | "vicii-drean" => return Some("NTSC".into()),
                 "vicii-new" => return Some("VIC-II 8565".into()),
                 "sid-new" => return Some("SID 8580".into()),
-                // Only `drive/` entries boot with a drive; the others autostart a PRG
-                // from the disk (not fetched, not supported yet).
-                "mountd64" | "mountg64" if self.needs_drive() || self.needs_vdrive() => {}
+                // Entries with an image get a true drive (vdrive under `vdrive/`).
+                "mountd64" | "mountg64" | "mountp64" => {}
                 k if k.starts_with("mount") => return Some("disk/cartridge image".into()),
                 k => return Some(format!("option {k}")),
             }
@@ -138,9 +137,20 @@ impl Entry {
         None
     }
 
-    /// Entries under `drive/` run with a true-drive 1541 as device 8.
+    /// Entries under `drive/` and entries that mount a disk image (outside `vdrive/`)
+    /// run with a true-drive 1541 as device 8.
     pub fn needs_drive(&self) -> bool {
-        self.dir.starts_with("drive/") || self.dir == "drive"
+        self.dir.starts_with("drive/")
+            || self.dir == "drive"
+            || (self.disk_image().is_some() && !self.needs_vdrive())
+    }
+
+    /// Entries outside `drive/`/`vdrive/` that mount an image load their PRG from it
+    /// (`LOAD"NAME",8,1` + `RUN`) – every such image holds the test program.
+    pub fn loads_from_disk(&self) -> bool {
+        self.disk_image().is_some()
+            && !self.needs_vdrive()
+            && !(self.dir.starts_with("drive/") || self.dir == "drive")
     }
 
     /// Entries under `vdrive/` run with a virtual drive as device 8 (KERNAL traps on,
@@ -149,11 +159,10 @@ impl Entry {
         self.dir.starts_with("vdrive/") || self.dir == "vdrive"
     }
 
-    /// Disk image to insert into drive 8 (`mountd64:`/`mountg64:`), relative to the dir.
+    /// Disk image to insert into drive 8 (`mountd64:`/`mountg64:`/`mountp64:`),
+    /// relative to the dir.
     pub fn disk_image(&self) -> Option<&str> {
-        self.options
-            .iter()
-            .find_map(|o| o.strip_prefix("mountd64:").or(o.strip_prefix("mountg64:")))
+        self.options.iter().find_map(|o| mount_image(o))
     }
 
     pub fn cia_model(&self) -> CiaModel {
@@ -173,6 +182,13 @@ impl Entry {
             .join("references")
             .join(format!("{}.png", self.prg))
     }
+}
+
+/// Disk image of a `mountd64:`/`mountg64:`/`mountp64:` option.
+fn mount_image(opt: &str) -> Option<&str> {
+    ["mountd64:", "mountg64:", "mountp64:"]
+        .iter()
+        .find_map(|p| opt.strip_prefix(p))
 }
 
 /// Parse a VICE test list (`c64-testlist.in`).
@@ -215,7 +231,7 @@ pub fn parse_list(text: &str) -> Vec<Entry> {
                 id.push_str(o);
             }
             // Same PRG with different disk images (d64/g64 variants).
-            if let Some(img) = o.strip_prefix("mountd64:").or(o.strip_prefix("mountg64:")) {
+            if let Some(img) = mount_image(o) {
                 id.push('@');
                 id.push_str(img);
             }
@@ -537,11 +553,21 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
             }
         }
     }
-    if let Err(err) = m.load_prg(prg) {
-        run.outcome = Outcome::Error(format!("load: {err}"));
-        return run;
+    if e.loads_from_disk() {
+        // The disk holds the test itself (`autostart/defaults` must be loaded from
+        // disk); x64sc's testbench injects the PRG instead and fails it.
+        let name = e.prg.trim_end_matches(".prg").to_ascii_uppercase();
+        if let Err(err) = m.autoload_file(8, &name, e.timeout) {
+            run.outcome = Outcome::Error(format!("load from disk: {err}"));
+            return run;
+        }
+    } else {
+        if let Err(err) = m.load_prg(prg) {
+            run.outcome = Outcome::Error(format!("load: {err}"));
+            return run;
+        }
+        m.type_text_buffered("RUN\n", 1_000_000);
     }
-    m.type_text_buffered("RUN\n", 1_000_000);
     let limit = e.timeout.max(m.cpu.cycles + 1);
     // Tick-exact stop at the $D7FF write: screenshot tests are judged at that moment.
     while m.bus.exit_code.is_none() && m.cpu.cycles < limit {

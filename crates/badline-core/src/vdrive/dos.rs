@@ -54,7 +54,7 @@ impl Storage {
         })
     }
 
-    /// The image serialized by extension (d64, g64, scp); `None` for other storage.
+    /// The image serialized by extension (d64, g64, scp, p64); `None` for other storage.
     pub fn to_image(&self, ext: &str) -> Option<Result<Vec<u8>, String>> {
         let Storage::Image { img, .. } = self else {
             return None;
