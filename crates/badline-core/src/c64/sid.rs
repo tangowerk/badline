@@ -615,25 +615,27 @@ impl Sid {
         self.time = now;
     }
 
-    fn read_reg(&mut self, reg: u8, now: u64) -> u8 {
-        let v = match reg & 0x1F {
+    /// Register value at `now` (state already caught up); `true` = a readable
+    /// register, else the decaying bus value.
+    fn value(&self, reg: u8, now: u64) -> (u8, bool) {
+        match reg & 0x1F {
             // No paddles connected (M6d).
-            0x19 | 0x1A => 0xFF,
-            0x1B => (self.voices[2].out >> 4) as u8,
+            0x19 | 0x1A => (0xFF, true),
+            0x1B => ((self.voices[2].out >> 4) as u8, true),
             // ENV3 shows the previous cycle's envelope value.
-            // ENV3 shows the previous cycle's envelope value.
-            0x1C => self.voices[2].env_prev,
-            _ => {
-                return if now.wrapping_sub(self.bus_time) < BUS_DECAY_CYCLES {
-                    self.bus_value
-                } else {
-                    0
-                };
-            }
-        };
-        // Valid reads refresh the internal data bus too (VICE busvalue).
-        self.bus_value = v;
-        self.bus_time = now;
+            0x1C => (self.voices[2].env_prev, true),
+            _ if now.wrapping_sub(self.bus_time) < BUS_DECAY_CYCLES => (self.bus_value, false),
+            _ => (0, false),
+        }
+    }
+
+    fn read_reg(&mut self, reg: u8, now: u64) -> u8 {
+        let (v, valid) = self.value(reg, now);
+        if valid {
+            // Valid reads refresh the internal data bus too (VICE busvalue).
+            self.bus_value = v;
+            self.bus_time = now;
+        }
         v
     }
 
@@ -641,6 +643,13 @@ impl Sid {
     pub fn read(&mut self, reg: u8, now: u64) -> u8 {
         self.clock_to(now);
         self.read_reg(reg, now)
+    }
+
+    /// Read without the bus refresh, catching the chip up (same value as `peek`, no
+    /// clone – for RDY-stalled CPU reads).
+    pub fn peek_mut(&mut self, reg: u8, now: u64) -> u8 {
+        self.clock_to(now);
+        self.value(reg, now).0
     }
 
     /// Side-effect-free read (debugger): runs a copy up to `now`.
@@ -654,16 +663,6 @@ impl Sid {
     /// CPU write in cycle `now`.
     pub fn write(&mut self, reg: u8, value: u8, now: u64) {
         self.clock_to(now);
-        if std::env::var_os("SIDDBG").is_some() {
-            eprintln!(
-                "W {now} {reg:02x}={value:02x} lfsr3={:06x} latch={:06x} out3={:03x} acc={:06x} f={:04x}",
-                self.voices[2].lfsr,
-                self.voices[2].noise_latch,
-                self.voices[2].out,
-                self.voices[2].acc,
-                self.voices[2].freq
-            );
-        }
         self.bus_value = value;
         self.bus_time = now;
         let reg = reg & 0x1F;

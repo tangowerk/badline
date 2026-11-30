@@ -242,6 +242,12 @@ impl Bus for C64Bus {
 
     #[inline]
     fn stalled_read(&mut self, addr: u16) {
+        // SID: catch the real chip up instead of `Sid::peek`'s clone (same value; the
+        // main loop of a tune polling OSC3 hits this in every DMA stall).
+        if addr & 0xFC00 == 0xD400 && self.map.read[0xD] == Target::Io {
+            self.cpu_data = self.sid.peek_mut(addr as u8, self.now);
+            return;
+        }
         self.cpu_data = self.peek(addr);
     }
 
