@@ -237,6 +237,9 @@ pub struct Drive {
     pub device: u8,
     /// Disk, head and read electronics.
     pub mech: Mechanics,
+    /// Drive cycles with the LED lit since power-on (VIA2 PB3 high) – a frontend
+    /// gets the LED brightness from the difference over a frame (PWM dimming).
+    pub led_cycles: u64,
     idle: IdleProbe,
 }
 
@@ -257,6 +260,7 @@ impl Drive {
             },
             device,
             mech: Mechanics::new(),
+            led_cycles: 0,
             idle: IdleProbe::default(),
         };
         d.update_inputs(0);
@@ -310,7 +314,9 @@ impl Drive {
     #[inline]
     fn update_disk(&mut self) {
         let via2 = &mut self.bus.via2;
-        let pa = self.mech.tick(via2.pb_out(), via2.cb2_out(), via2.pa_out());
+        let pbo = via2.pb_out();
+        self.led_cycles += (pbo >> 3 & 1) as u64;
+        let pa = self.mech.tick(pbo, via2.cb2_out(), via2.pa_out());
         via2.pa_in = pa;
         let mut pb = 0xFF;
         if self.mech.sync {
@@ -438,6 +444,9 @@ impl Drive {
             return 0;
         }
         self.cpu.cycles += n;
+        if self.led() {
+            self.led_cycles += n;
+        }
         self.bus.via1.advance(n);
         self.bus.via2.advance(n);
         // The snapshot stays valid (same state), only its time moves.
