@@ -6,6 +6,7 @@ pub mod c64;
 pub mod cpu;
 pub mod drive;
 pub mod machine;
+pub mod media;
 
 /// PAL C64 CPU clock in Hz (6569 VIC-II, 17.734475 MHz / 18).
 pub const PAL_CPU_HZ: f64 = 985_248.611;

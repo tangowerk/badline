@@ -443,6 +443,19 @@ impl C64 {
         self.bus.iec.set_drive(device, drive, t, c64);
     }
 
+    /// Insert (or with `None` eject) a disk into drive `device`. Returns false when no
+    /// drive is attached there.
+    pub fn insert_disk(&mut self, device: u8, disk: Option<crate::media::Disk>) -> bool {
+        self.sync_drives();
+        match self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut() {
+            Some(d) => {
+                d.insert(disk);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn drive(&self, device: u8) -> Option<&Drive> {
         self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref()
     }

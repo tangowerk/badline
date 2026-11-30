@@ -7,7 +7,7 @@ A cycle-exact, modern C64 emulator written in Rust.
 > BASIC `READY.` headless, passes Wolfgang Lorenz's complete test suite and most of
 > the in-scope VICE testprogs. The SID's digital part is in (oscillators, noise,
 > envelopes, WAV output); its filter and combined waveforms are still to come. The
-> 1541 drive is in progress (DOS boots on the serial bus, no disk images yet), and
+> 1541 drive reads D64/G64 images (LOAD from disk works; writing comes next), and
 > there is no graphical frontend.
 
 ## Goals
@@ -54,8 +54,11 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
 - 1541 (in progress): drive 6502 at an exact 1.000 MHz against the PAL clock,
   2 KiB RAM, DOS ROM, both 6522 VIAs (timers, PB7 output, handshakes), IEC bus with
   the ATN acknowledge logic; the drive is caught up lazily at `$DD00` accesses. The
-  VICE `drive/` tests without disk images pass (viavarious, selftest, openbus,
-  iecdelay). Disk images (D64/G64 via GCR) come next.
+  disk read electronics are modelled on the 16 MHz crystal (bit-cell timing, SYNC,
+  byte ready → SO/CA1), with stepper, half tracks and density zones. D64 (incl.
+  error bytes) is converted to GCR on insert, G64 is read as is:
+  `badline c64 --disk game.d64 --autoload`. 44 of 48 runnable VICE `drive/` tests
+  pass; the disk write path and motor/head inertia are next.
 - VICE testprogs runner (`badline testprogs`): exit-code and screenshot tests,
   checked against a baseline of known failures; x64sc oracle tooling for state
   diffs (`cargo xtask oracle`).

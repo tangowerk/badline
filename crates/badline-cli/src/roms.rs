@@ -89,6 +89,16 @@ pub enum DriveModel {
     Original,
 }
 
+impl DriveModel {
+    pub fn by_name(name: &str) -> Result<Self, String> {
+        match name {
+            "ii" | "1541-ii" | "1541ii" => Ok(DriveModel::Ii),
+            "original" | "1541" => Ok(DriveModel::Original),
+            _ => Err(format!("unknown drive ROM {name} (ii, original)")),
+        }
+    }
+}
+
 fn read_slot(dir: &Path, info: &RomInfo) -> Result<Vec<u8>, String> {
     let path = match find(dir, info) {
         Found::Stock(p) | Found::Custom(p, _) => p,

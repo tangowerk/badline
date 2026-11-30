@@ -69,6 +69,18 @@ enum Cmd {
         /// Sample rate for --wav.
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
+        /// Disk image (.d64/.g64) to insert; attaches a true-drive 1541.
+        #[arg(long)]
+        disk: Option<PathBuf>,
+        /// Device number of the drive (8 or 9); given alone it attaches an empty drive.
+        #[arg(long)]
+        drive: Option<u8>,
+        /// Type LOAD"*",8,1 and RUN after boot (needs --disk).
+        #[arg(long)]
+        autoload: bool,
+        /// DOS ROM: ii (1541-II, default) or original (1541).
+        #[arg(long, default_value = "ii")]
+        dos: String,
     },
     /// Play a PSID/RSID tune headless and record it as WAV.
     Sid {
@@ -190,12 +202,22 @@ fn main() -> ExitCode {
             roms,
             wav,
             rate,
+            disk,
+            drive,
+            autoload,
+            dos,
         } => c64(
             prg.as_deref(),
             text.as_deref(),
             cycles,
             roms.as_deref(),
             wav.as_deref().map(|p| (p, rate)),
+            &DiskOpts {
+                disk,
+                drive,
+                autoload,
+                dos,
+            },
         )
         .and_then(|m| match screenshot {
             Some(path) => {
@@ -315,20 +337,50 @@ fn run(
     Ok(())
 }
 
+struct DiskOpts {
+    disk: Option<PathBuf>,
+    drive: Option<u8>,
+    autoload: bool,
+    dos: String,
+}
+
 fn c64(
     prg: Option<&str>,
     text: Option<&str>,
     cycles: u64,
     roms_dir: Option<&std::path::Path>,
     wav: Option<(&std::path::Path, u32)>,
+    disk: &DiskOpts,
 ) -> Result<Box<C64>, String> {
-    let roms = roms::load(&roms::resolve_dir(roms_dir))?;
+    let dir = roms::resolve_dir(roms_dir);
+    let roms = roms::load(&dir)?;
     let mut m = Box::new(C64::new(roms));
+    let device = disk.drive.unwrap_or(8);
+    if !(8..=9).contains(&device) {
+        return Err("--drive must be 8 or 9".into());
+    }
+    if disk.disk.is_some() || disk.drive.is_some() {
+        let model = roms::DriveModel::by_name(&disk.dos)?;
+        m.set_drive(device, Some(roms::load_dos(&dir, model)?));
+    }
     if !m.run_until_ready(10_000_000) {
         return Err(format!(
             "no READY. after 10M cycles\n{}",
             m.screen_text().join("\n")
         ));
+    }
+    if let Some(path) = &disk.disk {
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let image = badline_core::media::Disk::from_image(&data)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        m.insert_disk(device, Some(image));
+        eprintln!("disk: {} in drive {device}", path.display());
+    }
+    if disk.autoload {
+        if disk.disk.is_none() {
+            return Err("--autoload needs --disk".into());
+        }
+        m.autoload(device, 1_000_000_000)?;
     }
     let mut typed = text.map(|t| t.replace("\\n", "\n")).unwrap_or_default();
     if let Some(path) = prg {
@@ -617,7 +669,7 @@ fn testprogs_cmd(a: &TestprogsArgs) -> Result<(), String> {
             );
         }
         if a.dump_ram {
-            let name = e.id.replace(['/', ':', '+', '#'], "_");
+            let name = e.id.replace(['/', ':', '+', '#', '@'], "_");
             let written = std::fs::create_dir_all(diff_dir)
                 .and_then(|_| std::fs::write(diff_dir.join(format!("{name}.ram")), &run.ram));
             if let Err(err) = written {
@@ -626,7 +678,7 @@ fn testprogs_cmd(a: &TestprogsArgs) -> Result<(), String> {
         }
         if !run.outcome.passed() {
             if let Some((ours, reference)) = &run.frames {
-                let name = e.id.replace(['/', ':', '+', '#'], "_");
+                let name = e.id.replace(['/', ':', '+', '#', '@'], "_");
                 let path = diff_dir.join(format!("{name}.png"));
                 let written = std::fs::create_dir_all(diff_dir)
                     .map_err(|e| e.to_string())
