@@ -59,6 +59,21 @@ const LP_REARM_X: u16 = 0x1A2;
 /// sprite X/MSB (ss-pri*, spritebug-104/105/106).
 const SP_MODE_PIXEL: u32 = 6;
 
+/// Byte i = bit i of the index.
+const SPREAD: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut x = 0;
+    while x < 256 {
+        let mut i = 0;
+        while i < 8 {
+            t[x] |= (((x >> i) & 1) as u64) << (8 * i);
+            i += 1;
+        }
+        x += 1;
+    }
+    t
+};
+
 /// Byte i = bit 7 − i of the index (8 sprite pixels, MSB first).
 const SPREAD_REV: [u64; 256] = {
     let mut t = [0u64; 256];
@@ -1375,6 +1390,19 @@ impl Vic {
         // Byte i: sprites with a pixel at i; colors of the lowest-numbered one.
         let mut hits = 0u64;
         let mut color = 0u64;
+        // Byte masks (0x01 per pixel): any sprite, two or more sprites, and the
+        // topmost sprite's priority bit (behind the foreground).
+        let mut any_all = 0u64;
+        let mut multi = 0u64;
+        let mut top_behind = 0u64;
+        // Priority bits per pixel: $D01B pending from SP_MODE_PIXEL on.
+        const LO: u64 = 0x0101_0101_0101_0101;
+        let pri_new_px = LO << (8 * SP_MODE_PIXEL);
+        let (pri_old, pri_new) = if pend {
+            (self.sp_pri, self.regs[0x1B])
+        } else {
+            (self.sp_pri, self.sp_pri)
+        };
         let mut cand = self.sp_shifting | starts as u8;
         while cand != 0 {
             let n = 7 - cand.leading_zeros() as usize;
@@ -1468,49 +1496,41 @@ impl Vic {
                 continue;
             }
             // Per-byte masks: nonzero pixels, and pixels with value 1/2/3.
-            const LO: u64 = 0x0101_0101_0101_0101;
             let b0 = vals & LO;
             let b1 = (vals >> 1) & LO;
             let any = b0 | b1;
             hits |= any << n;
+            multi |= any_all & any;
+            any_all |= any;
             let c = ((b0 & !b1) * cols[5] as u64)
                 | ((b1 & !b0) * cols[7 + n] as u64)
                 | ((b0 & b1) * cols[6] as u64);
             let m = any * 0xFF;
             // Lower sprite numbers win: they are merged last.
             color = (color & !m) | c;
+            let behind = (if pri_old & bit != 0 {
+                !pri_new_px & LO
+            } else {
+                0
+            }) | (if pri_new & bit != 0 { pri_new_px } else { 0 });
+            top_behind = (top_behind & !any) | (behind & any);
         }
         if hits == 0 {
             return out;
         }
-        let mut ss_all = [0u8; 2];
-        let mut sb_all = [0u8; 2];
-        for i in 0..8 {
-            let hit = (hits >> (8 * i)) as u8;
-            if hit == 0 {
-                continue;
-            }
-            if hit & (hit - 1) != 0 {
-                ss_all[i >> 2] |= hit;
-            }
-            let fg_here = (fg >> i) & 1 != 0;
-            if fg_here {
-                sb_all[i >> 2] |= hit;
-            }
-            let behind = if pend && i >= SP_MODE_PIXEL as usize {
-                self.regs[0x1B]
-            } else {
-                self.sp_pri
+        let fg_px = SPREAD[fg as usize];
+        // Only the topmost sprite's priority bit counts.
+        let draw = (any_all & !(top_behind & fg_px)) * 0xFF;
+        out = (out & !draw) | (color & draw);
+        let ss = hits & (multi * 0xFF);
+        let sb = hits & (fg_px * 0xFF);
+        if ss | sb != 0 {
+            let fold = |x: u64| {
+                let x = x | x >> 16;
+                let x = x | x >> 8;
+                [x as u8, (x >> 32) as u8]
             };
-            // Only the topmost sprite's priority bit counts.
-            let top = hit & hit.wrapping_neg();
-            if !(fg_here && behind & top != 0) {
-                let sh = 8 * i;
-                out = (out & !(0xFF << sh)) | (color & (0xFF << sh));
-            }
-        }
-        if (ss_all[0] | ss_all[1] | sb_all[0] | sb_all[1]) != 0 {
-            self.collide(ss_all, sb_all);
+            self.collide(fold(ss), fold(sb));
         }
         out
     }
