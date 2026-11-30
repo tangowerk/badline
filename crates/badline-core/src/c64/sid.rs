@@ -231,6 +231,9 @@ impl Voice {
     /// test bit repeats phase 1 until released).
     #[inline]
     fn clock_noise(&mut self, bit19_rose: bool) {
+        if self.noise_pipe == 0 && !bit19_rose && self.ctrl & TEST == 0 {
+            return;
+        }
         if self.ctrl & TEST != 0 {
             self.noise_phase1();
             if self.test_cycles < NOISE_RESET_CYCLES {
@@ -453,6 +456,8 @@ pub struct Sid {
     pub mode_vol: u8,
     /// Voice 3 off ($D418 bit 7) and not routed to the filter.
     v3_mute: bool,
+    /// Some voice uses hard sync or ring modulation (voices clocked in lockstep).
+    lockstep: bool,
     pub profile: SidProfile,
     /// Cycle the chip has been clocked up to (exclusive).
     pub time: u64,
@@ -483,6 +488,7 @@ impl Sid {
             res_filt: 0,
             mode_vol: 0,
             v3_mute: false,
+            lockstep: false,
             profile: SidProfile::DEFAULT_6581,
             time: 0,
             bus_value: 0,
@@ -531,6 +537,31 @@ impl Sid {
     /// One φ2 cycle; `SAMPLE` = collect output samples.
     #[inline(always)]
     fn clock<const SAMPLE: bool>(&mut self) {
+        if self.lockstep {
+            self.clock_lockstep();
+        } else {
+            // No hard sync / ring modulation: the voices are independent.
+            for v in &mut self.voices {
+                if v.ctrl & TEST != 0 {
+                    v.clock_noise(false);
+                } else {
+                    let old = v.acc;
+                    v.acc = (old + v.freq as u32) & 0xFF_FFFF;
+                    v.clock_noise(old & 0x08_0000 == 0 && v.acc & 0x08_0000 != 0);
+                }
+                v.clock_wave(0);
+                v.clock_env();
+            }
+        }
+        if !SAMPLE {
+            return;
+        }
+        self.sample();
+    }
+
+    /// One cycle of all voices in lockstep (hard sync, ring modulation).
+    #[inline(always)]
+    fn clock_lockstep(&mut self) {
         // Oscillators.
         for v in &mut self.voices {
             if v.ctrl & TEST != 0 {
@@ -559,9 +590,11 @@ impl Sid {
             v.clock_wave(accs[(i + 2) % 3]);
             v.clock_env();
         }
-        if !SAMPLE {
-            return;
-        }
+    }
+
+    /// Accumulate this cycle's mixer output; emit a sample when one is due.
+    #[inline(always)]
+    fn sample(&mut self) {
         let out = self.mix();
         self.sum += out as i64;
         self.n += 1;
@@ -673,7 +706,10 @@ impl Sid {
                 1 => v.freq = (v.freq & 0x00FF) | (value as u16) << 8,
                 2 => v.pw = (v.pw & 0xF00) | value as u16,
                 3 => v.pw = (v.pw & 0x0FF) | ((value as u16 & 0x0F) << 8),
-                4 => v.write_ctrl(value),
+                4 => {
+                    v.write_ctrl(value);
+                    self.lockstep = self.voices.iter().any(|v| v.ctrl & (SYNC | RING) != 0);
+                }
                 5 => {
                     v.ad = value;
                     v.period_dirty = true;
