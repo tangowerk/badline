@@ -585,7 +585,9 @@ fn testprogs_cmd(a: &TestprogsArgs) -> Result<(), String> {
     }
     let runnable: Vec<tp::Entry> = runnable.into_iter().cloned().collect();
     let mut baseline = tp::Baseline::load(&a.baseline)?;
-    let booted = tp::boot(roms::load(&roms::resolve_dir(a.roms.as_deref()))?)?;
+    let rom_dir = roms::resolve_dir(a.roms.as_deref());
+    let dos = roms::load_dos(&rom_dir, roms::DriveModel::Ii).ok();
+    let booted = tp::boot(roms::load(&rom_dir)?, dos)?;
     let workers = a
         .jobs
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));

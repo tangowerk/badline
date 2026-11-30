@@ -4,6 +4,7 @@
 
 pub mod c64;
 pub mod cpu;
+pub mod drive;
 pub mod machine;
 
 /// PAL C64 CPU clock in Hz (6569 VIC-II, 17.734475 MHz / 18).

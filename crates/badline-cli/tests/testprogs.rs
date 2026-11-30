@@ -52,7 +52,8 @@ fn testprogs_suite() {
         })
         .collect();
 
-    let booted = tp::boot(roms).unwrap();
+    let dos = roms::load_dos(&rom_dir, roms::DriveModel::Ii).ok();
+    let booted = tp::boot(roms, dos).unwrap();
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     let runs = tp::run_all(&booted, &root, &entries, workers, |_, _| {});
 

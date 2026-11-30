@@ -44,7 +44,7 @@ const REG_NAMES: [&str; 8] = ["PC", "A", "X", "Y", "SP", "FL", "00", "01"];
 
 fn badline_state(o: &Options) -> Result<State, String> {
     let roms = badline_cli::roms::load(&crate::root().join("roms"))?;
-    let mut m: C64 = tp::boot(roms)?;
+    let mut m: C64 = tp::boot(roms, None)?.plain;
     m.set_cia_model(if o.cia_new {
         CiaModel::New
     } else {

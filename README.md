@@ -2,11 +2,12 @@
 
 A cycle-exact, modern C64 emulator written in Rust.
 
-> Status: **early development (milestone M6)** – the MOS 6510 CPU, the C64 memory
+> Status: **early development (milestone M7)** – the MOS 6510 CPU, the C64 memory
 > map, both CIAs and the VIC-II (incl. sprites) are done; the stock KERNAL boots to
 > BASIC `READY.` headless, passes Wolfgang Lorenz's complete test suite and most of
 > the in-scope VICE testprogs. The SID's digital part is in (oscillators, noise,
-> envelopes, WAV output); its filter and combined waveforms are still to come, and
+> envelopes, WAV output); its filter and combined waveforms are still to come. The
+> 1541 drive is in progress (DOS boots on the serial bus, no disk images yet), and
 > there is no graphical frontend.
 
 ## Goals
@@ -50,6 +51,11 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
   output at a host-chosen sample rate (`badline c64 --wav out.wav`); PSID/RSID tunes
   play headless (`badline sid tune.sid --wav out.wav`). Filter bypassed,
   combined waveforms approximated (AND) for now.
+- 1541 (in progress): drive 6502 at an exact 1.000 MHz against the PAL clock,
+  2 KiB RAM, DOS ROM, both 6522 VIAs (timers, PB7 output, handshakes), IEC bus with
+  the ATN acknowledge logic; the drive is caught up lazily at `$DD00` accesses. The
+  VICE `drive/` tests without disk images pass (viavarious, selftest, openbus,
+  iecdelay). Disk images (D64/G64 via GCR) come next.
 - VICE testprogs runner (`badline testprogs`): exit-code and screenshot tests,
   checked against a baseline of known failures; x64sc oracle tooling for state
   diffs (`cargo xtask oracle`).
@@ -116,8 +122,9 @@ claude mcp add --transport http badline http://127.0.0.1:6464/mcp
 ## ROMs
 
 badline does not ship Commodore ROMs. On request, `badline roms fetch` downloads
-the original images (BASIC 901226-01, KERNAL 901227-03, character ROM 901225-01)
-from [zimmers.net](https://www.zimmers.net/anonftp/pub/cbm/firmware/computers/c64/)
+the original images (BASIC 901226-01, KERNAL 901227-03, character ROM 901225-01;
+1541-II DOS 251968-03, original 1541 DOS 325302-01 + 901229-05) from
+[zimmers.net](https://www.zimmers.net/anonftp/pub/cbm/firmware/)
 and verifies them by SHA-256; you are responsible for having the right to use
 them. ROM directory lookup: `--roms`/`--dir`, `$BADLINE_ROMS`, `./roms`, then the
 platform data directory (e.g. `~/.local/share/badline/roms`). `badline roms
