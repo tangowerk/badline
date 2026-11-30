@@ -111,6 +111,10 @@ enum Cmd {
         /// lines, 3 SID voices) with 48 kHz audio collected per frame.
         #[arg(long)]
         heavy: bool,
+        /// With --heavy: print a hash of audio, frames, RAM and CPU state (bit-identity
+        /// check for optimizations; timing then includes the hashing).
+        #[arg(long)]
+        hash: bool,
         #[arg(long)]
         roms: Option<PathBuf>,
     },
@@ -231,10 +235,11 @@ fn main() -> ExitCode {
             cycles,
             c64,
             heavy,
+            hash,
             roms,
         } => {
             if heavy {
-                bench_heavy(cycles, roms.as_deref())
+                bench_heavy(cycles, hash, roms.as_deref())
             } else if c64 {
                 bench_c64(cycles, roms.as_deref())
             } else {
@@ -423,7 +428,7 @@ fn sid(
 /// Heavy bench scenario PRG (source: `bench/heavy.asm`, own code).
 const HEAVY_PRG: &[u8] = include_bytes!("../bench/heavy.prg");
 
-fn bench_heavy(cycles: u64, roms_dir: Option<&std::path::Path>) -> Result<(), String> {
+fn bench_heavy(cycles: u64, hash: bool, roms_dir: Option<&std::path::Path>) -> Result<(), String> {
     let roms = roms::load(&roms::resolve_dir(roms_dir))?;
     let mut m = Box::new(C64::new(roms));
     if !m.run_until_ready(10_000_000) {
@@ -436,11 +441,32 @@ fn bench_heavy(cycles: u64, roms_dir: Option<&std::path::Path>) -> Result<(), St
     let t = Instant::now();
     let mut left = cycles;
     let mut samples = 0usize;
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut fnv = |bytes: &[u8]| {
+        for &b in bytes {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    };
     while left > 0 {
         let n = left.min(19_656);
         m.run_cycles(n);
-        samples += m.take_audio().len();
+        let audio = m.take_audio();
+        samples += audio.len();
+        if hash {
+            for s in &audio {
+                fnv(&s.to_bits().to_le_bytes());
+            }
+            fnv(&m.bus.vic.last_frame[..]);
+        }
         left -= n;
+    }
+    if hash {
+        fnv(&m.bus.ram[..]);
+        let c = &m.cpu;
+        fnv(&[c.a, c.x, c.y, c.s, c.p]);
+        fnv(&c.pc.to_le_bytes());
+        fnv(&c.cycles.to_le_bytes());
+        println!("hash {h:016x}");
     }
     let secs = t.elapsed().as_secs_f64();
     println!(
