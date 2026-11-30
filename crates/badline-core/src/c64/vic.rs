@@ -59,6 +59,21 @@ const LP_REARM_X: u16 = 0x1A2;
 /// sprite X/MSB (ss-pri*, spritebug-104/105/106).
 const SP_MODE_PIXEL: u32 = 6;
 
+/// Byte i = bit 7 − i of the index (8 sprite pixels, MSB first).
+const SPREAD_REV: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut x = 0;
+    while x < 256 {
+        let mut i = 0;
+        while i < 8 {
+            t[x] |= (((x >> (7 - i)) & 1) as u64) << (8 * i);
+            i += 1;
+        }
+        x += 1;
+    }
+    t
+};
+
 /// Never matches a [`Vic::cycle_stamp`].
 const NO_STAMP: u32 = u32::MAX;
 
@@ -1345,88 +1360,145 @@ impl Vic {
         load_s: u8,
         cols: &[u8; 16],
     ) -> u64 {
-        let mut xexp = self.sp_xexp;
-        let mut mcm = self.sp_mcm;
-        let mut behind = self.sp_pri;
-        let mm = [cols[5], cols[6]];
-        // Collisions in pixels 0-3 and 4-7.
+        // Sprite-major: each sprite's 8 pixels first (2-bit values, byte i = pixel i),
+        // merged per pixel afterwards. Sprites don't interact inside a window.
+        let pend = self.sp_reg_pend;
+        let (mcm_new, xexp_new) = (self.regs[0x1C], self.regs[0x1D]);
+        // Byte i: sprites with a pixel at i; colors of the lowest-numbered one.
+        let mut hits = 0u64;
+        let mut color = 0u64;
+        let mut cand = self.sp_shifting | starts as u8;
+        while cand != 0 {
+            let n = 7 - cand.leading_zeros() as usize;
+            let bit = 1u8 << n;
+            cand &= !bit;
+            let start = if starts & bit as u32 != 0 {
+                ((starts >> (8 + 3 * n)) & 7) as usize
+            } else {
+                8
+            };
+            let mut mcm = self.sp_mcm & bit != 0;
+            let mut xexp = self.sp_xexp & bit != 0;
+            let mut shifting = self.sp_shifting & bit != 0;
+            let mut xff = self.sp_xff & bit != 0;
+            let mut b = self.sp_pos[n];
+            let mut armed = self.sp_armed & bit != 0;
+            let mut vals = 0u64;
+            let quiet = !pend && (load_s | load_p) & bit == 0 && start == 8 && shifting;
+            // Pixel k shows bit b + k, or b + (k + xff) / 2 with MxXE.
+            let shifts = if xexp { 4 } else { 8 };
+            if quiet && (b + shifts < 24 || (b + shifts == 24 && !(xexp && xff))) {
+                let sh = self.sp_shift[n];
+                if !mcm && !xexp {
+                    let byte = (sh >> (16 - b as u32)) as u8;
+                    vals = SPREAD_REV[byte as usize] << 1;
+                } else {
+                    for k in 0..8u8 {
+                        let p = if xexp {
+                            b + ((k + xff as u8) >> 1)
+                        } else {
+                            b + k
+                        };
+                        let v = if mcm {
+                            (sh >> (22 - 2 * (p >> 1) as u32)) & 3
+                        } else {
+                            ((sh >> (23 - p as u32)) & 1) << 1
+                        };
+                        vals |= (v as u64) << (8 * k);
+                    }
+                }
+                b += shifts;
+                shifting = b < 24;
+                // Eight toggles with MxXE; without it the flip-flop stays clear.
+                xff &= xexp;
+            } else {
+                for i in 0..8usize {
+                    if i == SP_MODE_PIXEL as usize && pend {
+                        mcm = mcm_new & bit != 0;
+                        xexp = xexp_new & bit != 0;
+                    }
+                    let hold = (if i < 2 { load_s } else { load_p }) & bit != 0;
+                    if i == 2 && load_s & bit != 0 {
+                        shifting = false;
+                    }
+                    if i == start {
+                        self.sp_shift[n] = self.sp_data[n];
+                        b = 0;
+                        xff = false;
+                        shifting = true;
+                        armed = false;
+                    }
+                    if !shifting {
+                        continue;
+                    }
+                    let sh = self.sp_shift[n];
+                    let v = if mcm {
+                        let pair = (sh >> (22 - 2 * (b >> 1) as u32)) & 3;
+                        // A held multicolor pair loses its second bit (spritefetchbug
+                        // test-136-2a, 6569: %01 -> %00, %11 -> %10).
+                        if hold { pair & 2 } else { pair }
+                    } else {
+                        ((sh >> (23 - b as u32)) & 1) << 1
+                    };
+                    // With MxXE the expansion flip-flop lets every second pixel shift.
+                    xff = xexp && !xff;
+                    // No shift while the shift register is being loaded.
+                    if !xff && !hold {
+                        b += 1;
+                        if b >= 24 {
+                            shifting = false;
+                        }
+                    }
+                    vals |= (v as u64) << (8 * i);
+                }
+            }
+            self.sp_pos[n] = b;
+            self.sp_shifting = (self.sp_shifting & !bit) | (shifting as u8) << n;
+            self.sp_xff = (self.sp_xff & !bit) | (xff as u8) << n;
+            self.sp_armed = (self.sp_armed & !bit) | (armed as u8) << n;
+            if vals == 0 {
+                continue;
+            }
+            // Per-byte masks: nonzero pixels, and pixels with value 1/2/3.
+            const LO: u64 = 0x0101_0101_0101_0101;
+            let b0 = vals & LO;
+            let b1 = (vals >> 1) & LO;
+            let any = b0 | b1;
+            hits |= any << n;
+            let c = ((b0 & !b1) * cols[5] as u64)
+                | ((b1 & !b0) * cols[7 + n] as u64)
+                | ((b0 & b1) * cols[6] as u64);
+            let m = any * 0xFF;
+            // Lower sprite numbers win: they are merged last.
+            color = (color & !m) | c;
+        }
+        if hits == 0 {
+            return out;
+        }
         let mut ss_all = [0u8; 2];
         let mut sb_all = [0u8; 2];
         for i in 0..8 {
-            if i == SP_MODE_PIXEL && self.sp_reg_pend {
-                behind = self.regs[0x1B];
-                mcm = self.regs[0x1C];
-                xexp = self.regs[0x1D];
-            }
-            let hold = if i < 2 { load_s } else { load_p };
-            if i == 2 && load_s & self.sp_shifting != 0 {
-                self.sp_shifting &= !load_s;
-            }
-            let mut hit = 0u8;
-            let mut color = 0u8;
-            // Only sprites that shift or may start here, highest number first.
-            let mut cand = self.sp_shifting | starts as u8;
-            while cand != 0 {
-                let n = 7 - cand.leading_zeros() as usize;
-                let bit = 1u8 << n;
-                cand &= !bit;
-                if starts & bit as u32 != 0 && (starts >> (8 + 3 * n)) & 7 == i {
-                    self.sp_shift[n] = self.sp_data[n];
-                    self.sp_pos[n] = 0;
-                    self.sp_xff &= !bit;
-                    self.sp_shifting |= bit;
-                    self.sp_armed &= !bit;
-                }
-                if self.sp_shifting & bit == 0 {
-                    continue;
-                }
-                let b = self.sp_pos[n];
-                let v = if mcm & bit != 0 {
-                    let pair = (self.sp_shift[n] >> (22 - 2 * (b >> 1) as u32)) & 3;
-                    // A held multicolor pair loses its second bit (spritefetchbug
-                    // test-136-2a, 6569: %01 -> %00, %11 -> %10).
-                    if hold & bit != 0 { pair & 2 } else { pair }
-                } else {
-                    ((self.sp_shift[n] >> (23 - b as u32)) & 1) << 1
-                };
-                // With MxXE the expansion flip-flop lets every second pixel shift.
-                if xexp & bit != 0 {
-                    self.sp_xff ^= bit;
-                } else {
-                    self.sp_xff &= !bit;
-                }
-                // No shift while the shift register is being loaded.
-                if self.sp_xff & bit == 0 && hold & bit == 0 {
-                    self.sp_pos[n] = b + 1;
-                    if b + 1 >= 24 {
-                        self.sp_shifting &= !bit;
-                    }
-                }
-                if v != 0 {
-                    hit |= bit;
-                    // Lower sprite numbers win (the loop runs from 7 down to 0).
-                    color = match v {
-                        1 => mm[0],
-                        2 => cols[7 + n],
-                        _ => mm[1],
-                    };
-                }
-            }
+            let hit = (hits >> (8 * i)) as u8;
             if hit == 0 {
                 continue;
             }
             if hit & (hit - 1) != 0 {
-                ss_all[i as usize >> 2] |= hit;
+                ss_all[i >> 2] |= hit;
             }
             let fg_here = (fg >> i) & 1 != 0;
             if fg_here {
-                sb_all[i as usize >> 2] |= hit;
+                sb_all[i >> 2] |= hit;
             }
+            let behind = if pend && i >= SP_MODE_PIXEL as usize {
+                self.regs[0x1B]
+            } else {
+                self.sp_pri
+            };
             // Only the topmost sprite's priority bit counts.
             let top = hit & hit.wrapping_neg();
             if !(fg_here && behind & top != 0) {
                 let sh = 8 * i;
-                out = (out & !(0xFF << sh)) | (color as u64) << sh;
+                out = (out & !(0xFF << sh)) | (color & (0xFF << sh));
             }
         }
         if (ss_all[0] | ss_all[1] | sb_all[0] | sb_all[1]) != 0 {
