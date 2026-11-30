@@ -59,3 +59,7 @@ VICII/videomode/videomode-y.prg:screenshot+vicii-pal+vicii-old | vice-fails | 51
 VICII/vsp-tester/vsp-tester.prg+vicii-pal | vice-fails | no exit code
 general/fuxxortest/ef2-inst1.prg | fail | exit code $FF
 general/fuxxortest/test-fuxxored.prg | vice-fails | no exit code
+drive/format/format.prg@format.d64 | fail | disk write path (M7b)
+drive/rpm/rpm3.prg@rpm.d64+vicii-pal | fail | writes a reference track: disk write path (M7b)
+drive/rpm/rpm3.prg@rpm.g64+vicii-pal | fail | writes a reference track: disk write path (M7b)
+drive/inertia/drive-emu-check.prg@drive-emu-check.d64 | vice-fails | head step inertia (M7b mechanics)

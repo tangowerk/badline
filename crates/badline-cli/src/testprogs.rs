@@ -127,6 +127,9 @@ impl Entry {
                 "vicii-ntsc" | "vicii-ntscold" | "vicii-drean" => return Some("NTSC".into()),
                 "vicii-new" => return Some("VIC-II 8565".into()),
                 "sid-new" => return Some("SID 8580".into()),
+                // Only `drive/` entries boot with a drive; the others autostart a PRG
+                // from the disk (not fetched, not supported yet).
+                "mountd64" | "mountg64" if self.needs_drive() => {}
                 k if k.starts_with("mount") => return Some("disk/cartridge image".into()),
                 k => return Some(format!("option {k}")),
             }
@@ -137,6 +140,13 @@ impl Entry {
     /// Entries under `drive/` run with a true-drive 1541 as device 8.
     pub fn needs_drive(&self) -> bool {
         self.dir.starts_with("drive/") || self.dir == "drive"
+    }
+
+    /// Disk image to insert into drive 8 (`mountd64:`/`mountg64:`), relative to the dir.
+    pub fn disk_image(&self) -> Option<&str> {
+        self.options
+            .iter()
+            .find_map(|o| o.strip_prefix("mountd64:").or(o.strip_prefix("mountg64:")))
     }
 
     pub fn cia_model(&self) -> CiaModel {
@@ -196,6 +206,11 @@ pub fn parse_list(text: &str) -> Vec<Entry> {
             if o.starts_with("cia-") || o.starts_with("vicii-") || o.starts_with("sid-") {
                 id.push('+');
                 id.push_str(o);
+            }
+            // Same PRG with different disk images (d64/g64 variants).
+            if let Some(img) = o.strip_prefix("mountd64:").or(o.strip_prefix("mountg64:")) {
+                id.push('@');
+                id.push_str(img);
             }
         }
         let base = id.clone();
@@ -481,6 +496,23 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
         frames: None,
         ram: Vec::new(),
     };
+    if let Some(img) = e.disk_image() {
+        let disk = std::fs::read(root.join(&e.dir).join(img))
+            .map_err(|err| format!("{img}: {err}"))
+            .and_then(|d| badline_core::media::Disk::from_image(&d));
+        match disk {
+            Ok(d) => {
+                if !m.insert_disk(8, Some(d)) {
+                    run.outcome = Outcome::Error("disk image needs a drive".into());
+                    return run;
+                }
+            }
+            Err(err) => {
+                run.outcome = Outcome::Error(format!("disk: {err}"));
+                return run;
+            }
+        }
+    }
     if let Err(err) = m.load_prg(prg) {
         run.outcome = Outcome::Error(format!("load: {err}"));
         return run;

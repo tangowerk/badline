@@ -15,9 +15,12 @@
 //! 11 the VIAs (A10: $1800 VIA1, $1C00 VIA2, each mirrored every 16 bytes), the rest is
 //! open bus (the last value on the data bus).
 
+pub mod disk;
 pub mod via;
 
 use crate::cpu::{Bus, Cpu};
+use crate::media::Disk;
+use disk::Mechanics;
 use via::Via;
 
 /// Drive CPU clock in Hz.
@@ -127,6 +130,8 @@ pub struct Drive {
     pub bus: DriveBus,
     /// Device number (8-11), wired to VIA1 PB5/PB6.
     pub device: u8,
+    /// Disk, head and read electronics.
+    pub mech: Mechanics,
 }
 
 impl Drive {
@@ -141,6 +146,7 @@ impl Drive {
                 data: 0xFF,
             },
             device,
+            mech: Mechanics::new(),
         };
         d.update_inputs(0);
         d
@@ -185,14 +191,38 @@ impl Drive {
         }
         self.bus.via1.pb_in = pb;
         self.bus.via1.set_ca1(atn);
-        // No disk mechanics yet: write protect sensor open, no SYNC.
-        self.bus.via2.pb_in = 0x9F | 0x60;
+    }
+
+    /// Advance the disk by one drive cycle and feed VIA2 (PA = read shift register,
+    /// PB7 = SYNC, PB4 = write protect, CA1 = BYTE READY) and the SO pin.
+    #[inline]
+    fn update_disk(&mut self) {
+        let via2 = &mut self.bus.via2;
+        let pa = self.mech.tick(via2.pb_out(), via2.cb2_out());
+        via2.pa_in = pa;
+        let mut pb = 0xFF;
+        if self.mech.sync {
+            pb &= !0x80;
+        }
+        if self.mech.disk.as_ref().is_some_and(|d| d.write_protect) {
+            pb &= !0x10;
+        }
+        via2.pb_in = pb;
+        let ready = self.mech.byte_ready;
+        via2.set_ca1(!ready);
+        self.cpu.so = ready && via2.ca2_out();
+    }
+
+    /// Insert (or eject with `None`) a disk.
+    pub fn insert(&mut self, disk: Option<Disk>) {
+        self.mech.insert(disk);
     }
 
     /// One drive cycle with the given IEC line state.
     #[inline]
     pub fn tick(&mut self, lines: u8) {
         self.update_inputs(lines);
+        self.update_disk();
         self.cpu.irq = self.bus.via1.irq() || self.bus.via2.irq();
         self.cpu.tick(&mut self.bus);
         self.bus.via1.tick();

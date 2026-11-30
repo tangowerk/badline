@@ -170,8 +170,8 @@ impl State {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "badline M6a: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
-                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581 digital part, filter bypassed – tools audio, sid_state) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                    "instructions": "badline M7a: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
+                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581 digital part, filter bypassed – tools audio, sid_state; true-drive 1541 with D64/G64 read – tool disk, load_file .d64) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
                 C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick/lightpen for direct input; load_file(tune.sid, song) -> audio(seconds, path) records the SID as WAV. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
@@ -240,6 +240,30 @@ impl State {
             {"type":"image","data":data,"mimeType":"image/png"},
             {"type":"text","text":text}
         ]))
+    }
+
+    /// Attach a 1541 as `device` if none is there (or `dos` asks for another ROM) and
+    /// let its DOS boot.
+    fn attach_drive(&mut self, device: u8, dos: Option<&str>) -> Result<(), String> {
+        let m = self.m.c64()?;
+        if m.drive(device).is_some() && dos.is_none() {
+            return Ok(());
+        }
+        let model = roms::DriveModel::by_name(dos.unwrap_or("ii"))?;
+        let rom = roms::load_dos(&self.roms_dir, model)?;
+        m.set_drive(device, Some(rom));
+        // DOS boot (RAM test, init) takes ~1.2 s; until then the drive ignores ATN.
+        m.run_cycles(1_500_000);
+        Ok(())
+    }
+
+    fn insert_disk(&mut self, device: u8, path: &str, dos: Option<&str>) -> Result<String, String> {
+        let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let disk =
+            badline_core::media::Disk::from_image(&data).map_err(|e| format!("{path}: {e}"))?;
+        self.attach_drive(device, dos)?;
+        self.m.c64()?.insert_disk(device, Some(disk));
+        Ok(format!("{path} inserted into drive {device}\n"))
     }
 
     fn call_tool(&mut self, name: &str, a: &Value) -> Result<String, String> {
@@ -458,6 +482,16 @@ impl State {
                         tune.play
                     ));
                 }
+                let lower = path.to_ascii_lowercase();
+                if lower.ends_with(".d64") || lower.ends_with(".g64") {
+                    let device = a.get("device").map(num).transpose()?.unwrap_or(8) as u8;
+                    let mut out = self.insert_disk(device, &path, None)?;
+                    if flag("run") {
+                        self.m.c64()?.autoload(device, MAX_RUN_CYCLES)?;
+                        out.push_str("loaded with LOAD\"*\",8,1 and typed RUN\n");
+                    }
+                    return Ok(out);
+                }
                 if let (Mach::C64(m), true, None) = (&mut self.m, is_prg, addr) {
                     let data = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
                     let (start, end) = m.load_prg(&data)?;
@@ -649,6 +683,50 @@ impl State {
                     v.peek(0x19) >> 3 & 1
                 ));
             }
+            "disk" => {
+                let device = a.get("device").map(num).transpose()?.unwrap_or(8) as u8;
+                if !(8..=9).contains(&device) {
+                    return Err("device must be 8 or 9".into());
+                }
+                let mut out = String::new();
+                if flag("remove_drive") {
+                    self.m.c64()?.set_drive(device, None);
+                    out.push_str(&format!("drive {device} removed\n"));
+                } else if let Some(path) = a.get("path").and_then(Value::as_str) {
+                    let dos = a.get("dos").and_then(Value::as_str);
+                    out.push_str(&self.insert_disk(device, path, dos)?);
+                } else if flag("eject") {
+                    self.m.c64()?.insert_disk(device, None);
+                    out.push_str("disk ejected\n");
+                } else if let Some(dos) = a.get("dos").and_then(Value::as_str) {
+                    self.attach_drive(device, Some(dos))?;
+                }
+                if flag("autoload") {
+                    self.m.c64()?.autoload(device, MAX_RUN_CYCLES)?;
+                    out.push_str("LOAD\"*\",8,1 done, typed RUN\n");
+                }
+                let m = self.m.c64()?;
+                m.sync_drives();
+                for dev in 8..=9u8 {
+                    match m.drive(dev) {
+                        None => out.push_str(&format!("drive {dev}: not attached\n")),
+                        Some(d) => out.push_str(&format!(
+                            "drive {dev}: {}, head track {}{}, motor {}, LED {}, PC ${:04X}\n",
+                            if d.mech.disk.is_some() {
+                                "disk inserted"
+                            } else {
+                                "no disk"
+                            },
+                            d.mech.half_track / 2 + 1,
+                            if d.mech.half_track % 2 == 1 { ".5" } else { "" },
+                            if d.motor() { "on" } else { "off" },
+                            if d.led() { "on" } else { "off" },
+                            d.cpu.pc
+                        )),
+                    }
+                }
+                return Ok(out);
+            }
             "read_memory" => {
                 let addr = addr_arg(a, "address")?;
                 let len = a
@@ -657,7 +735,15 @@ impl State {
                     .transpose()?
                     .unwrap_or(16)
                     .clamp(1, 4096) as usize;
-                let raw = a.get("view").and_then(Value::as_str) == Some("ram");
+                let view = a.get("view").and_then(Value::as_str).unwrap_or("cpu");
+                if let Some(dev) = view.strip_prefix("drive") {
+                    let dev: u8 = dev.parse().map_err(|_| format!("bad view {view}"))?;
+                    let m = self.m.c64()?;
+                    m.sync_drives();
+                    let d = m.drive(dev).ok_or(format!("no drive {dev} attached"))?;
+                    return Ok(util::hex_dump(|x| d.bus.peek(x), addr, len));
+                }
+                let raw = view == "ram";
                 return Ok(match &self.m {
                     Mach::C64(m) if raw => util::hex_dump(|x| m.bus.ram[x as usize], addr, len),
                     Mach::C64(m) => util::hex_dump(|x| m.peek(x), addr, len),
@@ -836,8 +922,8 @@ fn tool_list() -> Value {
     json!([
         {"name":"machine_reset","description":"Reset or switch the machine (breakpoints are kept). machine: 'c64' (default if ROMs present) or 'bare'. C64: reset button (RAM kept), power_on=true for a cold start, boot=true runs to READY. and returns the screen. Bare: CPU registers cleared, PC=$0000; clear_memory; hardware_reset runs the 7-cycle reset sequence via $FFFC.",
          "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
-        {"name":"load_file","description":"Load a binary, .prg or .sid from the local filesystem. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
-         "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"}},"required":["path"]}},
+        {"name":"load_file","description":"Load a binary, .prg, .sid, .d64 or .g64 from the local filesystem. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
+         "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"device":{"type":"integer","enum":[8,9]}},"required":["path"]}},
         {"name":"audio","description":"C64: run `seconds` (default 5) and record the SID output as a mono 16-bit WAV at `rate` Hz (default 48000) to `path` (default /tmp/badline-audio.wav); returns peak/RMS level.",
          "inputSchema":{"type":"object","properties":{"seconds":{"type":"number"},"rate":{"type":"integer"},"path":{"type":"string"}}}},
         {"name":"sid_state","description":"C64: SID registers and internals per voice (accumulator, noise LFSR, waveform output, envelope value/state) plus filter registers.",
@@ -858,8 +944,10 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer"},"kind":{"type":"string","enum":["up","left","none"]},"button":{"type":"boolean"},"min_luma":{"type":"integer"},"remove":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
         {"name":"write_memory","description":"Write bytes (hex string, e.g. 'A9 01 8D 00 04') through the CPU view (C64: RAM under ROMs, I/O registers when banked in).",
          "inputSchema":{"type":"object","properties":{"address":addr,"hex":{"type":"string"}},"required":["address","hex"]}},
-        {"name":"read_memory","description":"Hex dump of memory (VICE monitor style), up to 4096 bytes. view: 'cpu' (default, current banking incl. ROM/I/O) or 'ram' (C64: underlying RAM).",
-         "inputSchema":{"type":"object","properties":{"address":addr,"length":{"type":["string","integer"]},"view":{"type":"string","enum":["cpu","ram"]}},"required":["address"]}},
+        {"name":"read_memory","description":"Hex dump of memory (VICE monitor style), up to 4096 bytes. view: 'cpu' (default, current banking incl. ROM/I/O), 'ram' (C64: underlying RAM), 'drive8'/'drive9' (1541 CPU view: RAM, VIAs, DOS ROM).",
+         "inputSchema":{"type":"object","properties":{"address":addr,"length":{"type":["string","integer"]},"view":{"type":"string","enum":["cpu","ram","drive8","drive9"]}},"required":["address"]}},
+        {"name":"disk","description":"C64 1541 true-drive emulation (devices 8/9). path = insert a .d64/.g64 (attaches a drive and boots its DOS if needed); eject=true removes the disk; remove_drive=true unplugs the drive; dos 'ii' (1541-II, default) or 'original' attaches with that ROM; autoload=true types LOAD\"*\",<device>,1, waits for it and types RUN. Always returns the drive state (disk, head track, motor, LED, drive PC).",
+         "inputSchema":{"type":"object","properties":{"device":{"type":"integer","enum":[8,9]},"path":{"type":"string"},"eject":{"type":"boolean"},"remove_drive":{"type":"boolean"},"dos":{"type":"string","enum":["ii","original"]},"autoload":{"type":"boolean"}}}},
         {"name":"get_registers","description":"CPU registers, flags and cycle counter.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"set_registers","description":"Set CPU registers (a,x,y,s,p,pc) and input lines (irq,nmi,rdy booleans; irq/nmi true = asserted). Setting pc puts the CPU at an instruction boundary.",

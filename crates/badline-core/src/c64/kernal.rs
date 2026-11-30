@@ -146,6 +146,37 @@ impl C64 {
         false
     }
 
+    /// Type `LOAD"*",<device>,1`, wait for the load to finish (a `READY.` below the
+    /// LOAD line) and type `RUN`. Returns the KERNAL status line on failure.
+    pub fn autoload(&mut self, device: u8, max_cycles: u64) -> Result<(), String> {
+        let cmd = format!("LOAD\"*\",{device},1");
+        if !self.type_text_buffered(&format!("{cmd}\n"), 2_000_000) {
+            return Err("keyboard buffer not consumed".into());
+        }
+        let start = self.cpu.cycles;
+        loop {
+            let screen = self.screen_text();
+            if let Some(i) = screen.iter().rposition(|l| l.starts_with(&cmd)) {
+                let after = &screen[i + 1..];
+                if after.iter().any(|l| l.starts_with("READY.")) {
+                    if let Some(err) = after.iter().find(|l| l.starts_with('?')) {
+                        return Err(err.trim().to_string());
+                    }
+                    break;
+                }
+            }
+            if self.cpu.cycles - start > max_cycles {
+                return Err("load did not finish".into());
+            }
+            self.run_cycles(100_000);
+        }
+        if self.type_text_buffered("RUN\n", 2_000_000) {
+            Ok(())
+        } else {
+            Err("keyboard buffer not consumed".into())
+        }
+    }
+
     /// Load a PRG image (2-byte load address + data) into RAM like `LOAD"…",8,1`.
     /// For BASIC programs at $0801 the BASIC end pointers are set so `RUN` works.
     /// Returns (load address, end address exclusive).

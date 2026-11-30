@@ -11,6 +11,9 @@ use badline_cli::testprogs::{self as tp, Expect, Kind, Tag};
 
 use crate::vice;
 
+/// X display of the private Xvfb, if one could be started.
+static DISPLAY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
 /// x64sc verdict for one entry.
 fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
     let mut args = vice::base_args(e.cia_model() == badline_core::c64::cia::CiaModel::New);
@@ -46,6 +49,27 @@ fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
             .into(),
         );
     }
+    if e.needs_drive() {
+        // 1541-II (VICE type 1542) with true drive emulation, like badline's runner.
+        // Never ask about extending the image to 40 tracks (format writes past 35).
+        args.extend(
+            [
+                "-drive8type",
+                "1542",
+                "-drive8truedrive",
+                "-drive8extend",
+                "0",
+            ]
+            .map(String::from),
+        );
+        if let Some(img) = e.disk_image() {
+            // A private copy: some tests write to the disk (format).
+            let src = root.join(&e.dir).join(img);
+            let copy = shot.with_extension(Path::new(img).extension().unwrap_or_default());
+            std::fs::copy(&src, &copy).map_err(|err| format!("{}: {err}", src.display()))?;
+            args.extend(["-8".into(), copy.to_string_lossy().into_owned()]);
+        }
+    }
     if e.kind == Kind::Screenshot {
         let _ = std::fs::remove_file(shot);
         args.extend([
@@ -57,7 +81,14 @@ fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
         "-autostart".into(),
         e.prg_path(root).to_string_lossy().into_owned(),
     ]);
-    let status = Command::new("x64sc")
+    let mut cmd = Command::new("x64sc");
+    if let Some(d) = DISPLAY.get() {
+        // Private X server: no windows or dialogs on the desktop.
+        cmd.env_remove("WAYLAND_DISPLAY")
+            .env("DISPLAY", d)
+            .env("GDK_BACKEND", "x11");
+    }
+    let status = cmd
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -94,6 +125,33 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .filter(|e| all || baseline.entries.contains_key(&e.id))
         .filter(|e| filter.is_empty() || filter.iter().any(|f| e.id.contains(f.as_str())))
         .collect();
+    let mut xvfb = Command::new("Xvfb")
+        .args([":96", "-screen", "0", "1024x768x24"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+    if xvfb.is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let _ = DISPLAY.set(":96");
+    } else {
+        eprintln!("note: no Xvfb – x64sc windows will show on the desktop");
+    }
+    let result = run_entries(&entries, &root, &repo, &mut baseline, &baseline_path);
+    if let Some(x) = &mut xvfb {
+        let _ = x.kill();
+        let _ = x.wait();
+    }
+    result
+}
+
+fn run_entries(
+    entries: &[tp::Entry],
+    root: &Path,
+    repo: &Path,
+    baseline: &mut tp::Baseline,
+    baseline_path: &Path,
+) -> Result<(), String> {
     let tmp = repo.join("target/vice-suite");
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -147,7 +205,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Err(_) => {}
         }
     }
-    std::fs::write(&baseline_path, baseline.render()).map_err(|e| e.to_string())?;
+    std::fs::write(baseline_path, baseline.render()).map_err(|e| e.to_string())?;
     println!(
         "baseline: {vice_fail} entries tagged vice-fails, {vice_pass} pass on x64sc ({})",
         baseline_path.display()
