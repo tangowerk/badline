@@ -1,0 +1,19 @@
+# Fast-loader smoke test screenshots (`badline fastloaders --update`): <demo>@<cycle> <FNV-1a of the 384x272 frame>
+1m-lightyears@120000000 3f043bba7d844409
+1m-lightyears@200000000 6fc09572dd8feb8a
+1m-lightyears@80000000 6584d52fe411a895
+bunnies-in-trouble@120000000 db0b04c445ba9601
+bunnies-in-trouble@200000000 82e15bd25f31b7db
+bunnies-in-trouble@60000000 88b0ec6e23af2ccf
+hessian@120000000 1052a99d511a995a
+hessian@200000000 520a7ee67178f0fe
+hessian@60000000 1052a99d511a995a
+honey@120000000 8ca05735b6563eb0
+honey@200000000 74929ae89373ebaa
+honey@60000000 150cde8748b26a1c
+omg-got-balls@120000000 48cb9ae8fe9c8df3
+omg-got-balls@200000000 aae58238e25eb31a
+omg-got-balls@60000000 2c77f0f6a420385f
+shards-of-fancy@120000000 78cc6ee6cd7e1fb8
+shards-of-fancy@200000000 cd8294d8ee8e8685
+shards-of-fancy@60000000 1b108e8f9d0e0cec

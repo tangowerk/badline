@@ -476,6 +476,8 @@ pub fn boot(
         Some(dos) => {
             let mut m = C64::new(roms);
             m.set_drive(8, Some(dos));
+            // Reproducible mechanics: 300 RPM, no wobble, no noise.
+            m.set_drive_config(8, badline_core::drive::MechConfig::ideal());
             Some(ready(m)?)
         }
         None => None,

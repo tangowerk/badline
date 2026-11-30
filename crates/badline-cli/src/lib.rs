@@ -2,6 +2,7 @@
 //! runner (shared by the `badline` binary and its integration tests).
 
 pub mod audio;
+pub mod fastloaders;
 pub mod roms;
 pub mod screenshot;
 pub mod testprogs;

@@ -21,16 +21,99 @@
 //! The head overwrites everything it passes while writing (old transitions in the
 //! swept arc are erased). A covered write-protect notch inhibits writing.
 //!
-//! Mechanics: the disk turns at 300 RPM ([`REV`] ticks per revolution); tracks are
-//! flux transition lists over one revolution and the head position is a global
-//! angle, so a step keeps the angular position. The
-//! stepper moves one half-track per phase change of VIA2 PB0/PB1 (+1 inward). No motor
-//! inertia yet: the disk turns exactly while VIA2 PB2 is set (M7b).
+//! Mechanics: tracks are flux transition lists over one revolution in angle units
+//! ([`REV`] per revolution = 16 MHz ticks at 300 RPM) and the head position is a global
+//! angle, so a step keeps the angular position. The disk speed is a 32.32 fixed-point
+//! number of angle units per 16 MHz tick ([`MechConfig`]: set RPM, seeded wobble,
+//! motor spin-up/coast-down ramps); at exactly 300 RPM the angle advances one unit
+//! per tick. The stepper moves one half-track per phase change of VIA2 PB0/PB1
+//! (+1 inward). Seeded noise: without flux for a while the read amplifier's gain
+//! makes random transitions (unformatted or erased areas).
 
 use crate::media::{Disk, HALF_TRACKS, REV};
 
 /// 16 MHz crystal ticks per drive cycle.
 const TICKS_PER_CYCLE: u32 = 16;
+
+/// Disk speed of one angle unit per tick (300 RPM), 32.32 fixed point.
+const ONE: u64 = 1 << 32;
+
+/// Motor ramps (drive cycles from standstill to 300 RPM and back). The DOS waits
+/// ~0.9 s after switching the motor on before it reads; the values are guesses
+/// (verify on real HW).
+pub const SPIN_UP_CYCLES: u64 = 300_000;
+pub const SPIN_DOWN_CYCLES: u64 = 400_000;
+
+/// Head inertia: drive cycles the stepper rotor needs for one half-track (between
+/// the 0.5 ms steps of `drive/inertia`, which a real head cannot follow, and the
+/// ~3.6 ms of the fastest loader seen, Sparkle; guess, verify).
+const STEP_CYCLES: u32 = 2000;
+
+/// Wobble: per revolution the speed deviation follows `d = d·7/8 + U(−J, J)` (σ ≈
+/// 1.2·J); J = 40 ppm gives the ±20-cycle-per-revolution scatter of a real 1541-II
+/// in VICE's `rpm1plot` photo (verify with more drives).
+const WOBBLE_PPM: u64 = 40;
+
+/// Noise: after this many angle units without flux the read amplifier produces a
+/// random transition within the following `NOISE_SPREAD` units (~20 + 0..20 µs;
+/// guess, verify).
+/// (GCR has at most 3 cells, 156-192 units, between transitions.)
+const NOISE_GAP: u32 = 320;
+const NOISE_SPREAD: u32 = 320;
+
+/// Mechanical/analog parameters of a drive. [`MechConfig::default`] is a real drive
+/// (wobble and noise on); [`MechConfig::ideal`] is the reproducible one for tests,
+/// oracle runs and benchmarks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MechConfig {
+    /// Set motor speed in 1/100 RPM (30000 = 300 RPM).
+    pub rpm_centi: u32,
+    /// Motor spin-up/coast-down ramps instead of an instant start/stop.
+    pub inertia: bool,
+    /// Seeded speed wobble.
+    pub wobble: bool,
+    /// Seeded random flux in areas without transitions.
+    pub noise: bool,
+    /// Seed for wobble and noise.
+    pub seed: u64,
+}
+
+impl Default for MechConfig {
+    fn default() -> Self {
+        MechConfig {
+            rpm_centi: 30000,
+            inertia: true,
+            wobble: true,
+            noise: true,
+            seed: 0x1541,
+        }
+    }
+}
+
+impl MechConfig {
+    /// Nominal 300 RPM without wobble or noise.
+    pub fn ideal() -> Self {
+        MechConfig {
+            wobble: false,
+            noise: false,
+            ..Self::default()
+        }
+    }
+
+    /// Set speed (32.32 angle units per tick).
+    fn speed(&self) -> u64 {
+        ONE * self.rpm_centi as u64 / 30000
+    }
+}
+
+/// xorshift64* step (deterministic, seeded).
+#[inline]
+fn rand(s: &mut u64) -> u64 {
+    *s ^= *s >> 12;
+    *s ^= *s << 25;
+    *s ^= *s >> 27;
+    s.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
 
 #[derive(Clone)]
 pub struct Mechanics {
@@ -39,9 +122,26 @@ pub struct Mechanics {
     pub half_track: u8,
     /// Last stepper phase (VIA2 PB0/PB1).
     phase: u8,
-    /// Angular position in 16 MHz ticks since the index angle (0..REV).
-    /// The same for every track: a head step keeps it.
+    /// Angular position in angle units since the index angle (0..REV) and its 32-bit
+    /// fraction. The same for every track: a head step keeps it.
     angle: u32,
+    frac: u32,
+    /// Current disk speed (32.32 angle units per tick) and the motor's target.
+    speed: u64,
+    speed_target: u64,
+    /// Wobble deviation of the target speed (32.32 units, signed).
+    wobble: i64,
+    /// Head inertia: half-track the energized stepper phase pulls the head to and
+    /// drive cycles left until the head arrives at the next half-track towards it
+    /// (0 = at rest).
+    target: u8,
+    step_left: u32,
+    /// Angle of the next noise transition (`u32::MAX` = none).
+    noise_at: u32,
+    rng: u64,
+    /// Set speed from `cfg` (32.32).
+    base: u64,
+    cfg: MechConfig,
     /// Index of the next flux transition (angle > `angle`) on the current track and
     /// its angle (`u32::MAX` = none before the end of the revolution).
     next: usize,
@@ -102,11 +202,21 @@ impl Default for Mechanics {
 
 impl Mechanics {
     pub fn new() -> Self {
-        Mechanics {
+        let mut m = Mechanics {
             disk: None,
             half_track: 34, // track 18
             phase: 0,
             angle: 0,
+            frac: 0,
+            speed: 0,
+            speed_target: 0,
+            wobble: 0,
+            noise_at: u32::MAX,
+            target: 34,
+            step_left: 0,
+            rng: 0,
+            base: ONE,
+            cfg: MechConfig::default(),
             next: 0,
             next_flux: u32::MAX,
             ue7: 16,
@@ -123,7 +233,35 @@ impl Mechanics {
             incoming: None,
             change: Change::Idle,
             change_left: 0,
+        };
+        m.set_config(MechConfig::default());
+        m
+    }
+
+    /// Mechanical parameters in use.
+    pub fn config(&self) -> MechConfig {
+        self.cfg
+    }
+
+    /// Change the mechanical parameters; restarts wobble and noise from the seed.
+    pub fn set_config(&mut self, cfg: MechConfig) {
+        self.cfg = cfg;
+        self.base = cfg.speed();
+        self.rng = cfg.seed ^ 0x9E37_79B9_7F4A_7C15;
+        if self.rng == 0 {
+            self.rng = 1;
         }
+        self.wobble = 0;
+        self.noise_at = if cfg.noise {
+            self.angle + NOISE_GAP
+        } else {
+            u32::MAX
+        };
+    }
+
+    /// Current disk speed in RPM (0 = standing still).
+    pub fn rpm(&self) -> f64 {
+        self.speed as f64 * 300.0 / ONE as f64
     }
 
     /// Put a disk in (or with `None` take it out) at once, as if it had been in the
@@ -255,19 +393,66 @@ impl Mechanics {
         self.seek(i);
     }
 
-    /// Stepper phase from VIA2 PB0/PB1.
+    /// Stepper phase from VIA2 PB0/PB1. Each phase change moves the pull point one
+    /// half-track (+1 inward); the energized coil pulls the rotor to the nearest
+    /// position of that phase, so the pull point is never more than two half-tracks
+    /// from the head (a tie goes in the step direction). Four quick steps in one
+    /// direction therefore leave the head where it was (VICE `drive/inertia`).
     #[inline]
     fn step(&mut self, phase: u8) {
         if phase == self.phase {
             return;
         }
-        self.end_write();
-        match phase.wrapping_sub(self.phase) & 3 {
-            1 if (self.half_track as usize) < HALF_TRACKS - 1 => self.half_track += 1,
-            3 if self.half_track > 0 => self.half_track -= 1,
-            _ => {}
-        }
+        let dir: i8 = match phase.wrapping_sub(self.phase) & 3 {
+            1 => 1,
+            3 => -1,
+            _ => 0,
+        };
         self.phase = phase;
+        if dir == 0 {
+            return;
+        }
+        let old = self.target;
+        let want = self.target as i16 + dir as i16;
+        let head = self.half_track as i16;
+        let mut d = (want - head).rem_euclid(4);
+        if d == 3 || (d == 2 && dir < 0) {
+            d -= 4;
+        }
+        self.target = (head + d).clamp(0, HALF_TRACKS as i16 - 1) as u8;
+        if !self.cfg.inertia {
+            self.move_head(self.target);
+            return;
+        }
+        // Moving off, or the pull reversed: the rotor starts a new half-step.
+        let reversed = (old as i16 - head).signum() != (self.target as i16 - head).signum();
+        if self.target == self.half_track {
+            self.step_left = 0;
+        } else if self.step_left == 0 || reversed {
+            self.step_left = STEP_CYCLES;
+        }
+    }
+
+    /// The head arrives at the next half-track towards the pull point.
+    #[cold]
+    fn head_step(&mut self) {
+        let next = if self.target > self.half_track {
+            self.half_track + 1
+        } else {
+            self.half_track - 1
+        };
+        self.move_head(next);
+        if self.half_track != self.target {
+            self.step_left = STEP_CYCLES;
+        }
+    }
+
+    fn move_head(&mut self, half_track: u8) {
+        if half_track == self.half_track {
+            return;
+        }
+        self.end_write();
+        self.half_track = half_track;
         self.retrack();
     }
 
@@ -284,7 +469,14 @@ impl Mechanics {
             self.change_tick();
         }
         self.step(pb & 3);
-        let gate = self.write_gate(pb & 0x04 != 0, read_mode);
+        if self.step_left != 0 {
+            self.step_left -= 1;
+            if self.step_left == 0 {
+                self.head_step();
+            }
+        }
+        let motor = pb & 0x04 != 0;
+        let gate = self.write_gate(motor, read_mode);
         if gate != self.writing {
             if gate {
                 self.writing = true;
@@ -293,32 +485,55 @@ impl Mechanics {
                 self.end_write();
             }
         }
-        if pb & 0x04 == 0 {
-            // Motor off: the disk stands still (no inertia yet), no flux.
+        self.speed_target = if motor {
+            self.base.wrapping_add_signed(self.wobble)
+        } else {
+            0
+        };
+        if self.speed != self.speed_target {
+            self.ramp();
+        }
+        if self.speed == 0 {
+            // The disk stands still: no flux; the read logic is frozen (verify).
             return self.shift as u8;
         }
         let period = 16 - ((pb >> 5) & 3);
         self.wperiod = period;
         let mut left = TICKS_PER_CYCLE;
         while left > 0 {
-            // Ticks until the next transition / end of revolution and the next UE7 carry.
-            let to_edge = self.next_flux.min(REV) - self.angle;
+            // Ticks until the next event (transition, noise, end of revolution) and
+            // the next UE7 carry.
+            let edge = self.next_flux.min(self.noise_at).min(REV);
+            let to_edge = if self.speed == ONE {
+                edge - self.angle
+            } else {
+                self.ticks_to(edge)
+            };
             let n = to_edge.min(self.ue7 as u32).min(left);
             left -= n;
-            self.angle += n;
             self.ue7 -= n as u8;
+            if self.speed == ONE {
+                self.angle += n;
+            } else {
+                let pos = ((self.angle as u64) << 32 | self.frac as u64) + n as u64 * self.speed;
+                self.angle = (pos >> 32) as u32;
+                self.frac = pos as u32;
+            }
             if n == to_edge {
-                if self.angle == REV {
-                    if self.writing {
-                        self.flush();
-                        self.wstart = 0;
-                    }
-                    self.angle = 0;
-                    self.seek(0);
+                if self.angle >= REV {
+                    self.wrap();
                 }
                 // A transition right here (also one at angle 0 after the wrap).
-                if self.next_flux == self.angle {
+                let real = self.next_flux <= self.angle;
+                if real {
                     self.seek(self.next + 1);
+                }
+                if real || self.noise_at <= self.angle {
+                    if self.cfg.noise {
+                        self.noise_at = self.angle
+                            + NOISE_GAP
+                            + (rand(&mut self.rng) % NOISE_SPREAD as u64) as u32;
+                    }
                     if read_mode {
                         self.ue7 = period;
                         self.set_uf4(0, read_mode, pa);
@@ -332,6 +547,50 @@ impl Mechanics {
             }
         }
         self.shift as u8
+    }
+
+    /// Ticks until the angle reaches `edge` at the current (non-unit) speed.
+    #[inline]
+    fn ticks_to(&self, edge: u32) -> u32 {
+        let pos = (self.angle as u64) << 32 | self.frac as u64;
+        let need = ((edge as u64) << 32) - pos;
+        need.div_ceil(self.speed).min(u32::MAX as u64) as u32
+    }
+
+    /// End of a revolution: back to the index angle; new wobble deviation.
+    fn wrap(&mut self) {
+        if self.writing {
+            self.flush();
+        }
+        self.wstart = 0;
+        self.angle -= REV;
+        if self.noise_at != u32::MAX {
+            self.noise_at = self.noise_at.saturating_sub(REV);
+        }
+        if self.writing {
+            self.wstart = self.angle;
+        }
+        self.seek(0);
+        if self.cfg.wobble {
+            let j = (ONE * WOBBLE_PPM / 1_000_000) as i64;
+            let u = (rand(&mut self.rng) % (2 * j as u64 + 1)) as i64 - j;
+            self.wobble = self.wobble - self.wobble / 8 + u;
+        }
+    }
+
+    /// Motor ramp towards the target speed.
+    #[cold]
+    fn ramp(&mut self) {
+        if !self.cfg.inertia {
+            self.speed = self.speed_target;
+        } else if self.speed < self.speed_target {
+            self.speed = (self.speed + ONE / SPIN_UP_CYCLES).min(self.speed_target);
+        } else {
+            self.speed = self
+                .speed
+                .saturating_sub(ONE / SPIN_DOWN_CYCLES)
+                .max(self.speed_target);
+        }
     }
 
     #[inline]
@@ -384,6 +643,11 @@ mod tests {
     #[test]
     fn reads_bytes_after_sync() {
         let mut m = Mechanics::new();
+        // Disk at speed from the start (no spin-up).
+        m.set_config(MechConfig {
+            inertia: false,
+            ..MechConfig::ideal()
+        });
         let data = [0x08, 0x12, 0x34, 0x56];
         m.insert(Some(disk_with(&data)));
         let mut enc = BitWriter::default();
@@ -414,6 +678,10 @@ mod tests {
     #[test]
     fn stepper_moves_half_tracks() {
         let mut m = Mechanics::new();
+        m.set_config(MechConfig {
+            inertia: false,
+            ..MechConfig::ideal()
+        });
         for p in [1u8, 2, 3, 0] {
             m.tick(p, true, 0);
         }
@@ -421,5 +689,91 @@ mod tests {
         assert_eq!(m.track(), 20);
         m.tick(3, true, 0);
         assert_eq!(m.half_track, 37);
+    }
+
+    #[test]
+    fn head_follows_slow_steps_but_not_fast_ones() {
+        let mut m = Mechanics::new();
+        m.set_config(MechConfig::ideal());
+        let run = |m: &mut Mechanics, phase: u8, cycles: u32| {
+            for _ in 0..cycles {
+                m.tick(phase, true, 0);
+            }
+        };
+        // Four half-steps outwards 500 cycles apart: back at the same phase, the
+        // rotor never got away from its position.
+        for p in [3u8, 2, 1, 0] {
+            run(&mut m, p, 500);
+        }
+        run(&mut m, 0, 10_000);
+        assert_eq!(m.half_track, 34);
+        // The same steps 7000 cycles apart: two tracks out.
+        for p in [3u8, 2, 1, 0] {
+            run(&mut m, p, 7000);
+        }
+        assert_eq!(m.half_track, 30);
+        // One step only arrives after the rotor moved.
+        run(&mut m, 1, STEP_CYCLES - 1);
+        assert_eq!(m.half_track, 30);
+        run(&mut m, 1, 1);
+        assert_eq!(m.half_track, 31);
+    }
+
+    #[test]
+    fn motor_spins_up_and_coasts() {
+        let mut m = Mechanics::new();
+        m.set_config(MechConfig::ideal());
+        for _ in 0..SPIN_UP_CYCLES / 2 {
+            m.tick(0x04, true, 0);
+        }
+        assert!((m.rpm() - 150.0).abs() < 1.0, "{}", m.rpm());
+        for _ in 0..SPIN_UP_CYCLES {
+            m.tick(0x04, true, 0);
+        }
+        assert_eq!(m.rpm(), 300.0);
+        for _ in 0..SPIN_DOWN_CYCLES / 4 {
+            m.tick(0, true, 0);
+        }
+        assert!((m.rpm() - 225.0).abs() < 1.0, "{}", m.rpm());
+    }
+
+    /// Bytes the read logic assembles on an unformatted track over `cycles`.
+    fn read_blank(cfg: MechConfig, cycles: u32) -> Vec<u8> {
+        let mut m = Mechanics::new();
+        m.set_config(cfg);
+        m.attach(Some(Disk::blank()));
+        let mut out = Vec::new();
+        let mut prev = false;
+        for _ in 0..cycles {
+            let v = m.tick(0x04 | 0x60, true, 0);
+            if m.byte_ready && !prev {
+                out.push(v);
+            }
+            prev = m.byte_ready;
+        }
+        out
+    }
+
+    #[test]
+    fn noise_on_unformatted_tracks_is_seeded() {
+        let quiet = read_blank(MechConfig::ideal(), 600_000);
+        let noisy = read_blank(MechConfig::default(), 600_000);
+        let again = read_blank(MechConfig::default(), 600_000);
+        let other = read_blank(
+            MechConfig {
+                seed: 7,
+                ..MechConfig::default()
+            },
+            600_000,
+        );
+        let tail = |v: &Vec<u8>| v[v.len() - 200..].to_vec();
+        // Without flux the counters free-run: the same byte pattern over and over.
+        let q = tail(&quiet);
+        assert!(q.iter().collect::<std::collections::BTreeSet<_>>().len() <= 4);
+        // Noise: varied bytes, reproducible per seed.
+        let n = tail(&noisy);
+        assert!(n.iter().collect::<std::collections::BTreeSet<_>>().len() > 20);
+        assert_eq!(noisy, again);
+        assert_ne!(noisy, other);
     }
 }

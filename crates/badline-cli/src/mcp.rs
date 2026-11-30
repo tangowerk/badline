@@ -170,8 +170,8 @@ impl State {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "badline M7a: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
-                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581 digital part, filter bypassed – tools audio, sid_state; true-drive 1541 with D64/G64 read – tool disk, load_file .d64) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                    "instructions": "badline M7b: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
+                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581 digital part, filter bypassed – tools audio, sid_state; true-drive 1541 with D64/G64/SCP read+write, motor/head inertia, seeded RPM wobble and read noise – tool disk, load_file .d64) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
                 C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick/lightpen for direct input; load_file(tune.sid, song) -> audio(seconds, path) records the SID as WAV. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
@@ -493,7 +493,7 @@ impl State {
                     ));
                 }
                 let lower = path.to_ascii_lowercase();
-                if lower.ends_with(".d64") || lower.ends_with(".g64") {
+                if lower.ends_with(".d64") || lower.ends_with(".g64") || lower.ends_with(".scp") {
                     let device = a.get("device").map(num).transpose()?.unwrap_or(8) as u8;
                     let mut out = self.insert_disk(device, &path, None, false)?;
                     if flag("run") {
@@ -711,6 +711,31 @@ impl State {
                 } else if let Some(dos) = a.get("dos").and_then(Value::as_str) {
                     self.attach_drive(device, Some(dos))?;
                 }
+                if ["rpm", "wobble", "noise", "seed"]
+                    .iter()
+                    .any(|k| a.get(*k).is_some())
+                {
+                    let m = self.m.c64()?;
+                    let Some(mut cfg) = m.drive(device).map(|d| d.mech.config()) else {
+                        return Err(format!("no drive {device} attached"));
+                    };
+                    if let Some(rpm) = a.get("rpm").and_then(Value::as_f64) {
+                        if !(250.0..=350.0).contains(&rpm) {
+                            return Err("rpm must be within 250..350".into());
+                        }
+                        cfg.rpm_centi = (rpm * 100.0).round() as u32;
+                    }
+                    if let Some(w) = a.get("wobble").and_then(Value::as_bool) {
+                        cfg.wobble = w;
+                    }
+                    if let Some(n) = a.get("noise").and_then(Value::as_bool) {
+                        cfg.noise = n;
+                    }
+                    if let Some(seed) = a.get("seed").map(num).transpose()? {
+                        cfg.seed = seed;
+                    }
+                    m.set_drive_config(device, cfg);
+                }
                 if let Some(path) = a.get("save").and_then(Value::as_str) {
                     let path = std::path::Path::new(path);
                     if path.exists() && !flag("overwrite") {
@@ -731,7 +756,7 @@ impl State {
                     match m.drive(dev) {
                         None => out.push_str(&format!("drive {dev}: not attached\n")),
                         Some(d) => out.push_str(&format!(
-                            "drive {dev}: {}, head track {}{}, motor {}, LED {}, PC ${:04X}\n",
+                            "drive {dev}: {}, head track {}{}, motor {} ({:.2} RPM; set {:.2}, wobble {}, noise {}), LED {}, PC ${:04X}\n",
                             match d.mech.disk.as_deref() {
                                 None => "no disk",
                                 Some(k) if k.write_protect => "disk inserted (write-protected)",
@@ -740,6 +765,10 @@ impl State {
                             d.mech.half_track / 2 + 1,
                             if d.mech.half_track % 2 == 1 { ".5" } else { "" },
                             if d.motor() { "on" } else { "off" },
+                            d.mech.rpm(),
+                            d.mech.config().rpm_centi as f64 / 100.0,
+                            if d.mech.config().wobble { "on" } else { "off" },
+                            if d.mech.config().noise { "on" } else { "off" },
                             if d.led() { "on" } else { "off" },
                             d.cpu.pc
                         )),
@@ -942,7 +971,7 @@ fn tool_list() -> Value {
     json!([
         {"name":"machine_reset","description":"Reset or switch the machine (breakpoints are kept). machine: 'c64' (default if ROMs present) or 'bare'. C64: reset button (RAM kept), power_on=true for a cold start, boot=true runs to READY. and returns the screen. Bare: CPU registers cleared, PC=$0000; clear_memory; hardware_reset runs the 7-cycle reset sequence via $FFFC.",
          "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
-        {"name":"load_file","description":"Load a binary, .prg, .sid, .d64 or .g64 from the local filesystem. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
+        {"name":"load_file","description":"Load a binary, .prg, .sid, .d64, .g64 or .scp from the local filesystem. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"device":{"type":"integer","enum":[8,9]}},"required":["path"]}},
         {"name":"audio","description":"C64: run `seconds` (default 5) and record the SID output as a mono 16-bit WAV at `rate` Hz (default 48000) to `path` (default /tmp/badline-audio.wav); returns peak/RMS level.",
          "inputSchema":{"type":"object","properties":{"seconds":{"type":"number"},"rate":{"type":"integer"},"path":{"type":"string"}}}},
@@ -966,8 +995,8 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"address":addr,"hex":{"type":"string"}},"required":["address","hex"]}},
         {"name":"read_memory","description":"Hex dump of memory (VICE monitor style), up to 4096 bytes. view: 'cpu' (default, current banking incl. ROM/I/O), 'ram' (C64: underlying RAM), 'drive8'/'drive9' (1541 CPU view: RAM, VIAs, DOS ROM).",
          "inputSchema":{"type":"object","properties":{"address":addr,"length":{"type":["string","integer"]},"view":{"type":"string","enum":["cpu","ram","drive8","drive9"]}},"required":["address"]}},
-        {"name":"disk","description":"C64 1541 true-drive emulation (devices 8/9). path = insert a .d64/.g64 (attaches a drive and boots its DOS if needed; path \"blank\" = unformatted disk; write_protect=true covers the notch); save = write the disk incl. everything the drive wrote to a new file (.d64 if every sector decodes cleanly, else use .g64; existing files only with overwrite=true); eject=true removes the disk; remove_drive=true unplugs the drive; dos 'ii' (1541-II, default) or 'original' attaches with that ROM; autoload=true types LOAD\"*\",<device>,1, waits for it and types RUN. Always returns the drive state (disk, head track, motor, LED, drive PC).",
-         "inputSchema":{"type":"object","properties":{"device":{"type":"integer","enum":[8,9]},"path":{"type":"string"},"eject":{"type":"boolean"},"remove_drive":{"type":"boolean"},"dos":{"type":"string","enum":["ii","original"]},"autoload":{"type":"boolean"},"write_protect":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"}}}},
+        {"name":"disk","description":"C64 1541 true-drive emulation (devices 8/9). path = insert a .d64/.g64/.scp (attaches a drive and boots its DOS if needed; path \"blank\" = unformatted disk; write_protect=true covers the notch); save = write the disk incl. everything the drive wrote to a new file (.d64 if every sector decodes cleanly, else .g64, or .scp for the exact flux; existing files only with overwrite=true); eject=true removes the disk; remove_drive=true unplugs the drive; dos 'ii' (1541-II, default) or 'original' attaches with that ROM; autoload=true types LOAD\"*\",<device>,1, waits for it and types RUN (programs that start themselves are fine). Mechanics: rpm (250-350, default 300), wobble/noise (seeded speed wobble and read noise, both on by default), seed. Always returns the drive state (disk, head track, motor, LED, drive PC).",
+         "inputSchema":{"type":"object","properties":{"device":{"type":"integer","enum":[8,9]},"path":{"type":"string"},"eject":{"type":"boolean"},"remove_drive":{"type":"boolean"},"dos":{"type":"string","enum":["ii","original"]},"autoload":{"type":"boolean"},"write_protect":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"},"rpm":{"type":"number"},"wobble":{"type":"boolean"},"noise":{"type":"boolean"},"seed":{"type":"integer"}}}},
         {"name":"get_registers","description":"CPU registers, flags and cycle counter.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"set_registers","description":"Set CPU registers (a,x,y,s,p,pc) and input lines (irq,nmi,rdy booleans; irq/nmi true = asserted). Setting pc puts the CPU at an instruction boundary.",

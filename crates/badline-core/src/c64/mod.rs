@@ -474,6 +474,19 @@ impl C64 {
         self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref()
     }
 
+    /// Set the mechanical parameters (RPM, inertia, wobble, noise, seed) of drive
+    /// `device`. Returns false when no drive is attached there.
+    pub fn set_drive_config(&mut self, device: u8, cfg: crate::drive::MechConfig) -> bool {
+        self.sync_drives();
+        match self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut() {
+            Some(d) => {
+                d.mech.set_config(cfg);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The disk in drive `device` with all writes so far applied (for saving it).
     pub fn disk_mut(&mut self, device: u8) -> Option<&mut crate::media::Disk> {
         self.sync_drives();

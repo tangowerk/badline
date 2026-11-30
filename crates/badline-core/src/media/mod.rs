@@ -1,4 +1,4 @@
-//! Disk images (no file I/O): D64 and G64 parsing into a flux-level [`Disk`].
+//! Disk images (no file I/O): D64, G64 and SCP parsing into a flux-level [`Disk`].
 //!
 //! A [`Disk`] holds one [`FluxTrack`] per half-track position (index 0 = track 1,
 //! index 1 = track 1.5, …, index 83 = track 42.5): the flux transitions of one
@@ -9,6 +9,7 @@
 pub mod d64;
 pub mod g64;
 pub mod gcr;
+pub mod scp;
 
 /// Half-track positions on a disk (tracks 1..=42.5).
 pub const HALF_TRACKS: usize = 84;
@@ -179,20 +180,23 @@ impl Disk {
         }
     }
 
-    /// Serialize as G64, or as D64 if `path_ext` is "d64" (fails unless every sector
-    /// decodes cleanly).
+    /// Serialize as G64, SCP (lossless flux) or D64 by extension (D64 fails unless every
+    /// sector decodes cleanly).
     pub fn to_image(&self, ext: &str) -> Result<Vec<u8>, String> {
         match ext.to_ascii_lowercase().as_str() {
             "d64" => d64::write(self),
             "g64" => Ok(g64::write(self)),
-            e => Err(format!("cannot save disks as .{e} (d64, g64)")),
+            "scp" => Ok(scp::write(self)),
+            e => Err(format!("cannot save disks as .{e} (d64, g64, scp)")),
         }
     }
 
-    /// Parse a D64 or G64 image (detected by the G64 signature, else by D64 size).
+    /// Parse a D64, G64 or SCP image (detected by signature, else D64 by size).
     pub fn from_image(data: &[u8]) -> Result<Self, String> {
         if data.starts_with(g64::SIGNATURE) {
             g64::parse(data)
+        } else if data.starts_with(scp::SIGNATURE) {
+            scp::parse(data)
         } else {
             d64::parse(data)
         }

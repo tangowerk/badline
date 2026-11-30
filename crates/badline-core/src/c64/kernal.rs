@@ -151,7 +151,7 @@ impl C64 {
     pub fn autoload(&mut self, device: u8, max_cycles: u64) -> Result<(), String> {
         let cmd = format!("LOAD\"*\",{device},1");
         if !self.type_text_buffered(&format!("{cmd}\n"), 2_000_000) {
-            return Err("keyboard buffer not consumed".into());
+            return Err("keyboard buffer not consumed (LOAD)".into());
         }
         let start = self.cpu.cycles;
         loop {
@@ -170,11 +170,10 @@ impl C64 {
             }
             self.run_cycles(100_000);
         }
-        if self.type_text_buffered("RUN\n", 2_000_000) {
-            Ok(())
-        } else {
-            Err("keyboard buffer not consumed".into())
-        }
+        // A program that starts itself (loaded over vectors or the stack) never reads
+        // the RUN: that is fine, it runs.
+        self.type_text_buffered("RUN\n", 2_000_000);
+        Ok(())
     }
 
     /// Load a PRG image (2-byte load address + data) into RAM like `LOAD"…",8,1`.
