@@ -35,8 +35,16 @@ struct Uniforms {
     palette: [[f32; 4]; 16],
 }
 
+/// egui output for one frame.
+pub struct UiPaint {
+    pub prims: Vec<egui::ClippedPrimitive>,
+    pub delta: egui::TexturesDelta,
+    pub pixels_per_point: f32,
+}
+
 pub struct Renderer {
     pub window: Arc<Window>,
+    egui: egui_wgpu::Renderer,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -166,8 +174,10 @@ impl Renderer {
                 },
             ],
         });
+        let egui = egui_wgpu::Renderer::new(&device, config.format, Default::default());
         Ok(Renderer {
             window,
+            egui,
             surface,
             device,
             queue,
@@ -212,9 +222,14 @@ impl Renderer {
         self.loaded[slot] = frame.seq;
     }
 
-    /// Draw `older` blended towards `newer` by `w` (0 = older only). Returns false
-    /// when nothing was presented (window hidden, surface being rebuilt).
-    pub fn render(&mut self, older: &Frame, newer: &Frame, w: f32) -> bool {
+    pub fn max_texture_side(&self) -> usize {
+        self.device.limits().max_texture_dimension_2d as usize
+    }
+
+    /// Draw `older` blended towards `newer` by `w` (0 = older only) – or a black
+    /// window without frames – with the egui output on top. Returns false when
+    /// nothing was presented (window hidden, surface being rebuilt).
+    pub fn render(&mut self, frames: Option<(&Frame, &Frame, f32)>, ui: UiPaint) -> bool {
         let tex = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
             | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
@@ -223,6 +238,12 @@ impl Renderer {
                 return false;
             }
             _ => return false,
+        };
+        let (older, newer, w) = match frames {
+            Some(f) => f,
+            None => {
+                return self.present_ui_only(tex, ui);
+            }
         };
         self.upload(0, older);
         self.upload(1, newer);
@@ -245,32 +266,62 @@ impl Renderer {
         };
         self.queue
             .write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
+        self.draw(tex, true, ui);
+        true
+    }
+
+    fn present_ui_only(&mut self, tex: wgpu::SurfaceTexture, ui: UiPaint) -> bool {
+        self.draw(tex, false, ui);
+        true
+    }
+
+    fn draw(&mut self, tex: wgpu::SurfaceTexture, picture: bool, ui: UiPaint) {
         let view = tex
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("present"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.draw(0..3, 0..1);
+        for (id, deltas) in &ui.delta.set {
+            for delta in deltas {
+                self.egui
+                    .update_texture(&self.device, &self.queue, *id, delta);
+            }
         }
-        self.queue.submit([enc.finish()]);
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: ui.pixels_per_point,
+        };
+        let extra =
+            self.egui
+                .update_buffers(&self.device, &self.queue, &mut enc, &ui.prims, &screen);
+        {
+            let mut pass = enc
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("present"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            if picture {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            self.egui.render(&mut pass, &ui.prims, &screen);
+        }
+        self.queue.submit(extra.into_iter().chain([enc.finish()]));
+        for id in &ui.delta.free {
+            self.egui.free_texture(id);
+        }
         self.window.pre_present_notify();
         self.queue.present(tex);
-        true
     }
 }
 

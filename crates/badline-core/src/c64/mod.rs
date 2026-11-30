@@ -491,6 +491,21 @@ impl C64 {
         }
     }
 
+    /// Cover (`true`) or uncover the write-protect notch of the disk in drive
+    /// `device`. Returns false when there is no disk.
+    pub fn set_write_protect(&mut self, device: u8, on: bool) -> bool {
+        self.sync_drives();
+        let Some(d) = self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut() else {
+            return false;
+        };
+        let Some(disk) = d.mech.disk() else {
+            return false;
+        };
+        disk.write_protect = on;
+        d.invalidate_idle();
+        true
+    }
+
     /// The disk in drive `device` with all writes so far applied (for saving it).
     pub fn disk_mut(&mut self, device: u8) -> Option<&mut crate::media::Disk> {
         self.sync_drives();

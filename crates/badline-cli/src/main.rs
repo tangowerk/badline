@@ -37,9 +37,10 @@ struct Cli {
 struct GuiArgs {
     #[arg(long)]
     roms: Option<PathBuf>,
-    /// Picture region: visible (384×272), full (504×312) or window (320×200).
-    #[arg(long, default_value = "visible")]
-    crop: String,
+    /// Picture region: visible (384×272), full (504×312) or window (320×200);
+    /// default from the config (visible).
+    #[arg(long)]
+    crop: Option<String>,
     /// Show each frame as is instead of blending 50 Hz frames to the display rate.
     #[arg(long)]
     no_blend: bool,
@@ -267,8 +268,8 @@ fn gui(file: Option<PathBuf>, args: GuiArgs) -> Result<(), String> {
     badline_cli::gui::run(badline_cli::gui::Options {
         file,
         roms: args.roms,
-        crop: screenshot::Crop::by_name(&args.crop)?,
-        blend: !args.no_blend,
+        crop: args.crop,
+        no_blend: args.no_blend,
         integer_scale: args.integer_scale,
     })
 }

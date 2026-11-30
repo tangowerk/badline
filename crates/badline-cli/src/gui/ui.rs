@@ -1,0 +1,1443 @@
+//! egui overlay (F12 / mouse at the top edge), status line, write-back prompt and
+//! ROM dialog. Style "A": dark translucent glass, C64 light blue accents, Pixelify
+//! Sans (OFL, `assets/fonts`) for headings, navigation, buttons and the status line.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontFamily, Frame, Layout, Margin, RichText, Stroke, Vec2,
+};
+
+use super::config::{Config, DriveMode, KeyboardMode};
+use super::emu::{Cmd, DriveStatus, Status};
+
+/// C64 light blue ($6C5EB5) and the lighter accent of the mockup.
+const LBLUE: Color32 = Color32::from_rgb(0x6C, 0x5E, 0xB5);
+const ACCENT: Color32 = Color32::from_rgb(0x8F, 0x84, 0xE8);
+const PANEL: Color32 = Color32::from_rgba_premultiplied(13, 13, 21, 236);
+const MUTED: Color32 = Color32::from_rgb(0x88, 0x88, 0x99);
+const LED_RED: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x30);
+const WARN: Color32 = Color32::from_rgb(0xFF, 0xCF, 0x7A);
+/// Status line height (points).
+pub const STATUS_H: f32 = 24.0;
+
+/// File types the browser offers.
+pub const MEDIA_EXT: [&str; 6] = ["prg", "d64", "g64", "scp", "p64", "sid"];
+const DISK_EXT: [&str; 4] = ["d64", "g64", "scp", "p64"];
+
+fn pixel() -> FontFamily {
+    FontFamily::Name("pixel".into())
+}
+
+fn px(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text).family(pixel()).size(size)
+}
+
+/// Install Pixelify Sans and the style-A visuals.
+pub fn setup(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "pixelify".into(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/PixelifySans.ttf"
+        ))),
+    );
+    // Arrows (→ ↑ ←) only exist in the monospace default font: fall back to it.
+    let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+    prop.push("Hack".into());
+    let mut fam = vec!["pixelify".to_string()];
+    fam.extend(prop.iter().cloned());
+    fonts.families.insert(pixel(), fam);
+    ctx.set_fonts(fonts);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = PANEL;
+    v.window_fill = Color32::from_rgb(22, 22, 34);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.selection.bg_fill = LBLUE;
+    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    v.hyperlink_color = ACCENT;
+    v.widgets.inactive.weak_bg_fill = Color32::from_white_alpha(18);
+    v.widgets.inactive.bg_fill = Color32::from_white_alpha(18);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgba_unmultiplied(108, 94, 181, 120);
+    v.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(108, 94, 181, 120);
+    v.widgets.active.weak_bg_fill = LBLUE;
+    v.widgets.active.bg_fill = LBLUE;
+    for w in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+    ] {
+        w.corner_radius = CornerRadius::same(6);
+    }
+    ctx.set_visuals(v);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(8.0, 5.0);
+        s.spacing.button_padding = Vec2::new(9.0, 3.0);
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Media,
+    Drives,
+    Machine,
+    Input,
+    Video,
+    Audio,
+    Keys,
+}
+
+impl Page {
+    const NAV: [(Page, &'static str); 6] = [
+        (Page::Media, "Media"),
+        (Page::Drives, "Drives"),
+        (Page::Machine, "Machine"),
+        (Page::Input, "Input"),
+        (Page::Video, "Video"),
+        (Page::Audio, "Audio"),
+    ];
+}
+
+/// What the UI asks the app to do.
+#[derive(Debug)]
+pub enum Action {
+    Emu(Cmd),
+    Fullscreen,
+    SwapPorts,
+    /// Settings changed (apply renderer/keyboard options, save later).
+    Config,
+    Quit,
+}
+
+/// An action held back until the user decided about unsaved disks.
+#[derive(Debug)]
+enum Pending {
+    Emu(Cmd),
+    Quit,
+}
+
+#[derive(Debug)]
+struct Prompt {
+    devs: Vec<(u8, Option<PathBuf>)>,
+    then: Pending,
+}
+
+/// Per-frame data the UI shows.
+pub struct View<'a> {
+    pub status: &'a Status,
+    pub speed: f32,
+    pub fps: f32,
+    pub warp: bool,
+    pub pads: &'a [String],
+    pub message: Option<&'a str>,
+    pub fullscreen: bool,
+}
+
+pub struct Ui {
+    pub open: bool,
+    page: Page,
+    browser: FileBrowser,
+    prompt: Option<Prompt>,
+    /// Drive whose directory the drive page shows.
+    list_dev: u8,
+    /// Where the next browser pick goes (drive page "Insert…").
+    pick_for: Option<u8>,
+    actions: Vec<Action>,
+}
+
+impl Ui {
+    pub fn new(cfg: &Config) -> Ui {
+        let start = cfg
+            .last_dir
+            .clone()
+            .filter(|d| d.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        Ui {
+            open: false,
+            page: Page::Media,
+            browser: FileBrowser::new(start, &MEDIA_EXT),
+            prompt: None,
+            list_dev: 8,
+            pick_for: None,
+            actions: Vec::new(),
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        self.open = !self.open;
+        if self.open {
+            self.browser.refresh();
+        }
+    }
+
+    pub fn prompting(&self) -> bool {
+        self.prompt.is_some()
+    }
+
+    /// Send `cmd`, or first ask about unsaved disks in `devs`.
+    fn guarded(&mut self, st: &Status, devs: &[u8], then: Pending) {
+        let dirty: Vec<(u8, Option<PathBuf>)> = devs
+            .iter()
+            .filter(|&&d| st.drives[(d - 8) as usize].modified)
+            .map(|&d| (d, st.drives[(d - 8) as usize].media.clone()))
+            .collect();
+        if dirty.is_empty() {
+            self.release(then);
+        } else {
+            self.open = true;
+            self.prompt = Some(Prompt { devs: dirty, then });
+        }
+    }
+
+    fn release(&mut self, p: Pending) {
+        self.actions.push(match p {
+            Pending::Emu(c) => Action::Emu(c),
+            Pending::Quit => Action::Quit,
+        });
+    }
+
+    fn emu(&mut self, c: Cmd) {
+        self.actions.push(Action::Emu(c));
+    }
+
+    /// Ask before quitting when disks have unsaved changes.
+    pub fn request_quit(&mut self, st: &Status) {
+        self.guarded(st, &[8, 9], Pending::Quit);
+    }
+
+    /// Autostart `path` (asks first if it replaces a changed disk in #8).
+    pub fn request_open(&mut self, st: &Status, path: PathBuf) {
+        let devs: &[u8] = if has_ext(&path, &DISK_EXT) { &[8] } else { &[] };
+        self.guarded(st, devs, Pending::Emu(Cmd::Open(path)));
+    }
+
+    /// Draw everything for one frame; returns the actions taken.
+    pub fn show(&mut self, ctx: &egui::Context, cfg: &mut Config, v: &View) -> Vec<Action> {
+        if cfg.video.status_line {
+            status_line(ctx, cfg, v);
+        }
+        if self.open {
+            let screen = ctx.content_rect();
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(
+                screen,
+                0.0,
+                Color32::from_rgba_unmultiplied(8, 8, 16, 110),
+            );
+            self.overlay(ctx, cfg, v);
+        } else if let Some(pos) = ctx.input(|i| i.pointer.hover_pos())
+            && pos.y < 36.0
+        {
+            // Mouse at the top edge: a handle that opens the overlay.
+            egui::Area::new(egui::Id::unique("handle"))
+                .anchor(Align2::CENTER_TOP, [0.0, 6.0])
+                .show(ctx, |ui| {
+                    let b = egui::Button::new(px("Menu  ·  F12", 14.0))
+                        .fill(Color32::from_rgba_unmultiplied(16, 16, 26, 220));
+                    if ui.add(b).clicked() {
+                        self.toggle();
+                    }
+                });
+        }
+        self.prompt_window(ctx);
+        std::mem::take(&mut self.actions)
+    }
+
+    fn prompt_window(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.prompt else {
+            return;
+        };
+        let mut choice = None;
+        let mut cancel = false;
+        egui::Modal::new(egui::Id::unique("writeback")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.label(px("Unsaved disk changes", 18.0));
+            ui.add_space(4.0);
+            for (dev, path) in &p.devs {
+                let name = path
+                    .as_deref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(no file)".into());
+                ui.label(format!("Drive {dev}: {name}"));
+            }
+            ui.label(
+                RichText::new(
+                    "Save writes the image back (a D64 that is no longer clean becomes a G64 \
+                     next to it).",
+                )
+                .color(MUTED)
+                .small(),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let can_save = p.devs.iter().all(|(_, p)| p.is_some());
+                if ui
+                    .add_enabled(can_save, egui::Button::new(px("Save", 15.0)).fill(LBLUE))
+                    .clicked()
+                {
+                    choice = Some(true);
+                }
+                if ui.button(px("Discard", 15.0)).clicked() {
+                    choice = Some(false);
+                }
+                if ui.button(px("Cancel", 15.0)).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if cancel {
+            self.prompt = None;
+        }
+        if let Some(save) = choice
+            && let Some(p) = self.prompt.take()
+        {
+            for (dev, _) in &p.devs {
+                self.emu(if save {
+                    Cmd::Save(*dev)
+                } else {
+                    Cmd::Discard(*dev)
+                });
+            }
+            self.release(p.then);
+        }
+    }
+
+    fn overlay(&mut self, ctx: &egui::Context, cfg: &mut Config, v: &View) {
+        let screen = ctx.content_rect();
+        let bottom = if cfg.video.status_line {
+            STATUS_H + 12.0
+        } else {
+            16.0
+        };
+        let rect = egui::Rect::from_min_max(
+            screen.min + Vec2::new(24.0, 20.0),
+            screen.max - Vec2::new(24.0, bottom),
+        );
+        egui::Area::new(egui::Id::unique("overlay"))
+            .fixed_pos(rect.min)
+            .order(egui::Order::Middle)
+            .constrain(false)
+            .show(ctx, |ui| {
+                // Columns at fixed rectangles: content that wants more room is
+                // clipped instead of pushing the overlay off the window.
+                let (frame_rect, _) = ui.allocate_exact_size(rect.size(), egui::Sense::hover());
+                ui.painter().rect(
+                    frame_rect,
+                    14.0,
+                    PANEL,
+                    Stroke::new(1.0, Color32::from_white_alpha(20)),
+                    egui::StrokeKind::Inside,
+                );
+                let side = if rect.width() > 900.0 { 250.0 } else { 0.0 };
+                let (x0, y0, h) = (frame_rect.min.x, frame_rect.min.y, frame_rect.height());
+                let col =
+                    |x: f32, w: f32| egui::Rect::from_min_size(egui::pos2(x, y0), Vec2::new(w, h));
+                let nav = col(x0, 168.0);
+                let main = col(x0 + 168.0, rect.width() - 168.0 - side);
+                let side_r = col(main.max.x, side);
+                let builder = |r: egui::Rect| {
+                    egui::UiBuilder::new()
+                        .max_rect(r)
+                        .layout(Layout::top_down(Align::Min))
+                };
+                ui.scope_builder(builder(nav), |ui| {
+                    ui.set_clip_rect(nav);
+                    self.nav(ui)
+                });
+                ui.scope_builder(builder(main.shrink(14.0)), |ui| {
+                    ui.set_clip_rect(main.shrink(4.0));
+                    egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .show(ui, |ui| self.page(ui, cfg, v));
+                });
+                if side > 0.0 {
+                    ui.scope_builder(builder(side_r), |ui| {
+                        ui.set_clip_rect(side_r);
+                        self.side(ui, cfg, v)
+                    });
+                }
+            });
+    }
+
+    fn nav(&mut self, ui: &mut egui::Ui) {
+        Frame::new()
+            .fill(Color32::from_black_alpha(60))
+            .corner_radius(CornerRadius {
+                nw: 14,
+                sw: 14,
+                ne: 0,
+                se: 0,
+            })
+            .inner_margin(Margin::symmetric(8, 14))
+            .show(ui, |ui| {
+                ui.set_width(152.0);
+                ui.set_min_height(ui.available_height());
+                ui.label(px("BADLINE", 20.0).color(Color32::WHITE));
+                ui.label(
+                    RichText::new("C64 · PAL 6569R3 · 6581")
+                        .size(10.0)
+                        .color(MUTED),
+                );
+                ui.add_space(10.0);
+                for (page, name) in Page::NAV {
+                    self.nav_item(ui, page, name);
+                }
+                for name in ["Savestates", "Debugger", "Archives"] {
+                    ui.add_enabled(
+                        false,
+                        egui::Button::new(px(name, 15.0))
+                            .frame(false)
+                            .min_size(Vec2::new(152.0, 26.0)),
+                    );
+                }
+                ui.add_space(12.0);
+                self.nav_item(ui, Page::Keys, "Keys & help");
+            });
+    }
+
+    fn nav_item(&mut self, ui: &mut egui::Ui, page: Page, name: &str) {
+        let on = self.page == page;
+        let mut b = egui::Button::new(px(name, 15.0).color(if on {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(0xAA, 0xAA, 0xBB)
+        }))
+        .min_size(Vec2::new(152.0, 26.0))
+        .corner_radius(7);
+        b = if on { b.fill(LBLUE) } else { b.frame(false) };
+        if ui.add(b).clicked() {
+            self.page = page;
+            if page == Page::Media {
+                self.pick_for = None;
+                self.browser.refresh();
+            }
+            if page == Page::Drives {
+                self.emu(Cmd::List(self.list_dev));
+            }
+        }
+    }
+
+    fn page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
+        match self.page {
+            Page::Media => self.media_page(ui, cfg, v),
+            Page::Drives => self.drives_page(ui, cfg, v),
+            Page::Machine => self.machine_page(ui, v),
+            Page::Input => self.input_page(ui, cfg, v),
+            Page::Video => self.video_page(ui, cfg, v),
+            Page::Audio => self.audio_page(ui, cfg, v),
+            Page::Keys => keys_page(ui, cfg),
+        }
+    }
+
+    fn media_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
+        let st = v.status;
+        match self.pick_for {
+            Some(dev) => heading(
+                ui,
+                &format!("Insert into drive {dev}"),
+                "double-click picks",
+            ),
+            None => heading(
+                ui,
+                "Open",
+                "double-click autostarts · drag & drop works anywhere",
+            ),
+        }
+        let dirs = self
+            .pick_for
+            .is_some_and(|d| st.drives[(d - 8) as usize].mode == DriveMode::Virtual);
+        self.browser.dirs_pickable = dirs;
+        let picked = self.browser.show(ui, 300.0);
+        let sel = self.browser.selected_path();
+        ui.horizontal(|ui| {
+            let file_sel = sel.as_ref().filter(|p| p.is_file());
+            if let Some(dev) = self.pick_for {
+                let ok = sel.as_ref().is_some_and(|p| p.is_file() || dirs);
+                if ui.add_enabled(ok, primary("Insert")).clicked()
+                    && let Some(p) = sel.clone()
+                {
+                    self.insert(st, cfg, dev, p);
+                }
+                if ui.button(px("Cancel", 14.0)).clicked() {
+                    self.pick_for = None;
+                    self.page = Page::Drives;
+                }
+            } else {
+                if ui
+                    .add_enabled(file_sel.is_some(), primary("Autostart"))
+                    .clicked()
+                    && let Some(p) = file_sel.cloned()
+                {
+                    self.autostart(st, cfg, p);
+                }
+                for dev in [8u8, 9] {
+                    let ok = file_sel.is_some_and(|p| has_ext(p, &DISK_EXT))
+                        && st.drives[(dev - 8) as usize].mode != DriveMode::Off;
+                    if ui
+                        .add_enabled(ok, egui::Button::new(px(format!("Insert #{dev}"), 14.0)))
+                        .clicked()
+                        && let Some(p) = file_sel.cloned()
+                    {
+                        self.insert(st, cfg, dev, p);
+                    }
+                }
+            }
+        });
+        if let Some(p) = picked {
+            match self.pick_for {
+                Some(dev) => self.insert(st, cfg, dev, p),
+                None => self.autostart(st, cfg, p),
+            }
+        }
+        if self.pick_for.is_none() && !cfg.recent.is_empty() {
+            ui.add_space(10.0);
+            heading(ui, "Recent", "click autostarts");
+            let mut open = None;
+            egui::Grid::new("recent").striped(true).show(ui, |ui| {
+                for p in cfg.recent.clone() {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                    if ui
+                        .add(egui::Button::new(name.unwrap_or_default()).frame(false))
+                        .clicked()
+                    {
+                        open = Some(p.clone());
+                    }
+                    let ext = p
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_uppercase())
+                        .unwrap_or_default();
+                    ui.label(RichText::new(ext).monospace().color(MUTED));
+                    let dir = p
+                        .parent()
+                        .and_then(|d| d.file_name())
+                        .map(|d| format!("{}/", d.to_string_lossy()))
+                        .unwrap_or_default();
+                    ui.label(RichText::new(dir).monospace().color(MUTED));
+                    ui.end_row();
+                }
+            });
+            if let Some(p) = open {
+                self.autostart(st, cfg, p);
+            }
+        }
+    }
+
+    fn autostart(&mut self, st: &Status, cfg: &mut Config, p: PathBuf) {
+        cfg.add_recent(&p);
+        self.actions.push(Action::Config);
+        self.request_open(st, p);
+        self.open = self.prompt.is_some();
+    }
+
+    fn insert(&mut self, st: &Status, cfg: &mut Config, dev: u8, p: PathBuf) {
+        if p.is_file() {
+            cfg.add_recent(&p);
+            self.actions.push(Action::Config);
+        }
+        self.pick_for = None;
+        self.page = Page::Drives;
+        self.list_dev = dev;
+        self.guarded(st, &[dev], Pending::Emu(Cmd::Insert(dev, p)));
+    }
+
+    fn drives_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
+        let st = v.status;
+        heading(
+            ui,
+            "Drives",
+            if st.dos_rom {
+                "true 1541 emulated · realistic mechanics"
+            } else {
+                "no 1541 DOS ROM – virtual drives only"
+            },
+        );
+        ui.columns(2, |cols| {
+            for (i, ui) in cols.iter_mut().enumerate() {
+                self.drive_card(ui, cfg, st, 8 + i as u8);
+            }
+        });
+        ui.add_space(10.0);
+        let d = &st.drives[(self.list_dev - 8) as usize];
+        let sub = match d.listing.as_ref().and_then(|l| l.free) {
+            Some(f) => format!(
+                "double-click = LOAD\"…\",{},1 + RUN · {f} blocks free",
+                self.list_dev
+            ),
+            None => format!("double-click = LOAD\"…\",{},1 + RUN", self.list_dev),
+        };
+        ui.horizontal(|ui| {
+            ui.label(px(format!("Contents #{}", self.list_dev), 15.0).color(Color32::WHITE));
+            for dev in [8u8, 9] {
+                if dev != self.list_dev && ui.small_button(format!("#{dev}")).clicked() {
+                    self.list_dev = dev;
+                    self.emu(Cmd::List(dev));
+                }
+            }
+            if ui.small_button("Refresh").clicked() {
+                self.emu(Cmd::List(self.list_dev));
+            }
+            ui.label(RichText::new(sub).color(MUTED).small());
+        });
+        match &d.listing {
+            None => {
+                ui.label(RichText::new("—").color(MUTED));
+            }
+            Some(l) if l.note.is_some() => {
+                ui.label(RichText::new(l.note.clone().unwrap_or_default()).color(MUTED));
+            }
+            Some(l) => {
+                ui.label(RichText::new(&l.title).monospace().color(ACCENT));
+                let mut load = None;
+                egui::Grid::new("dir")
+                    .striped(true)
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        for e in &l.entries {
+                            ui.label(RichText::new(e.blocks.to_string()).monospace());
+                            let r = ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("\"{}\"", e.name)).monospace(),
+                                )
+                                .sense(egui::Sense::click()),
+                            );
+                            if r.double_clicked() {
+                                load = Some(e.raw.clone());
+                            }
+                            ui.label(RichText::new(&e.kind).monospace().color(MUTED));
+                            ui.end_row();
+                        }
+                    });
+                if let Some(name) = load {
+                    self.emu(Cmd::LoadFile(self.list_dev, name));
+                    self.open = false;
+                }
+            }
+        }
+    }
+
+    fn drive_card(&mut self, ui: &mut egui::Ui, cfg: &mut Config, st: &Status, dev: u8) {
+        let d = &st.drives[(dev - 8) as usize];
+        Frame::new()
+            .fill(Color32::from_white_alpha(10))
+            .stroke(Stroke::new(1.0, Color32::from_white_alpha(18)))
+            .corner_radius(10)
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    led(ui, d.led, 10.0);
+                    let kind = match d.mode {
+                        DriveMode::Off => "off",
+                        DriveMode::True1541 => "1541-II",
+                        DriveMode::Virtual => "virtual",
+                    };
+                    ui.label(px(format!("#{dev} · {kind}"), 15.0).color(Color32::WHITE));
+                    if d.modified {
+                        pill(ui, "changed", WARN);
+                    }
+                    if d.write_protect {
+                        pill(ui, "protected", ACCENT);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    for mode in DriveMode::ALL {
+                        let enabled = mode != DriveMode::True1541 || st.dos_rom;
+                        let r = ui.add_enabled(
+                            enabled,
+                            egui::Button::selectable(d.mode == mode, mode.label()),
+                        );
+                        if r.clicked() && d.mode != mode {
+                            cfg.drives.set_mode(dev, mode);
+                            self.actions.push(Action::Config);
+                            self.guarded(st, &[dev], Pending::Emu(Cmd::SetDrive(dev, mode)));
+                        }
+                    }
+                });
+                if d.mode == DriveMode::Off {
+                    return;
+                }
+                let media = d
+                    .media
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| if d.has_disk { "(disk)" } else { "no disk" }.into());
+                Frame::new()
+                    .fill(Color32::from_black_alpha(70))
+                    .corner_radius(6)
+                    .inner_margin(Margin::symmetric(7, 4))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(media).monospace()).truncate());
+                    });
+                egui::Grid::new(("drive", dev))
+                    .num_columns(4)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        if let Some((desc, status)) = &d.vdrive {
+                            kv(ui, "Status", status);
+                            kv(ui, "Traps", if d.traps { "on" } else { "off" });
+                            ui.end_row();
+                            ui.label(RichText::new("Storage").color(MUTED));
+                            ui.label(RichText::new(desc).monospace().small());
+                            ui.end_row();
+                        } else {
+                            kv(ui, "Track", &format!("{:.1}", d.track()));
+                            kv(
+                                ui,
+                                "Motor",
+                                &if d.motor {
+                                    format!("on · {:.1} rpm", d.rpm)
+                                } else {
+                                    "off".into()
+                                },
+                            );
+                            ui.end_row();
+                            kv(ui, "LED", &format!("{:.0} %", d.led * 100.0));
+                            kv(ui, "Protect", if d.write_protect { "on" } else { "off" });
+                            ui.end_row();
+                        }
+                    });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add(primary("Insert…")).clicked() {
+                        self.pick_for = Some(dev);
+                        self.page = Page::Media;
+                        self.browser.dirs_pickable = d.mode == DriveMode::Virtual;
+                        self.browser.refresh();
+                    }
+                    let saveable = d.has_disk && d.media.as_ref().is_some_and(|p| p.is_file());
+                    if ui
+                        .add_enabled(saveable && d.modified, egui::Button::new(px("Save", 14.0)))
+                        .clicked()
+                    {
+                        self.emu(Cmd::Save(dev));
+                    }
+                    if ui
+                        .add_enabled(d.has_disk, egui::Button::new(px("Eject", 14.0)))
+                        .clicked()
+                    {
+                        self.guarded(st, &[dev], Pending::Emu(Cmd::Eject(dev)));
+                    }
+                    let can_protect = d.has_disk && d.media.as_ref().is_none_or(|p| p.is_file());
+                    if ui
+                        .add_enabled(
+                            can_protect,
+                            egui::Button::selectable(d.write_protect, px("Protect", 14.0)),
+                        )
+                        .clicked()
+                    {
+                        self.emu(Cmd::WriteProtect(dev, !d.write_protect));
+                    }
+                    if d.mode == DriveMode::Virtual
+                        && ui
+                            .add(egui::Button::selectable(d.traps, px("Traps", 14.0)))
+                            .on_hover_text("KERNAL LOAD/SAVE traps (fast, bypass the bus)")
+                            .clicked()
+                    {
+                        cfg.drives.traps = !d.traps;
+                        self.actions.push(Action::Config);
+                        self.emu(Cmd::Traps(!d.traps));
+                    }
+                });
+            });
+    }
+
+    fn machine_page(&mut self, ui: &mut egui::Ui, v: &View) {
+        heading(
+            ui,
+            "Machine",
+            "PAL C64 · 6510 · VIC-II 6569R3 · SID 6581 · CIA 6526",
+        );
+        ui.horizontal(|ui| {
+            if ui.add(primary("Reset")).on_hover_text("Ctrl+F12").clicked() {
+                self.emu(Cmd::Reset);
+                self.open = false;
+            }
+            if ui
+                .button(px("Power cycle", 14.0))
+                .on_hover_text("Ctrl+Shift+F12 · disks stay in the drives")
+                .clicked()
+            {
+                self.emu(Cmd::HardReset);
+                self.open = false;
+            }
+            if ui
+                .add(egui::Button::selectable(v.warp, px("Warp", 14.0)))
+                .on_hover_text("F10 · unthrottled, sound muted")
+                .clicked()
+            {
+                self.emu(Cmd::Warp(!v.warp));
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "SID: digital part only (filter and combined waveforms follow with the real \
+                 chips). Savestates, cartridges and tapes come in later packages.",
+            )
+            .color(MUTED),
+        );
+    }
+
+    fn input_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
+        heading(ui, "Keyboard", "how PC keys reach the C64");
+        let mut changed = false;
+        for mode in KeyboardMode::ALL {
+            let text = match mode {
+                KeyboardMode::Symbolic => {
+                    "Symbolic – types what the PC key says (any layout: DE, US, …)"
+                }
+                KeyboardMode::Positional => {
+                    "Positional – C64 keys in the places of a US PC keyboard"
+                }
+                KeyboardMode::Keyrah => "Keyrah V2 – original C64 keyboard (emulator switch)",
+            };
+            changed |= ui
+                .radio_value(&mut cfg.input.keyboard, mode, text)
+                .changed();
+        }
+        ui.add_space(10.0);
+        heading(ui, "Joysticks", "pad 1 → port 2, pad 2 → port 1");
+        changed |= ui
+            .checkbox(&mut cfg.input.swap_ports, "Swap ports (F9)")
+            .changed();
+        let numpad_text = if cfg.input.keyboard == KeyboardMode::Keyrah {
+            "Numpad joystick (Keyrah: always on, its own ports)"
+        } else {
+            "Numpad joystick: 8/2/4/6 + diagonals, fire 5/0/right Ctrl"
+        };
+        changed |= ui
+            .add_enabled(
+                cfg.input.keyboard != KeyboardMode::Keyrah,
+                egui::Checkbox::new(&mut cfg.input.numpad_joystick, numpad_text),
+            )
+            .changed();
+        ui.add_space(6.0);
+        egui::Grid::new("pads").striped(true).show(ui, |ui| {
+            if v.pads.is_empty() {
+                ui.label(RichText::new("No gamepad connected").color(MUTED));
+                ui.end_row();
+            }
+            for (n, name) in v.pads.iter().enumerate() {
+                let port = super::pads::port_of_pad(n, cfg.input.swap_ports);
+                ui.label(format!("Pad {}", n + 1));
+                ui.label(name);
+                ui.label(if n < 2 {
+                    format!("port {}", port + 1)
+                } else {
+                    "unused".into()
+                });
+                ui.end_row();
+            }
+        });
+        if changed {
+            self.actions.push(Action::Config);
+        }
+    }
+
+    fn video_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
+        heading(ui, "Video", "PAL pixel aspect 0.9365, sharp scaling");
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Picture");
+            for (name, label) in [
+                ("visible", "Visible 384×272"),
+                ("full", "Full 504×312"),
+                ("window", "Screen 320×200"),
+            ] {
+                if ui
+                    .add(egui::Button::selectable(cfg.video.crop == name, label))
+                    .clicked()
+                {
+                    cfg.video.crop = name.into();
+                    changed = true;
+                }
+            }
+        });
+        changed |= ui
+            .checkbox(
+                &mut cfg.video.blend,
+                "Blend 50 Hz frames to the display rate",
+            )
+            .changed();
+        changed |= ui
+            .checkbox(&mut cfg.video.integer_scale, "Integer scaling")
+            .changed();
+        changed |= ui
+            .checkbox(&mut cfg.video.status_line, "Status line")
+            .changed();
+        if ui
+            .add(egui::Button::selectable(v.fullscreen, "Fullscreen (F11)"))
+            .clicked()
+        {
+            self.actions.push(Action::Fullscreen);
+        }
+        if changed {
+            self.actions.push(Action::Config);
+        }
+    }
+
+    fn audio_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
+        heading(ui, "Audio", "48 kHz · 20 ms target latency");
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Volume");
+            changed |= ui
+                .add(egui::Slider::new(&mut cfg.audio.volume, 0..=100).suffix(" %"))
+                .changed();
+            changed |= ui.checkbox(&mut cfg.audio.mute, "Mute").changed();
+        });
+        if !v.status.has_audio {
+            ui.label(RichText::new("No audio device – running silent").color(WARN));
+        }
+        if changed {
+            self.emu(Cmd::Volume(volume(cfg)));
+            self.actions.push(Action::Config);
+        }
+    }
+
+    fn side(&mut self, ui: &mut egui::Ui, cfg: &Config, v: &View) {
+        Frame::new()
+            .fill(Color32::from_black_alpha(30))
+            .corner_radius(CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 14,
+                se: 14,
+            })
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                ui.set_width(222.0);
+                ui.set_min_height(ui.available_height());
+                let st = v.status;
+                ui.label(px("Performance", 14.0).color(Color32::WHITE));
+                egui::Grid::new("perf").num_columns(2).show(ui, |ui| {
+                    kv(ui, "Speed", &format!("{:.0} %", v.speed));
+                    ui.end_row();
+                    kv(ui, "Display", &format!("{:.0} fps", v.fps));
+                    ui.end_row();
+                    kv(
+                        ui,
+                        "Blending",
+                        if v.warp {
+                            "warp"
+                        } else if cfg.video.blend {
+                            "on"
+                        } else {
+                            "off"
+                        },
+                    );
+                    ui.end_row();
+                });
+                ui.add_space(8.0);
+                ui.label(px("Audio", 14.0).color(Color32::WHITE));
+                egui::Grid::new("audio").num_columns(2).show(ui, |ui| {
+                    let ms = st.fill as f32 * 1000.0 / st.audio_rate.max(1) as f32;
+                    let dev = (st.rate as f64 / st.audio_rate.max(1) as f64 - 1.0) * 100.0;
+                    kv(ui, "Rate", &format!("{} Hz {dev:+.2} %", st.audio_rate));
+                    ui.end_row();
+                    kv(ui, "Buffer", &format!("{ms:.1} ms"));
+                    ui.end_row();
+                    kv(ui, "Underruns", &st.underruns.to_string());
+                    ui.end_row();
+                });
+                let frac = st.fill as f32 / (2 * st.target.max(1)) as f32;
+                ui.add(
+                    egui::ProgressBar::new(frac.min(1.0))
+                        .desired_width(222.0)
+                        .desired_height(6.0),
+                );
+                ui.add_space(8.0);
+                ui.label(px("Input", 14.0).color(Color32::WHITE));
+                egui::Grid::new("input").num_columns(2).show(ui, |ui| {
+                    for port in 0..2 {
+                        let pad = (0..v.pads.len().min(2))
+                            .find(|&n| super::pads::port_of_pad(n, cfg.input.swap_ports) == port);
+                        let mut s = pad.map(|n| format!("Pad {}", n + 1)).unwrap_or("—".into());
+                        if cfg.input.numpad_joystick
+                            && cfg.input.keyboard != KeyboardMode::Keyrah
+                            && super::pads::port_of_pad(0, cfg.input.swap_ports) == port
+                        {
+                            s.push_str(" + numpad");
+                        }
+                        kv(ui, &format!("Port {}", port + 1), &s);
+                        ui.end_row();
+                    }
+                    kv(ui, "Keyboard", cfg.input.keyboard.label());
+                    ui.end_row();
+                });
+                if ui.button(px("Swap ports  F9", 14.0)).clicked() {
+                    self.actions.push(Action::SwapPorts);
+                }
+                ui.add_space(8.0);
+                ui.label(px("Machine", 14.0).color(Color32::WHITE));
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(px("Reset", 14.0)).clicked() {
+                        self.emu(Cmd::Reset);
+                    }
+                    if ui.button(px("Power", 14.0)).clicked() {
+                        self.emu(Cmd::HardReset);
+                    }
+                    if ui
+                        .add(egui::Button::selectable(v.warp, px("Warp F10", 14.0)))
+                        .clicked()
+                    {
+                        self.emu(Cmd::Warp(!v.warp));
+                    }
+                });
+                if let Some(m) = v.message {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(m).color(WARN).small());
+                }
+            });
+    }
+}
+
+/// Output volume factor from the config.
+pub fn volume(cfg: &Config) -> f32 {
+    if cfg.audio.mute {
+        0.0
+    } else {
+        cfg.audio.volume.min(100) as f32 / 100.0
+    }
+}
+
+fn keys_page(ui: &mut egui::Ui, cfg: &Config) {
+    heading(ui, "Hotkeys", "fixed for now");
+    let rows: &[(&str, &str)] = &[
+        ("F9", "swap joystick ports"),
+        ("F10", "warp"),
+        ("F11", "fullscreen"),
+        ("F12 / Esc", "overlay on / off"),
+        ("Ctrl+F12", "reset"),
+        ("Ctrl+Shift+F12", "power cycle"),
+    ];
+    table(ui, "hot", rows);
+    ui.add_space(10.0);
+    heading(
+        ui,
+        "C64 keys",
+        &format!("{} keyboard", cfg.input.keyboard.label()),
+    );
+    let rows: &[(&str, &str)] = match cfg.input.keyboard {
+        KeyboardMode::Symbolic => &[
+            ("Esc", "RUN/STOP"),
+            ("Page Up", "RESTORE"),
+            ("Tab", "CTRL"),
+            ("left Ctrl", "C="),
+            ("Home", "CLR/HOME"),
+            ("Backspace / Del", "INST/DEL"),
+            ("Insert", "INST (Shift+DEL)"),
+            ("\\  ^  _", "£  ↑  ←"),
+            ("F2 F4 F6 F8", "Shift+F1/F3/F5/F7"),
+        ],
+        KeyboardMode::Positional => &[
+            ("Esc", "RUN/STOP"),
+            ("Page Up", "RESTORE"),
+            ("Tab", "CTRL"),
+            ("left Ctrl", "C="),
+            ("Home", "CLR/HOME"),
+            ("Backspace / Del", "INST/DEL"),
+            ("Insert", "£"),
+            ("End", "↑"),
+            ("` (left of 1)", "←"),
+            ("- = [ ] ; ' \\", "+ − @ * : ; ="),
+        ],
+        KeyboardMode::Keyrah => &[
+            ("RUN/STOP", "Esc"),
+            ("RESTORE", "Page Up"),
+            ("C=", "Ctrl"),
+            ("CTRL", "Tab"),
+            ("£ / ↑", "Insert / Delete"),
+            ("joystick port 1", "numpad 9/3/7/1, fire 0"),
+            ("joystick port 2", "numpad 8/2/4/6, fire 5"),
+        ],
+    };
+    table(ui, "c64keys", rows);
+}
+
+fn table(ui: &mut egui::Ui, id: &str, rows: &[(&str, &str)]) {
+    egui::Grid::new(id).striped(true).show(ui, |ui| {
+        for (k, v) in rows {
+            ui.label(RichText::new(*k).monospace());
+            ui.label(*v);
+            ui.end_row();
+        }
+    });
+}
+
+fn heading(ui: &mut egui::Ui, title: &str, sub: &str) {
+    ui.horizontal(|ui| {
+        ui.label(px(title, 16.0).color(Color32::WHITE));
+        ui.label(RichText::new(sub).color(MUTED).small());
+    });
+    ui.add_space(2.0);
+}
+
+fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(px(text.to_string(), 14.0).color(Color32::WHITE))
+        .fill(LBLUE)
+        .stroke(Stroke::new(1.0, ACCENT))
+}
+
+fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
+    ui.label(RichText::new(k).color(MUTED));
+    ui.label(RichText::new(v).monospace());
+}
+
+fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+    Frame::new()
+        .fill(color.gamma_multiply(0.2))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(6, 0))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(10.5).color(color));
+        });
+}
+
+/// Drive LED with brightness 0..=1.
+fn led(ui: &mut egui::Ui, level: f32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    let off = Color32::from_rgb(0x4A, 0x20, 0x20);
+    let c = lerp(off, LED_RED, level.clamp(0.0, 1.0));
+    if level > 0.05 {
+        ui.painter().circle_filled(
+            rect.center(),
+            size * 0.8,
+            LED_RED.gamma_multiply(0.25 * level),
+        );
+    }
+    ui.painter().circle_filled(rect.center(), size / 2.0, c);
+}
+
+fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// Slim translucent line at the bottom: drive LEDs + tracks, ports, keyboard mode,
+/// speed, FPS, last message.
+fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
+    let screen = ctx.content_rect();
+    egui::Area::new(egui::Id::unique("status"))
+        .fixed_pos(egui::pos2(screen.min.x, screen.max.y - STATUS_H))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(10, 10, 18, 170))
+                .inner_margin(Margin::symmetric(12, 3))
+                .show(ui, |ui| {
+                    ui.set_width(screen.width() - 24.0);
+                    ui.set_height(STATUS_H - 6.0);
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let f = |t: String| px(t, 14.0).color(Color32::from_rgb(200, 200, 216));
+                        for (i, d) in v.status.drives.iter().enumerate() {
+                            if d.mode == DriveMode::Off {
+                                continue;
+                            }
+                            led(ui, d.led, 8.0);
+                            ui.label(f(drive_text(8 + i, d)));
+                            ui.add_space(10.0);
+                        }
+                        if let Some(m) = v.message {
+                            ui.add(
+                                egui::Label::new(RichText::new(m).color(WARN).size(12.0))
+                                    .truncate(),
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 16.0;
+                            ui.label(f(format!("{:.0} fps", v.fps)));
+                            let speed = if v.warp {
+                                format!("{:.0} % warp", v.speed)
+                            } else {
+                                format!("{:.0} %", v.speed)
+                            };
+                            ui.label(f(speed));
+                            ui.label(f(cfg.input.keyboard.label().to_string()));
+                            let port = super::pads::port_of_pad(0, cfg.input.swap_ports) + 1;
+                            let joy = if !v.pads.is_empty() {
+                                format!("P{port}: pad 1")
+                            } else if cfg.input.numpad_joystick {
+                                format!("P{port}: numpad")
+                            } else {
+                                format!("joy P{port}")
+                            };
+                            ui.label(f(joy));
+                        });
+                    });
+                });
+        });
+}
+
+fn drive_text(dev: usize, d: &DriveStatus) -> String {
+    match d.mode {
+        DriveMode::Off => String::new(),
+        DriveMode::Virtual => format!("{dev}: vdrive"),
+        DriveMode::True1541 if !d.has_disk => format!("{dev}: empty"),
+        DriveMode::True1541 => format!("{dev}: T{:.1}", d.track()),
+    }
+}
+
+pub fn has_ext(p: &Path, exts: &[&str]) -> bool {
+    p.extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|e| exts.contains(&e.as_str()))
+}
+
+/// In-overlay file browser (no native dialogs: no GTK/portal dependency, same look
+/// everywhere, works on the Pi).
+pub struct FileBrowser {
+    pub dir: PathBuf,
+    exts: Vec<String>,
+    entries: Vec<(String, bool)>,
+    selected: Option<usize>,
+    filter: String,
+    error: Option<String>,
+    /// Folders can be picked (virtual drive host folders, ROM folder).
+    pub dirs_pickable: bool,
+}
+
+impl FileBrowser {
+    pub fn new(dir: PathBuf, exts: &[&str]) -> FileBrowser {
+        let mut b = FileBrowser {
+            dir,
+            exts: exts.iter().map(|e| e.to_string()).collect(),
+            entries: Vec::new(),
+            selected: None,
+            filter: String::new(),
+            error: None,
+            dirs_pickable: false,
+        };
+        b.refresh();
+        b
+    }
+
+    pub fn refresh(&mut self) {
+        self.entries.clear();
+        self.selected = None;
+        match std::fs::read_dir(&self.dir) {
+            Ok(rd) => {
+                self.error = None;
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    let is_dir = e.path().is_dir();
+                    let ext = Path::new(&name)
+                        .extension()
+                        .map(|x| x.to_string_lossy().to_ascii_lowercase());
+                    if is_dir || ext.is_some_and(|x| self.exts.contains(&x)) {
+                        self.entries.push((name, is_dir));
+                    }
+                }
+                self.entries.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                });
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn cd(&mut self, dir: PathBuf) {
+        self.dir = dir;
+        self.filter.clear();
+        self.refresh();
+    }
+
+    pub fn selected_path(&self) -> Option<PathBuf> {
+        match self.selected {
+            Some(i) => self.entries.get(i).map(|(n, _)| self.dir.join(n)),
+            None if self.dirs_pickable => Some(self.dir.clone()),
+            None => None,
+        }
+    }
+
+    /// Draw; returns a path picked by double-click (files; folders only when
+    /// `dirs_pickable` – a double-click on a folder otherwise opens it).
+    pub fn show(&mut self, ui: &mut egui::Ui, height: f32) -> Option<PathBuf> {
+        let mut picked = None;
+        let mut go = None;
+        ui.horizontal(|ui| {
+            if ui
+                .small_button(px("Up", 13.0))
+                .on_hover_text("parent folder")
+                .clicked()
+                && let Some(p) = self.dir.parent()
+            {
+                go = Some(p.to_path_buf());
+            }
+            if ui
+                .small_button(px("Home", 13.0))
+                .on_hover_text("home folder")
+                .clicked()
+                && let Some(h) =
+                    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+            {
+                go = Some(PathBuf::from(h));
+            }
+            ui.add(
+                egui::Label::new(RichText::new(self.dir.display().to_string()).monospace())
+                    .truncate(),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Filter").color(MUTED));
+            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(180.0));
+            if self.dirs_pickable {
+                ui.label(
+                    RichText::new("no selection = this folder")
+                        .color(MUTED)
+                        .small(),
+                );
+            }
+        });
+        if let Some(e) = &self.error {
+            ui.label(RichText::new(e).color(WARN));
+        }
+        let filter = self.filter.to_lowercase();
+        Frame::new()
+            .fill(Color32::from_black_alpha(50))
+            .corner_radius(6)
+            .inner_margin(Margin::same(4))
+            .show(ui, |ui| {
+                // Fixed height: dialogs around the list must not jump while filtering.
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for (i, (name, is_dir)) in self.entries.iter().enumerate() {
+                            if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
+                                continue;
+                            }
+                            let text = if *is_dir {
+                                RichText::new(format!("{name}/")).color(ACCENT)
+                            } else {
+                                RichText::new(name.as_str())
+                            };
+                            let r = ui.add(
+                                egui::Button::selectable(self.selected == Some(i), text)
+                                    .min_size(Vec2::new(ui.available_width(), 0.0)),
+                            );
+                            if r.clicked() {
+                                self.selected = Some(i);
+                            }
+                            if r.double_clicked() {
+                                let p = self.dir.join(name);
+                                if *is_dir && !self.dirs_pickable {
+                                    go = Some(p);
+                                } else if *is_dir {
+                                    // Folders open on double-click; picking one is
+                                    // the Insert button with it selected.
+                                    go = Some(p);
+                                } else {
+                                    picked = Some(p);
+                                }
+                            }
+                        }
+                    });
+            });
+        if let Some(d) = go {
+            self.cd(d);
+        }
+        picked
+    }
+}
+
+/// ROM dialog state (shown instead of the emulator until ROMs are there).
+pub struct RomDialog {
+    pub dir: PathBuf,
+    pub error: String,
+    pub busy: bool,
+    browser: Option<FileBrowser>,
+}
+
+pub enum RomAction {
+    Download,
+    UseDir(PathBuf),
+    Quit,
+}
+
+impl RomDialog {
+    pub fn new(dir: PathBuf, error: String) -> RomDialog {
+        RomDialog {
+            dir,
+            error,
+            busy: false,
+            browser: None,
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) -> Option<RomAction> {
+        let mut act = None;
+        ctx.layer_painter(egui::LayerId::background()).rect_filled(
+            ctx.content_rect(),
+            0.0,
+            Color32::from_rgb(0x35, 0x28, 0x79),
+        );
+        egui::Modal::new(egui::Id::unique("roms")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(px("C64 ROMs needed", 20.0).color(Color32::WHITE));
+            ui.label(format!("No usable ROM set in {}.", self.dir.display()));
+            ui.label(RichText::new(&self.error).color(MUTED).small());
+            ui.add_space(4.0);
+            ui.label(
+                "Download fetches the stock KERNAL, BASIC, character and 1541 DOS ROMs \
+                 (checksum-verified) into that folder. Or choose a folder that has them.",
+            );
+            ui.add_space(6.0);
+            if self.busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Downloading…");
+                });
+                return;
+            }
+            let mut back = false;
+            if let Some(b) = &mut self.browser {
+                b.dirs_pickable = true;
+                b.show(ui, 220.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary("Use this folder")).clicked() {
+                        let dir = b
+                            .selected_path()
+                            .filter(|p| p.is_dir())
+                            .unwrap_or_else(|| b.dir.clone());
+                        act = Some(RomAction::UseDir(dir));
+                    }
+                    if ui.button(px("Back", 14.0)).clicked() {
+                        back = true;
+                    }
+                });
+            }
+            if back {
+                self.browser = None;
+            }
+            if self.browser.is_some() {
+                return;
+            }
+            ui.horizontal(|ui| {
+                if ui.add(primary("Download")).clicked() {
+                    act = Some(RomAction::Download);
+                }
+                if ui.button(px("Choose folder…", 14.0)).clicked() {
+                    let start = std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .unwrap_or_default();
+                    self.browser = Some(FileBrowser::new(start, &[]));
+                }
+                if ui.button(px("Quit", 14.0)).clicked() {
+                    act = Some(RomAction::Quit);
+                }
+            });
+        });
+        act
+    }
+}
