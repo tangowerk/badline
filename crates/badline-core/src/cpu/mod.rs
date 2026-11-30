@@ -94,6 +94,8 @@ pub struct Cpu {
 
     /// The current step has been stalled by RDY at least once.
     step_stalled: bool,
+    /// Address of the stalled read (repeated as-is while RDY stays low).
+    stall_addr: u16,
     /// The previous (completed) step had been stalled by RDY (SHA/SHX/SHY/TAS drop `& (H+1)`).
     prev_step_stalled: bool,
 
@@ -139,6 +141,7 @@ impl Cpu {
             int_sample: false,
             int_take: false,
             step_stalled: false,
+            stall_addr: 0,
             prev_step_stalled: false,
             stalled: false,
             done: false,
@@ -186,6 +189,14 @@ impl Cpu {
         self.nmi_prev = self.nmi;
         self.cycles += 1;
 
+        // Still stalled on the same read: the step is a pure function of the restored
+        // state up to its read, so repeating it would stall at the same address again.
+        if !self.rdy && self.step_stalled && !self.jammed {
+            bus.stalled_read(self.stall_addr);
+            self.stall_poll();
+            return;
+        }
+
         // Only a stalled read (RDY low) rolls the cycle back.
         let snapshot = if self.rdy { None } else { Some(*self) };
         self.stalled = false;
@@ -205,8 +216,10 @@ impl Cpu {
         {
             // RDY low during a read: the cycle did not happen; retry next tick.
             let p = self.p;
+            let addr = self.stall_addr;
             *self = snapshot;
             self.step_stalled = true;
+            self.stall_addr = addr;
             // The interrupt lines are still sampled while the CPU is halted (irqdma
             // tests, all calibrated against their recorded tables):
             // - CLI/SEI change I in their dummy-read last cycle independent of the
@@ -217,10 +230,7 @@ impl Cpu {
             if matches!(self.op, 0x58 | 0x78) && self.step == 1 && self.seq == Seq::None {
                 self.p = p;
             }
-            let branch_end = self.op & 0x1F == 0x10 && self.step == 2 && self.seq == Seq::None;
-            if !branch_end {
-                self.int_sample |= self.nmi_pending || (self.irq && self.p & I == 0);
-            }
+            self.stall_poll();
             return;
         }
         self.prev_step_stalled = self.step_stalled;
@@ -234,6 +244,15 @@ impl Cpu {
         }
         if !self.skip_poll {
             self.int_sample = self.nmi_pending || (self.irq && self.p & I == 0);
+        }
+    }
+
+    /// Interrupt poll of a stalled tick (see the stall branch of [`Self::tick`]).
+    #[inline]
+    fn stall_poll(&mut self) {
+        let branch_end = self.op & 0x1F == 0x10 && self.step == 2 && self.seq == Seq::None;
+        if !branch_end {
+            self.int_sample |= self.nmi_pending || (self.irq && self.p & I == 0);
         }
     }
 
@@ -253,6 +272,7 @@ impl Cpu {
     fn rd<B: Bus>(&mut self, bus: &mut B, addr: u16) -> u8 {
         if !self.rdy {
             self.stalled = true;
+            self.stall_addr = addr;
             bus.stalled_read(addr);
             return 0xFF;
         }
