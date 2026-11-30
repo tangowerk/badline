@@ -13,17 +13,16 @@
 //! - BYTE READY drives VIA2 CA1 (latches the shift register into port A) and, gated by
 //!   SOE (VIA2 CA2), the CPU's SO pin.
 //!
-//! Mechanics: the disk turns at `rpm` (300.0, exact integer tick count per revolution);
-//! the head position is kept as an angle, so a step keeps the angular position. The
+//! Mechanics: the disk turns at 300 RPM ([`REV`] ticks per revolution); tracks are
+//! flux transition lists over one revolution and the head position is a global
+//! angle, so a step keeps the angular position. The
 //! stepper moves one half-track per phase change of VIA2 PB0/PB1 (+1 inward). No motor
 //! inertia yet: the disk turns exactly while VIA2 PB2 is set (M7b).
 
-use crate::media::{Disk, HALF_TRACKS};
+use crate::media::{Disk, HALF_TRACKS, REV};
 
 /// 16 MHz crystal ticks per drive cycle.
 const TICKS_PER_CYCLE: u32 = 16;
-/// 16 MHz ticks per revolution at 300 RPM (200 ms).
-pub const TICKS_PER_REV_300: u64 = 3_200_000;
 
 #[derive(Clone)]
 pub struct Mechanics {
@@ -32,15 +31,13 @@ pub struct Mechanics {
     pub half_track: u8,
     /// Last stepper phase (VIA2 PB0/PB1).
     phase: u8,
-    /// 16 MHz ticks per revolution.
-    pub ticks_per_rev: u64,
-    /// Angular position in 16 MHz ticks since the index angle (0..ticks_per_rev).
+    /// Angular position in 16 MHz ticks since the index angle (0..REV).
     /// The same for every track: a head step keeps it.
-    angle: u64,
-    /// Bit cell under the head on the current track and the angle where the next
-    /// cell starts (cell `k` starts at `ceil(k * ticks_per_rev / bits)`).
-    bit: u32,
-    next_edge: u64,
+    angle: u32,
+    /// Index of the next flux transition (angle > `angle`) on the current track and
+    /// its angle (`u32::MAX` = none before the end of the revolution).
+    next: usize,
+    next_flux: u32,
 
     /// UE7: ticks left until the next carry.
     ue7: u8,
@@ -68,10 +65,9 @@ impl Mechanics {
             disk: None,
             half_track: 34, // track 18
             phase: 0,
-            ticks_per_rev: TICKS_PER_REV_300,
             angle: 0,
-            bit: 0,
-            next_edge: u64::MAX,
+            next: 0,
+            next_flux: u32::MAX,
             ue7: 16,
             uf4: 0,
             shift: 0,
@@ -87,25 +83,26 @@ impl Mechanics {
         self.retrack();
     }
 
-    /// Bits on the track under the head (0 = no flux at all).
+    /// Flux transitions of the track under the head.
     #[inline]
-    fn track_bits(&self) -> u32 {
+    fn flux(&self) -> &[u32] {
         self.disk
             .as_ref()
-            .map_or(0, |d| d.tracks[self.half_track as usize].bits)
+            .map_or(&[], |d| &d.tracks[self.half_track as usize].flux)
     }
 
-    /// Track under the head changed: find the bit cell at the current angle.
+    /// Set the next transition to index `i` of the current track.
+    #[inline]
+    fn seek(&mut self, i: usize) {
+        self.next = i;
+        self.next_flux = self.flux().get(i).copied().unwrap_or(u32::MAX);
+    }
+
+    /// Track under the head changed: find the next transition after the current angle.
     fn retrack(&mut self) {
-        let bits = self.track_bits() as u64;
-        if bits == 0 {
-            self.bit = 0;
-            self.next_edge = u64::MAX;
-            return;
-        }
-        let rev = self.ticks_per_rev;
-        self.bit = (self.angle * bits / rev) as u32;
-        self.next_edge = ((self.bit as u64 + 1) * rev).div_ceil(bits);
+        let angle = self.angle;
+        let i = self.flux().partition_point(|&a| a <= angle);
+        self.seek(i);
     }
 
     /// Stepper phase from VIA2 PB0/PB1.
@@ -138,31 +135,27 @@ impl Mechanics {
             return self.shift as u8;
         }
         let period = 16 - ((pb >> 5) & 3);
-        let rev = self.ticks_per_rev;
-        let mut left = TICKS_PER_CYCLE as u64;
+        let mut left = TICKS_PER_CYCLE;
         while left > 0 {
-            // Ticks until the next revolution / bit-cell boundary and the next UE7 carry.
-            let to_edge = self.next_edge.min(rev) - self.angle;
-            let n = to_edge.min(self.ue7 as u64).min(left);
+            // Ticks until the next transition / end of revolution and the next UE7 carry.
+            let to_edge = self.next_flux.min(REV) - self.angle;
+            let n = to_edge.min(self.ue7 as u32).min(left);
             left -= n;
             self.angle += n;
             self.ue7 -= n as u8;
             if n == to_edge {
-                let flux = if self.angle == rev {
+                if self.angle == REV {
                     self.angle = 0;
-                    self.retrack();
-                    self.next_edge != u64::MAX && self.cell_flux()
-                } else {
-                    self.bit += 1;
-                    let bits = self.track_bits() as u64;
-                    let k = self.bit as u64 + 1;
-                    self.next_edge = (k * rev).div_ceil(bits);
-                    self.cell_flux()
-                };
-                if flux && read_mode {
-                    self.ue7 = period;
-                    self.set_uf4(0, read_mode);
-                    continue;
+                    self.seek(0);
+                }
+                // A transition right here (also one at angle 0 after the wrap).
+                if self.next_flux == self.angle {
+                    self.seek(self.next + 1);
+                    if read_mode {
+                        self.ue7 = period;
+                        self.set_uf4(0, read_mode);
+                        continue;
+                    }
                 }
             }
             if self.ue7 == 0 {
@@ -171,14 +164,6 @@ impl Mechanics {
             }
         }
         self.shift as u8
-    }
-
-    /// A flux transition at the start of the current bit cell.
-    #[inline]
-    fn cell_flux(&self) -> bool {
-        self.disk
-            .as_ref()
-            .is_some_and(|d| d.tracks[self.half_track as usize].bit(self.bit))
     }
 
     #[inline]
@@ -203,7 +188,7 @@ impl Mechanics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::{Track, gcr::BitWriter};
+    use crate::media::{FluxTrack, Track, gcr::BitWriter};
 
     /// A disk whose track 18 is `sync + bytes` repeated, at density `zone`.
     fn disk_with(bytes: &[u8]) -> Disk {
@@ -215,7 +200,7 @@ mod tests {
             w.raw(0x55, 20);
         }
         let mut d = Disk::blank();
-        d.tracks[34] = Track::from_bytes(w.data);
+        d.tracks[34] = FluxTrack::from_cells(&Track::from_bytes(w.data));
         d
     }
 

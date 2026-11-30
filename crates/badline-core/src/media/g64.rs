@@ -1,6 +1,6 @@
 //! G64: raw GCR half-tracks ("GCR-1541", version 0).
 
-use super::{Disk, HALF_TRACKS, Track};
+use super::{Disk, FluxTrack, HALF_TRACKS, Track};
 
 pub const SIGNATURE: &[u8] = b"GCR-1541";
 
@@ -30,7 +30,7 @@ pub fn parse(data: &[u8]) -> Result<Disk, String> {
         let bytes = data
             .get(off + 2..off + 2 + len)
             .ok_or("G64 track data out of range")?;
-        *slot = Track::from_bytes(bytes.to_vec());
+        *slot = FluxTrack::from_cells(&Track::from_bytes(bytes.to_vec()));
     }
     Ok(disk)
 }
