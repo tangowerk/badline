@@ -81,6 +81,13 @@ enum Cmd {
         /// DOS ROM: ii (1541-II, default) or original (1541).
         #[arg(long, default_value = "ii")]
         dos: String,
+        /// Insert the disk write-protected (notch covered).
+        #[arg(long)]
+        write_protect: bool,
+        /// After the run, save the disk (with everything written to it) to this new
+        /// file; .d64 if every sector decodes cleanly, .g64 always works.
+        #[arg(long)]
+        save_disk: Option<PathBuf>,
     },
     /// Play a PSID/RSID tune headless and record it as WAV.
     Sid {
@@ -206,6 +213,8 @@ fn main() -> ExitCode {
             drive,
             autoload,
             dos,
+            write_protect,
+            save_disk,
         } => c64(
             prg.as_deref(),
             text.as_deref(),
@@ -217,6 +226,8 @@ fn main() -> ExitCode {
                 drive,
                 autoload,
                 dos,
+                write_protect,
+                save_disk,
             },
         )
         .and_then(|m| match screenshot {
@@ -342,6 +353,8 @@ struct DiskOpts {
     drive: Option<u8>,
     autoload: bool,
     dos: String,
+    write_protect: bool,
+    save_disk: Option<PathBuf>,
 }
 
 fn c64(
@@ -371,9 +384,10 @@ fn c64(
     }
     if let Some(path) = &disk.disk {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let image = badline_core::media::Disk::from_image(&data)
+        let mut image = badline_core::media::Disk::from_image(&data)
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        m.insert_disk(device, Some(image));
+        image.write_protect = disk.write_protect;
+        m.attach_disk(device, Some(image));
         eprintln!("disk: {} in drive {device}", path.display());
     }
     if disk.autoload {
@@ -420,6 +434,12 @@ fn c64(
         println!("{line}");
     }
     eprintln!("{}", util::regs_line(&m.cpu));
+    if let Some(path) = &disk.save_disk {
+        if path.exists() && disk.disk.as_deref().is_some_and(|d| d == path) {
+            return Err("--save-disk must not overwrite the inserted image".into());
+        }
+        eprint!("{}", util::save_disk(&mut m, device, path)?);
+    }
     Ok(m)
 }
 

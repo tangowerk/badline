@@ -13,6 +13,14 @@
 //! - BYTE READY drives VIA2 CA1 (latches the shift register into port A) and, gated by
 //!   SOE (VIA2 CA2), the CPU's SO pin.
 //!
+//! Write path (verify the exact edges on real HW): in write mode (CB2 low) flux
+//! transitions no longer reset UE7/UF4, so UF4 free-runs and QB rises once per bit
+//! cell. The write shift register parallel-loads VIA2 port A on the QB rise that
+//! raises BYTE READY (bit counter 7) and shifts one bit out per QB rise, MSB first;
+//! each 1 toggles the write current, i.e. puts a flux transition at that angle.
+//! The head overwrites everything it passes while writing (old transitions in the
+//! swept arc are erased). A covered write-protect notch inhibits writing.
+//!
 //! Mechanics: the disk turns at 300 RPM ([`REV`] ticks per revolution); tracks are
 //! flux transition lists over one revolution and the head position is a global
 //! angle, so a step keeps the angular position. The
@@ -47,11 +55,44 @@ pub struct Mechanics {
     shift: u16,
     /// Bit counter (0..=7).
     bitcnt: u8,
+    /// Write shift register (VIA2 port A latched at byte boundaries).
+    wsr: u8,
+    /// Writing: angle where the current written arc starts and the transitions
+    /// written since (spliced into the track by `flush`).
+    writing: bool,
+    wstart: u32,
+    wflux: Vec<u32>,
+    /// UE7 period while writing: the written arc's cell grid.
+    wperiod: u8,
     /// SYNC detected (PB7 low).
     pub sync: bool,
     /// BYTE READY asserted (line low).
     pub byte_ready: bool,
+    /// Disk change in progress: the disk sliding in (applied when the sequence ends),
+    /// the current stage and drive cycles left in it.
+    incoming: Option<Box<Disk>>,
+    change: Change,
+    change_left: u32,
 }
+
+/// Stages of a disk change as the write-protect light barrier sees them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Change {
+    Idle,
+    /// The old disk's jacket slides past the sensor (blocked).
+    Eject,
+    /// No disk between eject and insert (light passes).
+    Empty,
+    /// The new disk's jacket slides past the sensor (blocked) until the notch arrives.
+    Insert,
+}
+
+/// Drive cycles the jacket blocks the light barrier while a disk is pulled out / slid
+/// in, and the empty gap when one disk replaces another (~human hand speed; the DOS
+/// only needs to see the edges, verify against x64sc/real HW).
+pub const EJECT_CYCLES: u32 = 100_000;
+pub const EMPTY_CYCLES: u32 = 200_000;
+pub const INSERT_CYCLES: u32 = 100_000;
 
 impl Default for Mechanics {
     fn default() -> Self {
@@ -72,15 +113,124 @@ impl Mechanics {
             uf4: 0,
             shift: 0,
             bitcnt: 0,
+            wsr: 0,
+            writing: false,
+            wstart: 0,
+            wflux: Vec::new(),
+            wperiod: 16,
             sync: false,
             byte_ready: false,
+            incoming: None,
+            change: Change::Idle,
+            change_left: 0,
         }
     }
 
-    /// Insert (or with `None` eject) a disk; the angular position is kept.
-    pub fn insert(&mut self, disk: Option<Disk>) {
+    /// Put a disk in (or with `None` take it out) at once, as if it had been in the
+    /// drive at power-on – no light-barrier sequence. Returns the previous disk.
+    pub fn attach(&mut self, disk: Option<Disk>) -> Option<Disk> {
+        self.end_write();
+        let old = self.disk.take().or(self.incoming.take());
         self.disk = disk.map(Box::new);
+        self.change = Change::Idle;
+        self.change_left = 0;
         self.retrack();
+        old.map(|d| *d)
+    }
+
+    /// Insert (or with `None` eject) a disk the way a hand does it: the old disk is
+    /// pulled out (light barrier blocked, then free), the new one slid in (blocked
+    /// until its notch – or, write-protected, its jacket – sits at the sensor). The
+    /// head reads nothing during the sequence; the DOS sees the PB4 edges and
+    /// re-reads the BAM. The angular position is kept. Returns the previous disk
+    /// (with all writes applied) immediately.
+    pub fn insert(&mut self, disk: Option<Disk>) -> Option<Disk> {
+        self.end_write();
+        let old = self.disk.take().or(self.incoming.take());
+        self.incoming = disk.map(Box::new);
+        (self.change, self.change_left) = match (&old, &self.incoming) {
+            (Some(_), _) => (Change::Eject, EJECT_CYCLES),
+            (None, Some(_)) => (Change::Insert, INSERT_CYCLES),
+            (None, None) => (Change::Idle, 0),
+        };
+        self.retrack();
+        old.map(|d| *d)
+    }
+
+    /// Advance the disk-change sequence by one drive cycle.
+    #[cold]
+    fn change_tick(&mut self) {
+        self.change_left -= 1;
+        if self.change_left > 0 {
+            return;
+        }
+        (self.change, self.change_left) = match self.change {
+            Change::Eject if self.incoming.is_some() => (Change::Empty, EMPTY_CYCLES),
+            Change::Empty => (Change::Insert, INSERT_CYCLES),
+            Change::Insert => {
+                self.disk = self.incoming.take();
+                self.retrack();
+                (Change::Idle, 0)
+            }
+            _ => (Change::Idle, 0),
+        };
+    }
+
+    /// Write-protect sense (VIA2 PB4): low while the light barrier is blocked – a
+    /// covered notch, or a disk jacket sliding past during a change.
+    #[inline]
+    pub fn wps_low(&self) -> bool {
+        match self.change {
+            Change::Idle => self.disk.as_ref().is_some_and(|d| d.write_protect),
+            Change::Empty => false,
+            Change::Eject | Change::Insert => true,
+        }
+    }
+
+    /// Whether a disk change sequence is running.
+    pub fn changing(&self) -> bool {
+        self.change != Change::Idle
+    }
+
+    /// The disk (also one still sliding in) with all writes so far applied.
+    pub fn disk(&mut self) -> Option<&mut Disk> {
+        if self.writing {
+            self.flush();
+        }
+        match self.disk {
+            Some(ref mut d) => Some(d),
+            None => self.incoming.as_deref_mut(),
+        }
+    }
+
+    /// Splice the arc written so far into the track; writing continues from here.
+    fn flush(&mut self) {
+        let (start, end) = (self.wstart, self.angle);
+        if let Some(d) = self.disk.as_deref_mut()
+            && end > start
+        {
+            let t = &mut d.tracks[self.half_track as usize];
+            t.replace(start, end, &self.wflux);
+            t.cells = REV / (4 * self.wperiod as u32);
+            d.dirty = true;
+        }
+        self.wflux.clear();
+        self.wstart = self.angle;
+        self.retrack();
+    }
+
+    /// Stop writing (mode, motor, head or disk change).
+    fn end_write(&mut self) {
+        if self.writing {
+            self.flush();
+            self.writing = false;
+        }
+    }
+
+    /// Whether the head writes in the coming cycle.
+    #[inline]
+    fn write_gate(&self, motor: bool, read_mode: bool) -> bool {
+        motor && !read_mode && self.disk.as_ref().is_some_and(|d| !d.write_protect)
     }
 
     /// Flux transitions of the track under the head.
@@ -111,6 +261,7 @@ impl Mechanics {
         if phase == self.phase {
             return;
         }
+        self.end_write();
         match phase.wrapping_sub(self.phase) & 3 {
             1 if (self.half_track as usize) < HALF_TRACKS - 1 => self.half_track += 1,
             3 if self.half_track > 0 => self.half_track -= 1,
@@ -128,13 +279,26 @@ impl Mechanics {
     /// Advance one drive cycle. `pb` = VIA2 port B outputs, `read_mode` = CB2 high.
     /// Returns the shift register byte (VIA2 port A input).
     #[inline]
-    pub fn tick(&mut self, pb: u8, read_mode: bool) -> u8 {
+    pub fn tick(&mut self, pb: u8, read_mode: bool, pa: u8) -> u8 {
+        if self.change_left != 0 {
+            self.change_tick();
+        }
         self.step(pb & 3);
+        let gate = self.write_gate(pb & 0x04 != 0, read_mode);
+        if gate != self.writing {
+            if gate {
+                self.writing = true;
+                self.wstart = self.angle;
+            } else {
+                self.end_write();
+            }
+        }
         if pb & 0x04 == 0 {
             // Motor off: the disk stands still (no inertia yet), no flux.
             return self.shift as u8;
         }
         let period = 16 - ((pb >> 5) & 3);
+        self.wperiod = period;
         let mut left = TICKS_PER_CYCLE;
         while left > 0 {
             // Ticks until the next transition / end of revolution and the next UE7 carry.
@@ -145,6 +309,10 @@ impl Mechanics {
             self.ue7 -= n as u8;
             if n == to_edge {
                 if self.angle == REV {
+                    if self.writing {
+                        self.flush();
+                        self.wstart = 0;
+                    }
                     self.angle = 0;
                     self.seek(0);
                 }
@@ -153,21 +321,21 @@ impl Mechanics {
                     self.seek(self.next + 1);
                     if read_mode {
                         self.ue7 = period;
-                        self.set_uf4(0, read_mode);
+                        self.set_uf4(0, read_mode, pa);
                         continue;
                     }
                 }
             }
             if self.ue7 == 0 {
                 self.ue7 = period;
-                self.set_uf4((self.uf4 + 1) & 15, read_mode);
+                self.set_uf4((self.uf4 + 1) & 15, read_mode, pa);
             }
         }
         self.shift as u8
     }
 
     #[inline]
-    fn set_uf4(&mut self, v: u8, read_mode: bool) {
+    fn set_uf4(&mut self, v: u8, read_mode: bool, pa: u8) {
         let old_qb = self.uf4 & 2 != 0;
         let qb = v & 2 != 0;
         self.uf4 = v;
@@ -177,6 +345,15 @@ impl Mechanics {
             self.sync = read_mode && self.shift & 0x3FF == 0x3FF;
             if self.sync {
                 self.bitcnt = 0;
+            }
+            if !read_mode {
+                if self.bitcnt == 7 {
+                    self.wsr = pa;
+                }
+                if self.wsr & 0x80 != 0 && self.writing {
+                    self.wflux.push(self.angle);
+                }
+                self.wsr <<= 1;
             }
         } else if old_qb && !qb && !self.sync {
             self.bitcnt = (self.bitcnt + 1) & 7;
@@ -218,7 +395,7 @@ mod tests {
         let mut saw_sync = false;
         let mut prev_ready = false;
         for _ in 0..400_000 {
-            let v = m.tick(pb, true);
+            let v = m.tick(pb, true, 0);
             if m.sync {
                 saw_sync = true;
                 got.clear();
@@ -238,11 +415,11 @@ mod tests {
     fn stepper_moves_half_tracks() {
         let mut m = Mechanics::new();
         for p in [1u8, 2, 3, 0] {
-            m.tick(p, true);
+            m.tick(p, true, 0);
         }
         assert_eq!(m.half_track, 38);
         assert_eq!(m.track(), 20);
-        m.tick(3, true);
+        m.tick(3, true, 0);
         assert_eq!(m.half_track, 37);
     }
 }

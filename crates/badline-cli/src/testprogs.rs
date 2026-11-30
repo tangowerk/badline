@@ -502,7 +502,7 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
             .and_then(|d| badline_core::media::Disk::from_image(&d));
         match disk {
             Ok(d) => {
-                if !m.insert_disk(8, Some(d)) {
+                if !m.attach_disk(8, Some(d)) {
                     run.outcome = Outcome::Error("disk image needs a drive".into());
                     return run;
                 }

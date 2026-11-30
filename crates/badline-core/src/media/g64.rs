@@ -34,3 +34,39 @@ pub fn parse(data: &[u8]) -> Result<Disk, String> {
     }
     Ok(disk)
 }
+
+/// Serialize all half-tracks as G64 (version 0, 84 half-tracks, speed zone per track).
+/// Each track goes through a data separator on its own cell grid (see
+/// [`FluxTrack::to_bits`]), padded to whole bytes inside a sync.
+pub fn write(disk: &Disk) -> Vec<u8> {
+    let tracks: Vec<Option<Track>> = disk
+        .tracks
+        .iter()
+        .map(|t| (!t.flux.is_empty()).then(|| t.to_bits(0, true)))
+        .collect();
+    let max = tracks
+        .iter()
+        .flatten()
+        .map(|t| t.data.len())
+        .max()
+        .unwrap_or(0)
+        .max(7928);
+    let mut out = Vec::new();
+    out.extend_from_slice(SIGNATURE);
+    out.push(0);
+    out.push(HALF_TRACKS as u8);
+    out.extend_from_slice(&(max as u16).to_le_bytes());
+    let table = out.len();
+    out.resize(table + 8 * HALF_TRACKS, 0);
+    for (i, t) in tracks.iter().enumerate() {
+        let Some(t) = t else { continue };
+        let off = out.len() as u32;
+        out[table + 4 * i..][..4].copy_from_slice(&off.to_le_bytes());
+        let zone = disk.tracks[i].zone() as u32;
+        out[table + 4 * (HALF_TRACKS + i)..][..4].copy_from_slice(&zone.to_le_bytes());
+        out.extend_from_slice(&(t.data.len() as u16).to_le_bytes());
+        out.extend_from_slice(&t.data);
+        out.resize(off as usize + 2 + max, 0);
+    }
+    out
+}

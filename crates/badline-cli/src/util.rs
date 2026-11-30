@@ -102,3 +102,24 @@ pub fn parse_hex_bytes(s: &str) -> Result<Vec<u8>, String> {
         })
         .collect()
 }
+
+/// Save the disk in drive `device` with all writes to `path`; the extension picks
+/// the format (.d64 only if every sector decodes cleanly, else use .g64).
+pub fn save_disk(
+    m: &mut badline_core::c64::C64,
+    device: u8,
+    path: &std::path::Path,
+) -> Result<String, String> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let disk = m
+        .disk_mut(device)
+        .ok_or(format!("no disk in drive {device}"))?;
+    let image = disk.to_image(ext)?;
+    let dirty = disk.dirty;
+    std::fs::write(path, image).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(format!(
+        "disk in drive {device} saved to {}{}\n",
+        path.display(),
+        if dirty { "" } else { " (unmodified)" }
+    ))
+}

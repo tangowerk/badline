@@ -1,7 +1,7 @@
 //! D64: 256-byte sectors of tracks 1..=35 (or 40/42), optional error-info bytes.
 //! Converted to GCR on insert with the layout of a 1541 FORMAT (verify gap lengths).
 
-use super::gcr::BitWriter;
+use super::gcr::{BitWriter, decode};
 use super::{Disk, FluxTrack, Track, speed_zone, track_bytes};
 
 /// Sectors on a whole track (1-based).
@@ -110,6 +110,107 @@ pub fn encode_track<'a>(
     Track::from_bytes(data)
 }
 
+/// Decode the sectors of a whole track (1-based): header + data block pairs with
+/// valid marks, checksums and matching track number. Indexed by sector number.
+pub fn read_sectors(ft: &FluxTrack, track: u8) -> Vec<Option<Vec<u8>>> {
+    let mut out = vec![None; sectors(track) as usize];
+    if ft.flux.is_empty() {
+        return out;
+    }
+    let cells = if ft.cells == 0 {
+        track_bytes(speed_zone(track)) as u32 * 8
+    } else {
+        0
+    };
+    let t = ft.to_bits(cells, false);
+    let n = t.bits as usize;
+    // Two revolutions so blocks across the index angle decode too.
+    let bit = |i: usize| t.bit((i % n) as u32);
+    let mut syncs = Vec::new();
+    let mut ones = 0;
+    for i in 0..2 * n {
+        if bit(i) {
+            ones += 1;
+        } else {
+            if ones >= 10 && i >= n / 2 {
+                syncs.push(i);
+            }
+            ones = 0;
+        }
+    }
+    let bytes = |start: usize, count: usize| -> Vec<u8> {
+        (0..count)
+            .map(|b| (0..8).fold(0u8, |v, k| v << 1 | bit(start + 8 * b + k) as u8))
+            .collect()
+    };
+    for w in syncs.windows(2) {
+        if w[0] > n + n / 2 {
+            break;
+        }
+        let Some(h) = decode(&bytes(w[0], 10)) else {
+            continue;
+        };
+        if h[0] != 0x08 || h[3] != track || h[1] != h[2] ^ h[3] ^ h[4] ^ h[5] {
+            continue;
+        }
+        let Some(slot) = out.get_mut(h[2] as usize) else {
+            continue;
+        };
+        if slot.is_some() || w[1] - w[0] > 80 * 8 {
+            continue;
+        }
+        // Mark + 256 data bytes + checksum; the two pad bytes after it are often cut
+        // short (the DOS leaves write mode while the last byte still shifts out), so
+        // only the first 20 bits of the last group count, like the DOS decoder.
+        let raw = bytes(w[1], 325);
+        let Some(mut d) = decode(&raw[..320]) else {
+            continue;
+        };
+        let Some(tail) = decode(&raw[320..323]) else {
+            continue;
+        };
+        d.extend_from_slice(&tail);
+        let cks = d[1..257].iter().fold(0, |a, b| a ^ b);
+        if d[0] == 0x07 && d[257] == cks {
+            *slot = Some(d[1..257].to_vec());
+        }
+    }
+    out
+}
+
+/// Serialize as a D64 (35 tracks, 40 if tracks 36-40 hold data). Fails unless every
+/// sector decodes cleanly – such disks need G64.
+pub fn write(disk: &Disk) -> Result<Vec<u8>, String> {
+    let tracks = if (36..=40).any(|t| !disk.tracks[2 * (t - 1)].flux.is_empty()) {
+        40
+    } else {
+        35
+    };
+    let mut img = vec![0u8; total_sectors(tracks) * 256];
+    let mut bad = Vec::new();
+    for t in 1..=tracks {
+        for (s, d) in read_sectors(&disk.tracks[2 * (t as usize - 1)], t)
+            .into_iter()
+            .enumerate()
+        {
+            match d {
+                Some(d) => img[offset(t, s as u8)..][..256].copy_from_slice(&d),
+                None => bad.push(format!("{t}/{s}")),
+            }
+        }
+    }
+    if bad.is_empty() {
+        Ok(img)
+    } else {
+        Err(format!(
+            "{} sectors do not decode cleanly (track/sector {}{}) – save as .g64",
+            bad.len(),
+            bad[..bad.len().min(8)].join(", "),
+            if bad.len() > 8 { ", …" } else { "" }
+        ))
+    }
+}
+
 /// Build a 35-track D64 with the given disk name/ID and PRG files (name, contents
 /// incl. load address), allocated sequentially from track 1 (skipping 18).
 pub fn build(name: &str, id: &[u8; 2], files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
@@ -201,7 +302,19 @@ pub fn build(name: &str, id: &[u8; 2], files: &[(&str, &[u8])]) -> Result<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::gcr::decode;
+
+    #[test]
+    fn d64_round_trip() {
+        let prg: Vec<u8> = (0..5000u32).map(|i| (i * 31 + i / 7) as u8).collect();
+        let img = build("ROUND TRIP", b"RT", &[("X", &prg)]).unwrap();
+        let disk = parse(&img).unwrap();
+        assert_eq!(write(&disk).unwrap(), img);
+        let g = super::super::g64::write(&disk);
+        let back = super::super::g64::parse(&g).unwrap();
+        assert_eq!(write(&back).unwrap(), img);
+        assert_eq!(back.tracks[0].zone(), 3);
+        assert_eq!(back.tracks[68].zone(), 0);
+    }
 
     #[test]
     fn layout_and_header() {

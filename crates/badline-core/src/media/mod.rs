@@ -67,6 +67,84 @@ impl FluxTrack {
         }
     }
 
+    /// Speed zone of the cell grid (`cells` = REV / (4 · (16 − zone))).
+    pub fn zone(&self) -> u8 {
+        if self.cells == 0 {
+            return 0;
+        }
+        let cells = self.cells as u64;
+        let period = ((REV as u64 + 2 * cells) / (4 * cells)).clamp(13, 16);
+        16 - period as u8
+    }
+
+    /// Replace the transitions in `start..end` (`end ≤ REV`) by `new` (sorted, inside
+    /// the range) – what the head leaves behind after writing over that arc.
+    pub fn replace(&mut self, start: u32, end: u32, new: &[u32]) {
+        let a = self.flux.partition_point(|&x| x < start);
+        let b = self.flux.partition_point(|&x| x < end);
+        self.flux.splice(a..b, new.iter().copied());
+    }
+
+    /// Bit stream as a data separator sees it: each gap between transitions becomes
+    /// `round(gap / cell)` cells (a 1 followed by 0s), with `cell = REV / cells`
+    /// (`cells` = 0: the track's own grid); robust against a written cell rate that
+    /// differs slightly from the grid. Cell 0 starts at angle 0. With `whole_bytes`
+    /// the stream is padded to a multiple of 8 bits where it does no harm: extra 1s
+    /// in the middle of the longest sync, else extra 0s in the longest 0 run.
+    pub fn to_bits(&self, cells: u32, whole_bytes: bool) -> Track {
+        let cells = if cells == 0 { self.cells } else { cells } as u64;
+        let n = self.flux.len();
+        if n == 0 || cells == 0 {
+            return Track::default();
+        }
+        let rev = REV as u64;
+        let cells_of = |gap: u32| ((gap as u64 * cells + rev / 2) / rev) as usize;
+        let gaps: Vec<usize> = (0..n)
+            .map(|i| {
+                let next = self.flux.get(i + 1).copied().unwrap_or(self.flux[0] + REV);
+                cells_of(next - self.flux[i])
+            })
+            .collect();
+        let total: usize = gaps.iter().sum();
+        let mut bits = vec![false; total];
+        if total > 0 {
+            let mut p = cells_of(self.flux[0]) % total;
+            for &g in &gaps {
+                bits[p] = true;
+                p = (p + g) % total;
+            }
+        }
+        let pad = (8 - total % 8) % 8;
+        if whole_bytes && pad > 0 {
+            let run = |want: bool| {
+                let (mut best, mut cur) = ((0, 0), 0);
+                for (i, &b) in bits.iter().enumerate() {
+                    cur = if b == want { cur + 1 } else { 0 };
+                    if cur > best.1 {
+                        best = (i + 1 - cur, cur);
+                    }
+                }
+                best
+            };
+            let (start, len) = run(true);
+            let at = if len >= 10 {
+                (start + len / 2, true)
+            } else {
+                let (start, len) = run(false);
+                (start + len, false)
+            };
+            bits.splice(at.0..at.0, std::iter::repeat_n(at.1, pad));
+        }
+        let mut data = vec![0u8; bits.len().div_ceil(8)];
+        for (i, _) in bits.iter().enumerate().filter(|(_, b)| **b) {
+            data[i >> 3] |= 0x80 >> (i & 7);
+        }
+        Track {
+            data,
+            bits: bits.len() as u32,
+        }
+    }
+
     /// Sample onto a grid of `bits` cells: a cell is 1 if a transition falls into it.
     pub fn to_cells(&self, bits: u32) -> Track {
         let mut data = vec![0u8; (bits as usize).div_ceil(8)];
@@ -87,6 +165,8 @@ pub struct Disk {
     pub tracks: Vec<FluxTrack>,
     /// Write-protect notch covered.
     pub write_protect: bool,
+    /// Written since insert (or since the flag was last cleared by the host).
+    pub dirty: bool,
 }
 
 impl Disk {
@@ -95,6 +175,17 @@ impl Disk {
         Disk {
             tracks: vec![FluxTrack::default(); HALF_TRACKS],
             write_protect: false,
+            dirty: false,
+        }
+    }
+
+    /// Serialize as G64, or as D64 if `path_ext` is "d64" (fails unless every sector
+    /// decodes cleanly).
+    pub fn to_image(&self, ext: &str) -> Result<Vec<u8>, String> {
+        match ext.to_ascii_lowercase().as_str() {
+            "d64" => d64::write(self),
+            "g64" => Ok(g64::write(self)),
+            e => Err(format!("cannot save disks as .{e} (d64, g64)")),
         }
     }
 
