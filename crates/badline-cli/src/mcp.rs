@@ -317,7 +317,10 @@ impl State {
         }
         let m = self.m.c64()?;
         if m.vdrive(device).is_none() {
-            m.set_vdrive(device, Some(VDrive::new(device)));
+            let mut v = VDrive::new(device);
+            v.dos
+                .set_rom(roms::load_dos(&self.roms_dir, roms::DriveModel::Ii).ok());
+            m.set_vdrive(device, Some(v));
         }
         let v = m.vdrive_mut(device).unwrap();
         if let Some(st) = storage {

@@ -61,8 +61,14 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
   `badline c64 --disk game.d64 --autoload`; `--save-disk out.d64|out.g64` writes the
   disk with all changes to a new file (the original is never touched),
   `--write-protect` covers the notch. Swapping disks runs a timed light-barrier
-  sequence the DOS sees as a disk change. 47 of 48 runnable VICE `drive/` tests
-  pass; motor/head inertia, RPM wobble and SCP flux images are next.
+  sequence the DOS sees as a disk change. All 48 runnable VICE `drive/` tests
+  pass; motor ramps, head inertia, seeded RPM wobble and SCP flux images are in.
+- Virtual drive (`--vdrive`, or `--disk <directory>`): an IEC device without a drive
+  CPU, with a DOS on top of a D64/G64 image or a host directory – files (PRG/SEQ/USR,
+  REL records with side sectors), channel 15 commands (N/S/R/C/V/I, P, B-R/B-W/B-A/
+  B-F/B-P, U1/U2, M-R/M-W) and direct-access buffers. KERNAL LOAD/SAVE are trapped
+  (instant) unless `--no-traps`. Behaviour is checked against the true-drive 1541
+  running the original DOS (`tests/vdrive_vs_1541.rs`). No fast loaders (no M-E).
 - VICE testprogs runner (`badline testprogs`): exit-code and screenshot tests,
   checked against a baseline of known failures; x64sc oracle tooling for state
   diffs (`cargo xtask oracle`).
