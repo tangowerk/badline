@@ -443,8 +443,9 @@ impl C64 {
         self.bus.iec.set_drive(device, drive, t, c64);
     }
 
-    /// Insert (or with `None` eject) a disk into drive `device`. Returns false when no
-    /// drive is attached there.
+    /// Insert (or with `None` eject) a disk into drive `device` the way a hand does it:
+    /// a timed light-barrier sequence the DOS sees as a disk change (the new disk is
+    /// readable after ~0.1-0.4 s). Returns false when no drive is attached there.
     pub fn insert_disk(&mut self, device: u8, disk: Option<crate::media::Disk>) -> bool {
         self.sync_drives();
         match self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut() {
@@ -456,8 +457,30 @@ impl C64 {
         }
     }
 
+    /// Put a disk into drive `device` at once, as if it had been there at power-on
+    /// (no disk-change sequence). Returns false when no drive is attached there.
+    pub fn attach_disk(&mut self, device: u8, disk: Option<crate::media::Disk>) -> bool {
+        self.sync_drives();
+        match self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut() {
+            Some(d) => {
+                d.attach(disk);
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn drive(&self, device: u8) -> Option<&Drive> {
         self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref()
+    }
+
+    /// The disk in drive `device` with all writes so far applied (for saving it).
+    pub fn disk_mut(&mut self, device: u8) -> Option<&mut crate::media::Disk> {
+        self.sync_drives();
+        self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize]
+            .as_deref_mut()?
+            .mech
+            .disk()
     }
 
     /// Catch the drives up to the current cycle (done automatically at `$DD00`

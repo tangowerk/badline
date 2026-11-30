@@ -7,7 +7,7 @@ A cycle-exact, modern C64 emulator written in Rust.
 > BASIC `READY.` headless, passes Wolfgang Lorenz's complete test suite and most of
 > the in-scope VICE testprogs. The SID's digital part is in (oscillators, noise,
 > envelopes, WAV output); its filter and combined waveforms are still to come. The
-> 1541 drive reads D64/G64 images (LOAD from disk works; writing comes next), and
+> 1541 drive reads and writes disks (LOAD, SAVE, FORMAT; save to a new D64/G64), and
 > there is no graphical frontend.
 
 ## Goals
@@ -55,10 +55,14 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
   2 KiB RAM, DOS ROM, both 6522 VIAs (timers, PB7 output, handshakes), IEC bus with
   the ATN acknowledge logic; the drive is caught up lazily at `$DD00` accesses. The
   disk read electronics are modelled on the 16 MHz crystal (bit-cell timing, SYNC,
-  byte ready → SO/CA1), with stepper, half tracks and density zones. D64 (incl.
-  error bytes) is converted to GCR on insert, G64 is read as is:
-  `badline c64 --disk game.d64 --autoload`. 44 of 48 runnable VICE `drive/` tests
-  pass; the disk write path and motor/head inertia are next.
+  byte ready → SO/CA1), with stepper, half tracks and density zones. Tracks are
+  flux-transition lists, so writes replace exactly the arc the head passed over.
+  D64 (incl. error bytes) and G64 are converted on insert:
+  `badline c64 --disk game.d64 --autoload`; `--save-disk out.d64|out.g64` writes the
+  disk with all changes to a new file (the original is never touched),
+  `--write-protect` covers the notch. Swapping disks runs a timed light-barrier
+  sequence the DOS sees as a disk change. 47 of 48 runnable VICE `drive/` tests
+  pass; motor/head inertia, RPM wobble and SCP flux images are next.
 - VICE testprogs runner (`badline testprogs`): exit-code and screenshot tests,
   checked against a baseline of known failures; x64sc oracle tooling for state
   diffs (`cargo xtask oracle`).

@@ -198,13 +198,13 @@ impl Drive {
     #[inline]
     fn update_disk(&mut self) {
         let via2 = &mut self.bus.via2;
-        let pa = self.mech.tick(via2.pb_out(), via2.cb2_out());
+        let pa = self.mech.tick(via2.pb_out(), via2.cb2_out(), via2.pa_out());
         via2.pa_in = pa;
         let mut pb = 0xFF;
         if self.mech.sync {
             pb &= !0x80;
         }
-        if self.mech.disk.as_ref().is_some_and(|d| d.write_protect) {
+        if self.mech.wps_low() {
             pb &= !0x10;
         }
         via2.pb_in = pb;
@@ -213,9 +213,15 @@ impl Drive {
         self.cpu.so = ready && via2.ca2_out();
     }
 
-    /// Insert (or eject with `None`) a disk.
-    pub fn insert(&mut self, disk: Option<Disk>) {
-        self.mech.insert(disk);
+    /// Insert (or eject with `None`) a disk with the timed light-barrier sequence;
+    /// returns the previous one with all writes.
+    pub fn insert(&mut self, disk: Option<Disk>) -> Option<Disk> {
+        self.mech.insert(disk)
+    }
+
+    /// Put a disk in at once (as if inserted before power-on); returns the previous one.
+    pub fn attach(&mut self, disk: Option<Disk>) -> Option<Disk> {
+        self.mech.attach(disk)
     }
 
     /// One drive cycle with the given IEC line state.

@@ -257,10 +257,20 @@ impl State {
         Ok(())
     }
 
-    fn insert_disk(&mut self, device: u8, path: &str, dos: Option<&str>) -> Result<String, String> {
-        let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-        let disk =
-            badline_core::media::Disk::from_image(&data).map_err(|e| format!("{path}: {e}"))?;
+    fn insert_disk(
+        &mut self,
+        device: u8,
+        path: &str,
+        dos: Option<&str>,
+        write_protect: bool,
+    ) -> Result<String, String> {
+        let mut disk = if path == "blank" {
+            badline_core::media::Disk::blank()
+        } else {
+            let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            badline_core::media::Disk::from_image(&data).map_err(|e| format!("{path}: {e}"))?
+        };
+        disk.write_protect = write_protect;
         self.attach_drive(device, dos)?;
         self.m.c64()?.insert_disk(device, Some(disk));
         Ok(format!("{path} inserted into drive {device}\n"))
@@ -485,7 +495,7 @@ impl State {
                 let lower = path.to_ascii_lowercase();
                 if lower.ends_with(".d64") || lower.ends_with(".g64") {
                     let device = a.get("device").map(num).transpose()?.unwrap_or(8) as u8;
-                    let mut out = self.insert_disk(device, &path, None)?;
+                    let mut out = self.insert_disk(device, &path, None, false)?;
                     if flag("run") {
                         self.m.c64()?.autoload(device, MAX_RUN_CYCLES)?;
                         out.push_str("loaded with LOAD\"*\",8,1 and typed RUN\n");
@@ -694,12 +704,22 @@ impl State {
                     out.push_str(&format!("drive {device} removed\n"));
                 } else if let Some(path) = a.get("path").and_then(Value::as_str) {
                     let dos = a.get("dos").and_then(Value::as_str);
-                    out.push_str(&self.insert_disk(device, path, dos)?);
+                    out.push_str(&self.insert_disk(device, path, dos, flag("write_protect"))?);
                 } else if flag("eject") {
                     self.m.c64()?.insert_disk(device, None);
                     out.push_str("disk ejected\n");
                 } else if let Some(dos) = a.get("dos").and_then(Value::as_str) {
                     self.attach_drive(device, Some(dos))?;
+                }
+                if let Some(path) = a.get("save").and_then(Value::as_str) {
+                    let path = std::path::Path::new(path);
+                    if path.exists() && !flag("overwrite") {
+                        return Err(format!(
+                            "{} exists – pick a new file or pass overwrite=true",
+                            path.display()
+                        ));
+                    }
+                    out.push_str(&util::save_disk(self.m.c64()?, device, path)?);
                 }
                 if flag("autoload") {
                     self.m.c64()?.autoload(device, MAX_RUN_CYCLES)?;
@@ -712,10 +732,10 @@ impl State {
                         None => out.push_str(&format!("drive {dev}: not attached\n")),
                         Some(d) => out.push_str(&format!(
                             "drive {dev}: {}, head track {}{}, motor {}, LED {}, PC ${:04X}\n",
-                            if d.mech.disk.is_some() {
-                                "disk inserted"
-                            } else {
-                                "no disk"
+                            match d.mech.disk.as_deref() {
+                                None => "no disk",
+                                Some(k) if k.write_protect => "disk inserted (write-protected)",
+                                Some(_) => "disk inserted",
                             },
                             d.mech.half_track / 2 + 1,
                             if d.mech.half_track % 2 == 1 { ".5" } else { "" },
@@ -946,8 +966,8 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"address":addr,"hex":{"type":"string"}},"required":["address","hex"]}},
         {"name":"read_memory","description":"Hex dump of memory (VICE monitor style), up to 4096 bytes. view: 'cpu' (default, current banking incl. ROM/I/O), 'ram' (C64: underlying RAM), 'drive8'/'drive9' (1541 CPU view: RAM, VIAs, DOS ROM).",
          "inputSchema":{"type":"object","properties":{"address":addr,"length":{"type":["string","integer"]},"view":{"type":"string","enum":["cpu","ram","drive8","drive9"]}},"required":["address"]}},
-        {"name":"disk","description":"C64 1541 true-drive emulation (devices 8/9). path = insert a .d64/.g64 (attaches a drive and boots its DOS if needed); eject=true removes the disk; remove_drive=true unplugs the drive; dos 'ii' (1541-II, default) or 'original' attaches with that ROM; autoload=true types LOAD\"*\",<device>,1, waits for it and types RUN. Always returns the drive state (disk, head track, motor, LED, drive PC).",
-         "inputSchema":{"type":"object","properties":{"device":{"type":"integer","enum":[8,9]},"path":{"type":"string"},"eject":{"type":"boolean"},"remove_drive":{"type":"boolean"},"dos":{"type":"string","enum":["ii","original"]},"autoload":{"type":"boolean"}}}},
+        {"name":"disk","description":"C64 1541 true-drive emulation (devices 8/9). path = insert a .d64/.g64 (attaches a drive and boots its DOS if needed; path \"blank\" = unformatted disk; write_protect=true covers the notch); save = write the disk incl. everything the drive wrote to a new file (.d64 if every sector decodes cleanly, else use .g64; existing files only with overwrite=true); eject=true removes the disk; remove_drive=true unplugs the drive; dos 'ii' (1541-II, default) or 'original' attaches with that ROM; autoload=true types LOAD\"*\",<device>,1, waits for it and types RUN. Always returns the drive state (disk, head track, motor, LED, drive PC).",
+         "inputSchema":{"type":"object","properties":{"device":{"type":"integer","enum":[8,9]},"path":{"type":"string"},"eject":{"type":"boolean"},"remove_drive":{"type":"boolean"},"dos":{"type":"string","enum":["ii","original"]},"autoload":{"type":"boolean"},"write_protect":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"}}}},
         {"name":"get_registers","description":"CPU registers, flags and cycle counter.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"set_registers","description":"Set CPU registers (a,x,y,s,p,pc) and input lines (irq,nmi,rdy booleans; irq/nmi true = asserted). Setting pc puts the CPU at an instruction boundary.",

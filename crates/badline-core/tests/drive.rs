@@ -110,3 +110,123 @@ fn load_and_run_program() {
     m.run_cycles(500_000);
     assert!(m.screen_contains("LOADED OK"));
 }
+
+/// Run until `n` lines contain `READY.` (a command finished), up to `secs` seconds.
+fn wait_ready(m: &mut C64, n: usize, secs: u32) -> bool {
+    for _ in 0..secs {
+        m.run_cycles(1_000_000);
+        if m.screen_text()
+            .iter()
+            .filter(|l| l.contains("READY."))
+            .count()
+            >= n
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn format_save_and_write_back() {
+    let Some(mut m) = c64_with_drive() else {
+        return;
+    };
+    assert!(m.insert_disk(8, Some(Disk::blank())));
+    assert!(m.type_text_buffered(
+        "10 PRINT\"WRITTEN BY BADLINE\"\nOPEN1,8,15,\"N:BADLINE,BL\":CLOSE1\n",
+        2_000_000
+    ));
+    assert!(wait_ready(&mut m, 2, 120), "{:#?}", m.screen_text());
+    assert!(m.type_text_buffered("SAVE\"WRITTEN\",8\n", 2_000_000));
+    assert!(wait_ready(&mut m, 3, 40), "{:#?}", m.screen_text());
+    let screen = m.screen_text().join("\n");
+    eprintln!("{} cycles\n{screen}", m.cpu.cycles);
+    assert!(!screen.contains("ERROR"));
+    m.run_cycles(3_000_000); // let the drive finish and stop the motor
+
+    let disk = m.disk_mut(8).unwrap();
+    assert!(disk.dirty);
+    let d64 = disk
+        .to_image("d64")
+        .expect("formatted disk decodes cleanly");
+    let g64 = disk.to_image("g64").unwrap();
+    let bam = d64::offset(18, 0);
+    assert_eq!(&d64[bam + 0xA2..bam + 0xA4], b"BL");
+    assert_eq!(
+        Disk::from_image(&g64).unwrap().to_image("d64").unwrap(),
+        d64,
+        "G64 round trip"
+    );
+
+    // Fresh machine, the saved image: LOAD and RUN.
+    let Some(mut m) = c64_with_drive() else {
+        return;
+    };
+    assert!(m.insert_disk(8, Some(Disk::from_image(&d64).unwrap())));
+    assert!(m.type_text_buffered("LOAD\"WRITTEN\",8\n", 2_000_000));
+    assert!(wait_ready(&mut m, 2, 40), "{:#?}", m.screen_text());
+    assert!(m.type_text_buffered("RUN\n", 2_000_000));
+    m.run_cycles(500_000);
+    assert!(
+        m.screen_contains("WRITTEN BY BADLINE"),
+        "{:#?}",
+        m.screen_text()
+    );
+}
+
+/// Swapping disks runs the light-barrier sequence: the DOS sees the write-protect
+/// sense change (its WPS change flag at $1C goes to 1) and the new disk is read.
+#[test]
+fn disk_change_is_seen_by_dos() {
+    let Some(mut m) = c64_with_drive() else {
+        return;
+    };
+    let first = d64::build("FIRST DISK", b"S1", &[("FIRST", &[0x01, 0x08, 0, 0])]).unwrap();
+    assert!(m.attach_disk(8, Some(Disk::from_image(&first).unwrap())));
+    assert!(m.type_text_buffered("LOAD\"$\",8\n", 2_000_000));
+    assert!(wait_ready(&mut m, 2, 40), "{:#?}", m.screen_text());
+    let wps_flag = |m: &mut C64| {
+        m.sync_drives();
+        m.drive(8).unwrap().bus.peek(0x1C)
+    };
+    // Reading the disk cleared the flag (the DOS starts with it set); a swap sets it.
+    let img = d64::build("SECOND DISK", b"S2", &[("SECOND", &[0x01, 0x08, 0, 0])]).unwrap();
+    assert_eq!(wps_flag(&mut m), 0);
+    assert!(m.insert_disk(8, Some(Disk::from_image(&img).unwrap())));
+    let mut seen = false;
+    for _ in 0..50 {
+        m.run_cycles(10_000);
+        seen |= wps_flag(&mut m) != 0;
+    }
+    assert!(seen, "DOS did not flag the disk change");
+    assert!(m.type_text_buffered("LOAD\"$\",8\n", 2_000_000));
+    assert!(wait_ready(&mut m, 3, 40), "{:#?}", m.screen_text());
+    assert!(m.type_text_buffered("LIST\n", 2_000_000));
+    m.run_cycles(500_000);
+    assert!(m.screen_contains("SECOND DISK"), "{:#?}", m.screen_text());
+    assert!(m.screen_contains("\"SECOND\""), "{:#?}", m.screen_text());
+}
+
+/// A write-protected disk refuses SAVE with 26, WRITE PROTECT ON.
+#[test]
+fn write_protect_blocks_save() {
+    let Some(mut m) = c64_with_drive() else {
+        return;
+    };
+    let img = d64::build("PROTECTED", b"WP", &[]).unwrap();
+    let mut disk = Disk::from_image(&img).unwrap();
+    disk.write_protect = true;
+    assert!(m.attach_disk(8, Some(disk)));
+    assert!(m.type_text_buffered(
+        "10 OPEN1,8,15:INPUT#1,A,B$:CLOSE1:PRINTA;B$\nSAVE\"X\",8\nRUN\n",
+        2_000_000
+    ));
+    assert!(wait_ready(&mut m, 3, 40), "{:#?}", m.screen_text());
+    assert!(
+        m.screen_contains("26 WRITE PROTECT ON"),
+        "{:#?}",
+        m.screen_text()
+    );
+    assert!(!m.disk_mut(8).unwrap().dirty);
+}
