@@ -356,6 +356,12 @@ impl Mechanics {
         )
     }
 
+    /// Whether the disk holds changes not yet saved (also while a write is still
+    /// buffered) – cheap, no flush.
+    pub fn modified(&self) -> bool {
+        self.writing || self.disk.as_ref().is_some_and(|d| d.dirty)
+    }
+
     /// Whether a disk change sequence is running.
     pub fn changing(&self) -> bool {
         self.change != Change::Idle

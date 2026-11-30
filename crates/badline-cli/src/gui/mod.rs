@@ -1,127 +1,326 @@
-//! Desktop frontend (feature `gui`): winit window, wgpu presentation, cpal audio.
+//! Desktop frontend (feature `gui`): winit window, wgpu presentation, egui overlay,
+//! cpal audio, gilrs gamepads, TOML config.
 //!
 //! Threads: the emulation thread ([`emu`]) runs the C64 at PAL speed and publishes
-//! frames; the main thread runs the winit event loop, renders per VSync and forwards
-//! input. 50 Hz frames on other refresh rates are blended by time ([`pacing`]).
+//! frames and a status snapshot; the main thread runs the winit event loop, renders
+//! per VSync (picture + egui) and forwards input. 50 Hz frames on other refresh rates
+//! are blended by time ([`pacing`]).
 
+pub mod config;
 pub mod emu;
 pub mod keymap;
 pub mod pacing;
+pub mod pads;
 pub mod sound;
+pub mod ui;
 pub mod video;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use egui_winit::winit;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::roms;
 use crate::screenshot::Crop;
+use config::Config;
 use emu::{Cmd, Shared};
+use keymap::Keyboard;
+use ui::{Action, RomAction, RomDialog, Ui, View};
 
 /// Display time behind the newest frame: one PAL frame, so there is a newer frame to
 /// blend towards.
 const BLEND_DELAY: Duration = Duration::from_micros(19_950);
+/// How long a notice stays in the status line.
+const MESSAGE_TIME: Duration = Duration::from_secs(8);
 
+/// Command-line options; given ones override the config for this session only.
 pub struct Options {
     pub file: Option<PathBuf>,
     pub roms: Option<PathBuf>,
-    pub crop: Crop,
-    pub blend: bool,
+    pub crop: Option<String>,
+    pub no_blend: bool,
     pub integer_scale: bool,
 }
 
 /// Open the window and run until it is closed.
 pub fn run(opts: Options) -> Result<(), String> {
-    let dir = roms::resolve_dir(opts.roms.as_deref());
-    let c64_roms = roms::load(&dir).map_err(|e| {
-        format!(
-            "{e}\nROMs not found in {} – `badline roms fetch` downloads them",
-            dir.display()
-        )
-    })?;
-    let dos = roms::load_dos(&dir, roms::DriveModel::Ii).ok();
-    if dos.is_none() {
-        eprintln!(
-            "no 1541 DOS ROM in {} – running without a drive",
-            dir.display()
-        );
+    let cfg_path = Config::path();
+    let (file_cfg, cfg_err) = Config::load(&cfg_path);
+    if let Some(e) = &cfg_err {
+        eprintln!("{e}");
+    }
+    let mut cfg = file_cfg.clone();
+    if let Some(c) = &opts.crop {
+        Crop::by_name(c)?;
+        cfg.video.crop = c.clone();
+    }
+    if opts.no_blend {
+        cfg.video.blend = false;
+    }
+    if opts.integer_scale {
+        cfg.video.integer_scale = true;
     }
     let shared = Arc::new(Shared::new());
-    let (tx, emu) = emu::spawn(c64_roms, dos, Arc::clone(&shared), opts.file.clone());
+    if let Some(e) = cfg_err {
+        shared.notice(e);
+    }
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    let egui_ctx = egui::Context::default();
+    ui::setup(&egui_ctx);
     let mut app = App {
+        ui: Ui::new(&cfg),
+        session: session_overrides(&opts),
+        file_cfg,
+        cfg,
+        cfg_path,
         opts,
         shared,
-        tx: tx.clone(),
+        tx: None,
+        emu: None,
+        rom_dialog: None,
+        rom_fetch: None,
         renderer: None,
-        held: Vec::new(),
+        egui_ctx,
+        egui: None,
+        keyboard: Keyboard::default(),
         mods: ModifiersState::empty(),
+        pads: pads::Pads::new(),
+        pad_names: Vec::new(),
+        joy: [0; 2],
         warp: false,
         presents: 0,
+        fps: 0.0,
         stat_t: Instant::now(),
         error: None,
+        exit: false,
     };
+    if let Some(e) = &app.pads.error {
+        eprintln!("{e}");
+    }
+    app.pad_names = app.pads.names();
+    app.apply_config();
+    app.start_or_ask_roms();
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
-    let _ = tx.send(Cmd::Quit);
-    let _ = emu.join();
+    app.shutdown();
     result?;
     app.error.map_or(Ok(()), Err)
 }
 
+/// Fields the command line overrode (kept out of the saved config unless changed).
+#[derive(Default)]
+struct Overrides {
+    crop: Option<String>,
+    blend: Option<bool>,
+    integer: Option<bool>,
+}
+
+fn session_overrides(o: &Options) -> Overrides {
+    Overrides {
+        crop: o.crop.clone(),
+        blend: o.no_blend.then_some(false),
+        integer: o.integer_scale.then_some(true),
+    }
+}
+
 struct App {
     opts: Options,
+    cfg: Config,
+    /// The config as loaded (for session-only overrides).
+    file_cfg: Config,
+    session: Overrides,
+    cfg_path: PathBuf,
     shared: Arc<Shared>,
-    tx: Sender<Cmd>,
+    tx: Option<Sender<Cmd>>,
+    emu: Option<std::thread::JoinHandle<()>>,
+    rom_dialog: Option<RomDialog>,
+    rom_fetch: Option<Receiver<Result<String, String>>>,
     renderer: Option<video::Renderer>,
-    /// PC keys currently held (mapped to the C64 matrix on every change).
-    held: Vec<KeyCode>,
+    egui_ctx: egui::Context,
+    egui: Option<egui_winit::State>,
+    ui: Ui,
+    keyboard: Keyboard,
     mods: ModifiersState,
+    pads: pads::Pads,
+    pad_names: Vec<String>,
+    joy: [u8; 2],
     warp: bool,
     presents: u32,
+    fps: f32,
     stat_t: Instant,
     error: Option<String>,
+    exit: bool,
 }
 
 impl App {
-    fn send_keys(&self) {
-        let (matrix, restore) = keymap::matrix_for(self.held.iter().copied());
-        let _ = self.tx.send(Cmd::Keys(matrix, restore));
+    fn send(&self, cmd: Cmd) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(cmd);
+        }
     }
 
-    /// Hotkeys (F9-F12 are never passed to the C64).
+    fn rom_dir(&self) -> PathBuf {
+        match (&self.opts.roms, &self.cfg.roms) {
+            (Some(p), _) => p.clone(),
+            (None, Some(p)) => p.clone(),
+            (None, None) => roms::resolve_dir(None),
+        }
+    }
+
+    /// Start the emulation if the ROMs load, else show the ROM dialog.
+    fn start_or_ask_roms(&mut self) {
+        let dir = self.rom_dir();
+        match roms::load(&dir) {
+            Ok(c64_roms) => {
+                let dos = roms::load_dos(&dir, roms::DriveModel::Ii).ok();
+                if dos.is_none() {
+                    self.shared.notice(format!(
+                        "no 1541 DOS ROM in {} – only virtual drives",
+                        dir.display()
+                    ));
+                }
+                let mut modes = [self.cfg.drives.drive8, self.cfg.drives.drive9];
+                if dos.is_none() {
+                    for m in &mut modes {
+                        if *m == config::DriveMode::True1541 {
+                            *m = config::DriveMode::Virtual;
+                        }
+                    }
+                }
+                let setup = emu::Setup {
+                    roms: c64_roms,
+                    dos,
+                    modes,
+                    traps: self.cfg.drives.traps,
+                    volume: ui::volume(&self.cfg),
+                };
+                let (tx, handle) =
+                    emu::spawn(setup, Arc::clone(&self.shared), self.opts.file.take());
+                self.tx = Some(tx);
+                self.emu = Some(handle);
+                self.rom_dialog = None;
+                self.send_joy(true);
+            }
+            Err(e) => {
+                self.rom_dialog = Some(RomDialog::new(dir, e));
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.send(Cmd::Quit);
+        if let Some(h) = self.emu.take() {
+            let _ = h.join();
+        }
+        self.save_config();
+    }
+
+    fn save_config(&mut self) {
+        let mut c = self.cfg.clone();
+        // Command-line values stay session-only unless changed in the UI.
+        if self.session.crop.as_ref() == Some(&c.video.crop) {
+            c.video.crop = self.file_cfg.video.crop.clone();
+        }
+        if self.session.blend == Some(c.video.blend) {
+            c.video.blend = self.file_cfg.video.blend;
+        }
+        if self.session.integer == Some(c.video.integer_scale) {
+            c.video.integer_scale = self.file_cfg.video.integer_scale;
+        }
+        if let Err(e) = c.save(&self.cfg_path) {
+            self.shared.notice(format!("config: {e}"));
+        }
+    }
+
+    /// Push config values into the renderer and keyboard.
+    fn apply_config(&mut self) {
+        if let Some(r) = &mut self.renderer {
+            r.crop = Crop::by_name(&self.cfg.video.crop).unwrap_or(r.crop);
+            r.integer = self.cfg.video.integer_scale;
+        }
+        self.keyboard.mode = self.cfg.input.keyboard;
+        self.keyboard.numpad_joy = self.cfg.input.numpad_joystick;
+        self.keyboard.numpad_port = pads::port_of_pad(0, self.cfg.input.swap_ports);
+        self.keyboard.clear();
+        self.send_keys();
+    }
+
+    fn send_keys(&mut self) {
+        let s = self.keyboard.state();
+        self.send(Cmd::Keys(s.matrix, s.restore));
+        self.send_joy(false);
+    }
+
+    /// Joystick bits from the pads and the keyboard (numpad / Keyrah ports).
+    fn send_joy(&mut self, force: bool) {
+        let mut joy = self.keyboard.state().joy;
+        for n in 0..self.pad_names.len().min(2) {
+            joy[pads::port_of_pad(n, self.cfg.input.swap_ports)] |= self.pads.bits(n);
+        }
+        if force || joy != self.joy {
+            self.joy = joy;
+            self.send(Cmd::Joy(joy));
+        }
+    }
+
+    fn status(&self) -> emu::Status {
+        self.shared.status.lock().unwrap().clone()
+    }
+
+    fn toggle_overlay(&mut self) {
+        if self.rom_dialog.is_some() {
+            return;
+        }
+        if self.ui.open && self.ui.prompting() {
+            return;
+        }
+        self.ui.toggle();
+        // Keys held while the overlay opens would stick on the C64.
+        self.keyboard.clear();
+        self.send_keys();
+    }
+
+    /// Hotkeys (F9-F12 are never passed to the C64). Returns whether handled.
     fn hotkey(&mut self, code: KeyCode) -> bool {
         match code {
+            KeyCode::F9 => {
+                self.cfg.input.swap_ports = !self.cfg.input.swap_ports;
+                self.apply_config();
+                self.save_config();
+                let p = pads::port_of_pad(0, self.cfg.input.swap_ports) + 1;
+                self.shared.notice(format!("pad 1 → port {p}"));
+            }
             KeyCode::F10 => {
                 self.warp = !self.warp;
-                let _ = self.tx.send(Cmd::Warp(self.warp));
+                self.send(Cmd::Warp(self.warp));
             }
-            KeyCode::F11 => {
-                if let Some(r) = &self.renderer {
-                    let full = r.window.fullscreen().is_none();
-                    r.window
-                        .set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
-                }
-            }
+            KeyCode::F11 => self.fullscreen(),
             KeyCode::F12 if self.mods.control_key() => {
-                let _ = self.tx.send(if self.mods.shift_key() {
+                self.send(if self.mods.shift_key() {
                     Cmd::HardReset
                 } else {
                     Cmd::Reset
                 });
             }
-            KeyCode::F9 | KeyCode::F12 => {} // port swap / overlay: P2a S2
+            KeyCode::F12 => self.toggle_overlay(),
             _ => return false,
         }
         true
+    }
+
+    fn fullscreen(&self) {
+        if let Some(r) = &self.renderer {
+            let full = r.window.fullscreen().is_none();
+            r.window
+                .set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
+        }
     }
 
     fn key(&mut self, ev: &KeyEvent) {
@@ -138,55 +337,190 @@ impl App {
             }
             return;
         }
+        if self.ui.open || self.rom_dialog.is_some() {
+            if down && code == KeyCode::Escape && self.ui.open && !self.ui.prompting() {
+                self.toggle_overlay();
+            }
+            return;
+        }
         // The C64 KERNAL repeats keys itself: ignore host auto-repeat.
         if ev.repeat {
             return;
         }
-        let before = self.held.len();
-        self.held.retain(|&c| c != code);
-        if down {
-            self.held.push(code);
-        }
-        if down || self.held.len() != before {
+        let changed = if down {
+            let ch = match &ev.logical_key {
+                Key::Character(s) => s.chars().next(),
+                Key::Dead(c) => *c,
+                _ => None,
+            };
+            self.keyboard.press(code, ch)
+        } else {
+            self.keyboard.release(code)
+        };
+        if changed {
             self.send_keys();
         }
     }
 
-    fn redraw(&mut self) {
-        let Some(r) = &mut self.renderer else {
+    fn handle_actions(&mut self, event_loop: &ActiveEventLoop, actions: Vec<Action>) {
+        for a in actions {
+            match a {
+                Action::Emu(Cmd::Warp(on)) => {
+                    self.warp = on;
+                    self.send(Cmd::Warp(on));
+                }
+                Action::Emu(c) => self.send(c),
+                Action::Fullscreen => self.fullscreen(),
+                Action::SwapPorts => {
+                    self.hotkey(KeyCode::F9);
+                }
+                Action::Config => {
+                    self.apply_config();
+                    self.save_config();
+                }
+                Action::Quit => {
+                    self.exit = true;
+                    event_loop.exit();
+                }
+            }
+        }
+    }
+
+    fn rom_action(&mut self, event_loop: &ActiveEventLoop, act: RomAction) {
+        match act {
+            RomAction::Quit => event_loop.exit(),
+            RomAction::Download => {
+                let dir = self.rom_dir();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(roms::fetch(&dir));
+                });
+                self.rom_fetch = Some(rx);
+                if let Some(d) = &mut self.rom_dialog {
+                    d.busy = true;
+                }
+            }
+            RomAction::UseDir(dir) => {
+                if let Err(e) = roms::load(&dir) {
+                    if let Some(d) = &mut self.rom_dialog {
+                        d.error = format!("{}: {e}", dir.display());
+                    }
+                    return;
+                }
+                self.cfg.roms = Some(dir);
+                self.opts.roms = None;
+                self.save_config();
+                self.start_or_ask_roms();
+            }
+        }
+    }
+
+    fn poll_rom_fetch(&mut self) {
+        let Some(rx) = &self.rom_fetch else {
             return;
         };
+        let Ok(r) = rx.try_recv() else {
+            return;
+        };
+        self.rom_fetch = None;
+        match r {
+            Ok(_) => self.start_or_ask_roms(),
+            Err(e) => {
+                if let Some(d) = &mut self.rom_dialog {
+                    d.busy = false;
+                    d.error = format!("download failed: {e}");
+                }
+            }
+        }
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pads.poll() {
+            self.pad_names = self.pads.names();
+        }
+        if self.tx.is_some() {
+            self.send_joy(false);
+        }
+        self.poll_rom_fetch();
+        let (Some(r), Some(state)) = (&mut self.renderer, &mut self.egui) else {
+            return;
+        };
+        let status = self.shared.status.lock().unwrap().clone();
+        let message = self
+            .shared
+            .message
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(t, _)| t.elapsed() < MESSAGE_TIME)
+            .map(|(_, m)| m.clone());
+        let warp = self.shared.warp.load(Ordering::Relaxed);
+        let speed = self.shared.speed.load(Ordering::Relaxed) as f32 / 10.0;
+        let view = View {
+            status: &status,
+            speed,
+            fps: self.fps,
+            warp,
+            pads: &self.pad_names,
+            message: message.as_deref(),
+            fullscreen: r.window.fullscreen().is_some(),
+        };
+        let raw = state.take_egui_input(&r.window);
+        let mut actions = Vec::new();
+        let mut rom_act = None;
+        // egui may run the closure more than once per frame (multi-pass layout):
+        // collect the actions of every pass.
+        let out = self.egui_ctx.run_ui(raw, |ui| {
+            let ctx = ui.ctx().clone();
+            match &mut self.rom_dialog {
+                Some(d) => {
+                    if let Some(a) = d.show(&ctx) {
+                        rom_act = Some(a);
+                    }
+                }
+                None => actions.extend(self.ui.show(&ctx, &mut self.cfg, &view)),
+            }
+        });
+        state.handle_platform_output(&r.window, out.platform_output);
+        let paint = video::UiPaint {
+            prims: self.egui_ctx.tessellate(out.shapes, out.pixels_per_point),
+            delta: out.textures_delta,
+            pixels_per_point: out.pixels_per_point,
+        };
+
         let frames: Vec<Arc<emu::Frame>> =
             self.shared.frames.lock().unwrap().iter().cloned().collect();
-        if frames.is_empty() {
-            return;
-        }
-        let warp = self.shared.warp.load(Ordering::Relaxed);
-        let (a, b, w) = if self.opts.blend && !warp {
+        let pick = if frames.is_empty() {
+            None
+        } else if self.cfg.video.blend && !warp {
             let times: Vec<Duration> = frames.iter().map(|f| f.at).collect();
             let t = self.shared.epoch.elapsed().saturating_sub(BLEND_DELAY);
-            pacing::blend_pair(&times, t).unwrap_or((0, 0, 0.0))
+            Some(pacing::blend_pair(&times, t).unwrap_or((0, 0, 0.0)))
         } else {
-            (frames.len() - 1, frames.len() - 1, 0.0)
+            Some((frames.len() - 1, frames.len() - 1, 0.0))
         };
-        if r.render(&frames[a], &frames[b], w) {
+        let shown = pick.map(|(a, b, w)| (&*frames[a], &*frames[b], w));
+        if r.render(shown, paint) {
             self.presents += 1;
         }
         let dt = self.stat_t.elapsed();
         if dt >= Duration::from_millis(500) {
-            let fps = self.presents as f64 / dt.as_secs_f64();
-            let speed = self.shared.speed.load(Ordering::Relaxed) as f64 / 10.0;
-            let mut title = format!("badline – {speed:.0} % – {fps:.0} fps");
+            self.fps = self.presents as f32 / dt.as_secs_f32();
+            let mut title = "badline".to_string();
             if warp {
                 title.push_str(" – warp");
             }
-            if let Some(m) = self.shared.message.lock().unwrap().as_deref() {
+            if let Some(m) = &message {
                 title.push_str(" – ");
                 title.push_str(m);
             }
             r.window.set_title(&title);
             (self.presents, self.stat_t) = (0, Instant::now());
         }
+        if let Some(a) = rom_act {
+            self.rom_action(event_loop, a);
+        }
+        self.handle_actions(event_loop, actions);
     }
 }
 
@@ -195,7 +529,8 @@ impl ApplicationHandler for App {
         if self.renderer.is_some() {
             return;
         }
-        let crop = self.opts.crop;
+        let crop = Crop::by_name(&self.cfg.video.crop)
+            .unwrap_or_else(|_| Crop::by_name("visible").unwrap());
         let size = winit::dpi::LogicalSize::new(
             (crop.w as f64 * video::PAL_ASPECT * 2.0).round(),
             crop.h as f64 * 2.0,
@@ -211,11 +546,19 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        match pollster::block_on(video::Renderer::new(window, crop)) {
-            Ok(mut r) => {
-                r.integer = self.opts.integer_scale;
+        match pollster::block_on(video::Renderer::new(Arc::clone(&window), crop)) {
+            Ok(r) => {
+                self.egui = Some(egui_winit::State::new(
+                    self.egui_ctx.clone(),
+                    egui::ViewportId::ROOT,
+                    &window,
+                    Some(window.scale_factor() as f32),
+                    None,
+                    Some(r.max_texture_side()),
+                ));
                 r.window.request_redraw();
                 self.renderer = Some(r);
+                self.apply_config();
             }
             Err(e) => {
                 self.error = Some(format!("graphics: {e}"));
@@ -225,23 +568,44 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // egui sees the mouse always, the keyboard only while it shows something
+        // to type into.
+        let ui_keys = self.ui.open || self.rom_dialog.is_some();
+        if let (Some(state), Some(r)) = (&mut self.egui, &self.renderer)
+            && (ui_keys || !matches!(event, WindowEvent::KeyboardInput { .. }))
+        {
+            let _ = state.on_window_event(&r.window, &event);
+        }
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                if self.tx.is_some() && !self.exit {
+                    let st = self.status();
+                    self.ui.request_quit(&st);
+                    if !self.ui.prompting() {
+                        event_loop.exit();
+                    }
+                } else {
+                    event_loop.exit();
+                }
+            }
             WindowEvent::Resized(s) => {
                 if let Some(r) = &mut self.renderer {
                     r.resize(s.width, s.height);
                 }
             }
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } => self.key(&event),
             WindowEvent::Focused(false) => {
                 // Keys released while unfocused never arrive: let go of everything.
-                self.held.clear();
+                self.keyboard.clear();
                 self.send_keys();
             }
-            WindowEvent::DroppedFile(path) => {
-                let _ = self.tx.send(Cmd::Open(path));
+            WindowEvent::DroppedFile(path) if self.tx.is_some() => {
+                self.cfg.add_recent(&path);
+                self.save_config();
+                let st = self.status();
+                self.ui.request_open(&st, path);
             }
             _ => {}
         }

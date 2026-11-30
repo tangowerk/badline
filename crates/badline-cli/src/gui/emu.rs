@@ -1,5 +1,6 @@
 //! Emulation thread: owns the C64 and the audio stream, runs at PAL speed on the wall
-//! clock (or unthrottled in warp), publishes finished frames for the render thread.
+//! clock (or unthrottled in warp), publishes finished frames and a status snapshot
+//! for the render thread, and handles media (drives, images, write-back).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -14,9 +15,13 @@ use badline_core::c64::kernal::ascii_to_petscii;
 use badline_core::c64::roms::Roms;
 use badline_core::c64::vic::{FB_HEIGHT, FB_WIDTH};
 use badline_core::drive::DosRom;
+use badline_core::media::Disk;
+use badline_core::vdrive::{Storage, VDrive};
 
+use super::config::DriveMode;
 use super::pacing::RateControl;
 use super::sound::Audio;
+use crate::util;
 
 /// Audio latency target (KC: ~20 ms).
 pub const AUDIO_LATENCY: Duration = Duration::from_millis(20);
@@ -28,6 +33,12 @@ const MAX_LAG: Duration = Duration::from_millis(100);
 const WARP_FRAME_INTERVAL: Duration = Duration::from_millis(15);
 /// Frames kept for the render thread (blending needs two around the display time).
 const KEEP_FRAMES: usize = 4;
+/// Status snapshot interval (drive LED brightness is averaged over it).
+const STATUS_INTERVAL: Duration = Duration::from_millis(40);
+/// Give up a power-on autostart after this many cycles (~10 min PAL).
+const AUTOSTART_MAX_CYCLES: u64 = 600_000_000;
+/// Give up loading a file from the directory list after ~1 min.
+const LOAD_MAX_CYCLES: u64 = 60_000_000;
 
 /// A finished VIC-II frame (raw 504×312 color indices).
 pub struct Frame {
@@ -37,6 +48,72 @@ pub struct Frame {
     pub pixels: Box<[u8]>,
 }
 
+/// One directory entry for the drive page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirEntry {
+    pub blocks: u16,
+    /// Raw PETSCII name (for LOAD).
+    pub raw: Vec<u8>,
+    /// Display name.
+    pub name: String,
+    pub kind: String,
+}
+
+/// Directory of the medium in a drive.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listing {
+    pub title: String,
+    pub entries: Vec<DirEntry>,
+    pub free: Option<u16>,
+    /// Why there is no listing (no disk, not decodable …).
+    pub note: Option<String>,
+}
+
+/// Snapshot of one drive slot.
+#[derive(Clone, Debug, Default)]
+pub struct DriveStatus {
+    pub mode: DriveMode,
+    /// Image file or host folder.
+    pub media: Option<PathBuf>,
+    pub has_disk: bool,
+    /// Head position in half tracks (track = half / 2 + 1, .5 steps).
+    pub half_track: u8,
+    pub motor: bool,
+    pub rpm: f64,
+    /// LED brightness 0..=1 over the last status interval.
+    pub led: f32,
+    /// Unsaved changes on the disk.
+    pub modified: bool,
+    pub write_protect: bool,
+    /// Virtual drive: storage description and DOS status.
+    pub vdrive: Option<(String, String)>,
+    pub traps: bool,
+    /// Directory (refreshed on media change and on request).
+    pub listing: Option<Listing>,
+}
+
+impl DriveStatus {
+    pub fn track(&self) -> f32 {
+        self.half_track as f32 / 2.0 + 1.0
+    }
+}
+
+/// Snapshot of the emulation for the UI.
+#[derive(Clone, Debug, Default)]
+pub struct Status {
+    pub drives: [DriveStatus; 2],
+    pub dos_rom: bool,
+    pub has_audio: bool,
+    pub audio_rate: u32,
+    /// Current host rate after the drift nudge.
+    pub rate: u32,
+    pub fill: usize,
+    pub target: usize,
+    pub underruns: u64,
+    pub autostart: bool,
+    pub joy: [u8; 2],
+}
+
 /// State shared between the emulation and render threads.
 pub struct Shared {
     pub epoch: Instant,
@@ -44,8 +121,9 @@ pub struct Shared {
     pub warp: AtomicBool,
     /// Emulation speed in ‰ of PAL realtime (updated twice a second).
     pub speed: AtomicU32,
-    /// Last error or notice for the title bar.
-    pub message: Mutex<Option<String>>,
+    /// Last error or notice (status line / title bar).
+    pub message: Mutex<Option<(Instant, String)>>,
+    pub status: Mutex<Status>,
 }
 
 impl Shared {
@@ -56,12 +134,13 @@ impl Shared {
             warp: AtomicBool::new(false),
             speed: AtomicU32::new(0),
             message: Mutex::new(None),
+            status: Mutex::new(Status::default()),
         }
     }
 
-    fn notice(&self, msg: String) {
+    pub fn notice(&self, msg: String) {
         eprintln!("{msg}");
-        *self.message.lock().unwrap() = Some(msg);
+        *self.message.lock().unwrap() = Some((Instant::now(), msg));
     }
 }
 
@@ -71,23 +150,58 @@ impl Default for Shared {
     }
 }
 
+#[derive(Clone, Debug)]
 pub enum Cmd {
     /// Keyboard matrix (`[col]` = row bits) and RESTORE.
     Keys([u8; 8], bool),
-    /// Autostart a file (hard reset, then load/run it).
+    /// Joystick bits for ports 1 and 2.
+    Joy([u8; 2]),
+    /// Autostart a file (hard reset, then load/run it). Disks in the drives stay.
     Open(PathBuf),
+    /// Put an image (or, for a virtual drive, a folder) into a drive, no reset.
+    Insert(u8, PathBuf),
+    Eject(u8),
+    /// Write the drive's disk back to its file (D64 only if clean, else G64 beside it).
+    Save(u8),
+    /// Forget the drive's changes (no prompt any more).
+    Discard(u8),
+    SetDrive(u8, DriveMode),
+    WriteProtect(u8, bool),
+    Traps(bool),
+    /// Re-read the directory of a drive.
+    List(u8),
+    /// `LOAD"<name>",<dev>,1` + RUN at the BASIC prompt.
+    LoadFile(u8, Vec<u8>),
+    /// Output volume 0..=1 (0 = mute).
+    Volume(f32),
     /// Reset button (RAM kept).
     Reset,
-    /// Power cycle.
+    /// Power cycle (disks stay in the drives).
     HardReset,
     Warp(bool),
     Quit,
 }
 
+/// Drive setup the emulation starts with.
+#[derive(Clone)]
+pub struct Setup {
+    pub roms: Roms,
+    pub dos: Option<DosRom>,
+    pub modes: [DriveMode; 2],
+    pub traps: bool,
+    pub volume: f32,
+}
+
+/// What sits in a drive slot, carried across power cycles.
+enum Media {
+    None,
+    Disk(Disk),
+    Storage(Storage),
+}
+
 pub struct Emu {
     c64: C64,
-    roms: Roms,
-    dos: Option<DosRom>,
+    setup: Setup,
     audio: Audio,
     rc: RateControl,
     rate: u32,
@@ -104,19 +218,24 @@ pub struct Emu {
     published_at: Duration,
     last_sample: f32,
     keys: ([u8; 8], bool),
+    joy: [u8; 2],
+    /// File behind each drive's medium (image or host folder).
+    media: [Option<PathBuf>; 2],
+    /// LED-on drive cycles and drive cycles at the last status snapshot.
+    led_mark: [(u64, u64); 2],
+    listings: [Option<Listing>; 2],
+    status_t: Instant,
 }
 
 impl Emu {
-    pub fn new(roms: Roms, dos: Option<DosRom>, shared: Arc<Shared>) -> Emu {
+    pub fn new(setup: Setup, shared: Arc<Shared>) -> Emu {
         let latency = latency_samples(super::sound::PREFERRED_RATE);
         let audio = Audio::open(latency);
         let rate = audio.rate;
         let target = latency_samples(rate);
-        let c64 = machine(&roms, &dos, rate);
         let mut emu = Emu {
-            c64,
-            roms,
-            dos,
+            c64: C64::new(setup.roms.clone()),
+            setup,
             rc: RateControl::new(rate, target),
             audio,
             rate,
@@ -131,7 +250,13 @@ impl Emu {
             published_at: Duration::ZERO,
             last_sample: 0.0,
             keys: ([0; 8], false),
+            joy: [0; 2],
+            media: [None, None],
+            led_mark: [(0, 0); 2],
+            listings: [None, None],
+            status_t: Instant::now(),
         };
+        emu.power_cycle();
         emu.rebase();
         emu
     }
@@ -139,6 +264,8 @@ impl Emu {
     /// Run until `Cmd::Quit` or the sender is gone.
     pub fn run(mut self, rx: Receiver<Cmd>) {
         self.run_loop(&rx);
+        // Host-folder writes still pending reach the disk.
+        self.apply_host_changes();
     }
 
     fn run_loop(&mut self, rx: &Receiver<Cmd>) {
@@ -175,6 +302,9 @@ impl Emu {
             }
             self.run_chunk(if self.warp { u64::MAX } else { CHUNK });
             self.step_autostart();
+            if self.status_t.elapsed() >= STATUS_INTERVAL {
+                self.publish_status();
+            }
             let dt = stat_t.elapsed();
             if dt >= Duration::from_millis(500) {
                 let cycles = self.c64.cpu.cycles - stat_cycles;
@@ -189,6 +319,7 @@ impl Emu {
                         self.audio.underruns()
                     );
                 }
+                self.apply_host_changes();
                 (stat_t, stat_cycles) = (Instant::now(), self.c64.cpu.cycles);
             }
         }
@@ -204,9 +335,15 @@ impl Emu {
         }
         self.c64.sync_drives();
         if !self.warp {
-            let samples = self.c64.take_audio();
+            let mut samples = self.c64.take_audio();
             if let Some(&s) = samples.last() {
                 self.last_sample = s;
+            }
+            if self.setup.volume != 1.0 {
+                for s in &mut samples {
+                    *s *= self.setup.volume;
+                }
+                self.last_sample *= self.setup.volume;
             }
             self.audio.push(&samples);
             if self.audio.has_device() {
@@ -253,6 +390,62 @@ impl Emu {
         }
     }
 
+    fn publish_status(&mut self) {
+        self.status_t = Instant::now();
+        let mut s = Status {
+            dos_rom: self.setup.dos.is_some(),
+            has_audio: self.audio.has_device(),
+            audio_rate: self.audio.rate,
+            rate: self.rate,
+            fill: self.audio.fill(),
+            target: self.rc.target as usize,
+            underruns: self.audio.underruns(),
+            autostart: self.autostart.is_some(),
+            joy: self.joy,
+            ..Status::default()
+        };
+        for i in 0..2 {
+            let dev = 8 + i as u8;
+            let d = &mut s.drives[i];
+            d.mode = self.setup.modes[i];
+            d.media = self.media[i].clone();
+            d.listing = self.listings[i].clone();
+            if let Some(drv) = self.c64.drive(dev) {
+                let (led, cyc) = (drv.led_cycles, drv.cpu.cycles);
+                let (led0, cyc0) = self.led_mark[i];
+                if cyc > cyc0 && led >= led0 {
+                    d.led = ((led - led0) as f64 / (cyc - cyc0) as f64).min(1.0) as f32;
+                } else {
+                    d.led = drv.led() as u8 as f32;
+                }
+                self.led_mark[i] = (led, cyc);
+                d.has_disk = drv.mech.disk.is_some();
+                d.half_track = drv.mech.half_track;
+                d.motor = drv.motor();
+                d.rpm = drv.mech.rpm();
+                d.modified = drv.mech.modified();
+                d.write_protect = drv.mech.disk.as_ref().is_some_and(|d| d.write_protect);
+            } else if let Some(v) = self.c64.vdrive(dev) {
+                d.vdrive = Some((v.dos.storage.describe(), v.dos.status_text()));
+                d.traps = v.traps;
+                match &v.dos.storage {
+                    Storage::Empty => {}
+                    Storage::Image {
+                        dirty,
+                        write_protect,
+                        ..
+                    } => {
+                        d.has_disk = true;
+                        d.modified = *dirty;
+                        d.write_protect = *write_protect;
+                    }
+                    Storage::Host(_) => d.has_disk = true,
+                }
+            }
+        }
+        *self.shared.status.lock().unwrap() = s;
+    }
+
     /// Restart the pacing schedule from now, with a refilled audio buffer.
     fn rebase(&mut self) {
         self.base_t = Instant::now();
@@ -263,7 +456,7 @@ impl Emu {
     }
 
     fn handle(&mut self, cmd: Cmd) {
-        match cmd {
+        let result = match cmd {
             Cmd::Keys(matrix, restore) => {
                 self.keys = (matrix, restore);
                 // An autostart types into the keyboard buffer; held keys wait.
@@ -271,25 +464,80 @@ impl Emu {
                     self.c64.bus.input.matrix = matrix;
                     self.c64.bus.input.restore = restore;
                 }
+                Ok(())
             }
-            Cmd::Open(path) => {
-                if let Err(e) = self.open(&path) {
-                    self.shared.notice(format!("{}: {e}", path.display()));
+            Cmd::Joy(joy) => {
+                self.joy = joy;
+                self.c64.bus.input.joy1 = joy[0];
+                self.c64.bus.input.joy2 = joy[1];
+                Ok(())
+            }
+            Cmd::Open(path) => self
+                .open(&path)
+                .map_err(|e| format!("{}: {e}", path.display())),
+            Cmd::Insert(dev, path) => self
+                .insert(dev, &path)
+                .map_err(|e| format!("{}: {e}", path.display())),
+            Cmd::Eject(dev) => {
+                self.eject(dev);
+                Ok(())
+            }
+            Cmd::Save(dev) => self.save(dev),
+            Cmd::Discard(dev) => {
+                self.discard(dev);
+                Ok(())
+            }
+            Cmd::SetDrive(dev, mode) => self.set_drive_mode(dev, mode),
+            Cmd::WriteProtect(dev, on) => {
+                if self.c64.drive(dev).is_some() {
+                    self.c64.set_write_protect(dev, on);
+                } else if let Some(Storage::Image { write_protect, .. }) =
+                    self.c64.vdrive_mut(dev).map(|v| &mut v.dos.storage)
+                {
+                    *write_protect = on;
                 }
+                Ok(())
             }
-            Cmd::Reset => self.c64.reset(),
+            Cmd::Traps(on) => {
+                self.setup.traps = on;
+                for dev in 8..=9 {
+                    if let Some(v) = self.c64.vdrive_mut(dev) {
+                        v.traps = on;
+                    }
+                }
+                Ok(())
+            }
+            Cmd::List(dev) => {
+                self.list(dev);
+                Ok(())
+            }
+            Cmd::LoadFile(dev, name) => self.load_file(dev, &name),
+            Cmd::Volume(v) => {
+                self.setup.volume = v.clamp(0.0, 1.0);
+                Ok(())
+            }
+            Cmd::Reset => {
+                self.c64.reset();
+                Ok(())
+            }
             Cmd::HardReset => {
                 self.autostart = None;
                 self.power_cycle();
                 self.update_warp();
                 self.rebase();
+                Ok(())
             }
             Cmd::Warp(on) => {
                 self.user_warp = on;
                 self.update_warp();
+                Ok(())
             }
-            Cmd::Quit => {}
+            Cmd::Quit => Ok(()),
+        };
+        if let Err(e) = result {
+            self.shared.notice(e);
         }
+        self.publish_status();
     }
 
     /// Warp = the user's choice or a running autostart. Audio is off while warping.
@@ -307,9 +555,42 @@ impl Emu {
         }
     }
 
+    /// Take a drive slot's medium out of the machine (without a disk-change sequence).
+    fn take_media(&mut self, dev: u8) -> Media {
+        let i = (dev - 8) as usize;
+        self.c64.sync_drives();
+        if let Some(d) = self.c64.bus.iec.drives[i].as_deref_mut() {
+            return d.attach(None).map_or(Media::None, Media::Disk);
+        }
+        match self.c64.vdrive_mut(dev) {
+            Some(v) => Media::Storage(std::mem::take(&mut v.dos.storage)),
+            None => Media::None,
+        }
+    }
+
+    /// Fresh machine with the configured drives; disks stay where they were.
     fn power_cycle(&mut self) {
-        self.c64 = machine(&self.roms, &self.dos, self.audio.rate);
+        let media = [self.take_media(8), self.take_media(9)];
+        self.c64 = C64::new(self.setup.roms.clone());
+        for (i, m) in media.into_iter().enumerate() {
+            let dev = 8 + i as u8;
+            self.attach_slot(dev);
+            match m {
+                Media::Disk(d) => {
+                    self.c64.attach_disk(dev, Some(d));
+                }
+                Media::Storage(s) => {
+                    if let Some(v) = self.c64.vdrive_mut(dev) {
+                        v.dos.storage = s;
+                    }
+                }
+                Media::None => {}
+            }
+        }
+        self.c64.set_audio_rate(self.audio.rate);
         self.rate = self.audio.rate;
+        self.c64.bus.input.joy1 = self.joy[0];
+        self.c64.bus.input.joy2 = self.joy[1];
         if self.autostart.is_none() {
             self.c64.bus.input.matrix = self.keys.0;
             self.c64.bus.input.restore = self.keys.1;
@@ -318,6 +599,228 @@ impl Emu {
             self.c64.set_audio_rate(0);
         }
         self.seen_frame = 0;
+        self.led_mark = [(0, 0); 2];
+    }
+
+    /// Put the configured device (true 1541, virtual drive or nothing) into a slot.
+    fn attach_slot(&mut self, dev: u8) {
+        let i = (dev - 8) as usize;
+        self.c64.set_drive(dev, None);
+        self.c64.set_vdrive(dev, None);
+        match self.setup.modes[i] {
+            DriveMode::Off => {}
+            DriveMode::True1541 => {
+                if let Some(dos) = &self.setup.dos {
+                    // Realistic mechanics (MechConfig::default()).
+                    self.c64.set_drive(dev, Some(dos.clone()));
+                }
+            }
+            DriveMode::Virtual => {
+                let mut v = VDrive::new(dev);
+                v.traps = self.setup.traps;
+                // M-R of the ROM area (drive detection) reads the real DOS ROM.
+                v.dos.set_rom(self.setup.dos.clone());
+                self.c64.set_vdrive(dev, Some(v));
+            }
+        }
+    }
+
+    fn set_drive_mode(&mut self, dev: u8, mode: DriveMode) -> Result<(), String> {
+        let i = (dev - 8) as usize;
+        if mode == DriveMode::True1541 && self.setup.dos.is_none() {
+            return Err("no 1541 DOS ROM – run `badline roms fetch`".into());
+        }
+        if self.setup.modes[i] == mode {
+            return Ok(());
+        }
+        self.apply_host_changes();
+        self.setup.modes[i] = mode;
+        self.attach_slot(dev);
+        self.media[i] = None;
+        self.listings[i] = None;
+        self.led_mark[i] = (0, 0);
+        Ok(())
+    }
+
+    fn insert(&mut self, dev: u8, path: &Path) -> Result<(), String> {
+        let i = (dev - 8) as usize;
+        if self.c64.vdrive(dev).is_some() {
+            self.apply_host_changes();
+            let storage = util::vdrive_storage(path, false)?;
+            if let Some(v) = self.c64.vdrive_mut(dev) {
+                v.dos.storage = storage;
+            }
+        } else if self.c64.drive(dev).is_some() {
+            if path.is_dir() {
+                return Err("a folder needs a virtual drive".into());
+            }
+            let data = std::fs::read(path).map_err(|e| e.to_string())?;
+            let disk = Disk::from_image(&data)?;
+            self.c64.insert_disk(dev, Some(disk));
+        } else {
+            return Err(format!("no drive {dev} attached"));
+        }
+        self.media[i] = Some(path.to_path_buf());
+        self.list(dev);
+        Ok(())
+    }
+
+    fn eject(&mut self, dev: u8) {
+        let i = (dev - 8) as usize;
+        if self.c64.drive(dev).is_some() {
+            self.c64.insert_disk(dev, None);
+        } else if self.c64.vdrive(dev).is_some() {
+            self.apply_host_changes();
+            if let Some(v) = self.c64.vdrive_mut(dev) {
+                v.dos.storage = Storage::Empty;
+            }
+        }
+        self.media[i] = None;
+        self.listings[i] = None;
+    }
+
+    /// Write the disk back to its file. A D64 that no longer converts cleanly (copy
+    /// protection, half tracks, bad GCR) is saved as a G64 next to it.
+    fn save(&mut self, dev: u8) -> Result<(), String> {
+        let i = (dev - 8) as usize;
+        let path = self.media[i]
+            .clone()
+            .ok_or(format!("drive {dev}: no file to save to"))?;
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if self.c64.vdrive(dev).is_some() {
+            let msg = util::save_vdrive_disk(&mut self.c64, dev, &path)?;
+            self.shared.notice(msg.trim().to_string());
+            return Ok(());
+        }
+        let disk = self
+            .c64
+            .disk_mut(dev)
+            .ok_or(format!("no disk in drive {dev}"))?;
+        let (target, image) = match disk.to_image(&ext) {
+            Ok(img) => (path.clone(), img),
+            Err(e) if ext == "d64" => {
+                let g64 = path.with_extension("g64");
+                eprintln!(
+                    "{}: not a clean D64 any more ({e}), saving G64",
+                    path.display()
+                );
+                (g64, disk.to_image("g64")?)
+            }
+            Err(e) => return Err(e),
+        };
+        std::fs::write(&target, image).map_err(|e| format!("{}: {e}", target.display()))?;
+        disk.dirty = false;
+        self.shared
+            .notice(format!("drive {dev}: saved {}", target.display()));
+        self.media[i] = Some(target);
+        Ok(())
+    }
+
+    fn discard(&mut self, dev: u8) {
+        if let Some(d) = self.c64.disk_mut(dev) {
+            d.dirty = false;
+        } else if let Some(Storage::Image { dirty, .. }) =
+            self.c64.vdrive_mut(dev).map(|v| &mut v.dos.storage)
+        {
+            *dirty = false;
+        }
+    }
+
+    /// Write changes a program made to a host folder back to the folder.
+    fn apply_host_changes(&mut self) {
+        for dev in 8..=9u8 {
+            let i = (dev - 8) as usize;
+            let Some(dir) = self.media[i].clone().filter(|p| p.is_dir()) else {
+                continue;
+            };
+            match util::apply_host_changes(&mut self.c64, dev, &dir) {
+                Err(e) => self.shared.notice(e),
+                // A changed folder changes the listing.
+                Ok(out) if !out.is_empty() => self.list(dev),
+                Ok(_) => {}
+            }
+        }
+    }
+
+    /// Read the directory of the medium in `dev` into the listing cache.
+    fn list(&mut self, dev: u8) {
+        let i = (dev - 8) as usize;
+        let listing = if self.c64.drive(dev).is_some() {
+            match self.c64.disk_mut(dev) {
+                None => Listing {
+                    note: Some("no disk".into()),
+                    ..Listing::default()
+                },
+                Some(disk) => match badline_core::media::d64::write(disk)
+                    .and_then(|d| badline_core::vdrive::fs::Image::from_d64(&d))
+                {
+                    Ok(img) => image_listing(&img),
+                    Err(e) => Listing {
+                        note: Some(format!("no CBM directory readable ({e})")),
+                        ..Listing::default()
+                    },
+                },
+            }
+        } else if let Some(v) = self.c64.vdrive(dev) {
+            match &v.dos.storage {
+                Storage::Empty => Listing {
+                    note: Some("no disk".into()),
+                    ..Listing::default()
+                },
+                Storage::Image { img, .. } => image_listing(img),
+                Storage::Host(h) => Listing {
+                    title: h.title.clone(),
+                    entries: h
+                        .files
+                        .iter()
+                        .map(|f| DirEntry {
+                            blocks: f.data.len().div_ceil(254) as u16,
+                            raw: f.name.clone(),
+                            name: petscii_name(&f.name),
+                            kind: file_kind(f.ftype).into(),
+                        })
+                        .collect(),
+                    free: None,
+                    note: None,
+                },
+            }
+        } else {
+            Listing {
+                note: Some("drive off".into()),
+                ..Listing::default()
+            }
+        };
+        self.listings[i] = Some(listing);
+    }
+
+    /// Load a file from the directory list: needs BASIC at its prompt.
+    fn load_file(&mut self, dev: u8, name: &[u8]) -> Result<(), String> {
+        if self.autostart.is_some() {
+            return Err("an autostart is still running".into());
+        }
+        let m = &self.c64;
+        if m.bus.ram[0xC6] != 0 || !m.screen_contains("READY.") || !basic_idle(m) {
+            return Err("the C64 is not waiting at the BASIC prompt".into());
+        }
+        let shown = petscii_name(name);
+        let cmd = format!("LOAD\"{shown}\",{dev},1");
+        // Clear the screen first so no earlier READY. counts as the load's end.
+        let mut typing = vec![0x93];
+        typing.extend(name_typing(&cmd, name));
+        typing.push(b'\r');
+        self.autostart = Some(Autostart {
+            file: None,
+            load_cmd: Some(cmd),
+            typing,
+            deadline: self.c64.cpu.cycles + LOAD_MAX_CYCLES,
+        });
+        self.c64.bus.input.release_all();
+        self.c64.bus.input.restore = false;
+        self.update_warp();
+        Ok(())
     }
 
     /// Autostart: power cycle, then (in warp, the picture keeps running) boot to
@@ -331,19 +834,36 @@ impl Emu {
         let file = match ext.as_str() {
             "prg" => AutoFile::Prg(data),
             "d64" | "g64" | "scp" | "p64" => {
-                if self.dos.is_none() {
-                    return Err("no 1541 DOS ROM – run `badline roms fetch`".into());
+                let disk = Disk::from_image(&data)?;
+                if self.c64.drive(8).is_none() && self.c64.vdrive(8).is_none() {
+                    // Autostart needs a drive #8: a true 1541 if possible.
+                    let mode = if self.setup.dos.is_some() {
+                        DriveMode::True1541
+                    } else {
+                        DriveMode::Virtual
+                    };
+                    self.set_drive_mode(8, mode)?;
                 }
-                AutoFile::Disk(badline_core::media::Disk::from_image(&data)?)
+                if self.c64.vdrive(8).is_some() {
+                    let storage = Storage::from_image(&data, false)?;
+                    AutoFile::Storage(storage)
+                } else {
+                    AutoFile::Disk(disk)
+                }
             }
             "sid" => AutoFile::Sid(badline_core::c64::psid::SidTune::parse(&data)?),
             e => return Err(format!("unknown file type .{e}")),
         };
+        if matches!(file, AutoFile::Disk(_) | AutoFile::Storage(_)) {
+            self.eject(8);
+            self.media[0] = Some(path.to_path_buf());
+        }
         self.shared.message.lock().unwrap().take();
         self.autostart = Some(Autostart {
             file: Some(file),
             load_cmd: None,
             typing: Vec::new(),
+            deadline: AUTOSTART_MAX_CYCLES,
         });
         self.power_cycle();
         self.c64.bus.input.release_all();
@@ -363,8 +883,9 @@ impl Emu {
             a.typing.drain(..n);
             return;
         }
+        let mut listed = false;
         let result: Result<bool, String> = (|| {
-            if m.cpu.cycles > AUTOSTART_MAX_CYCLES {
+            if m.cpu.cycles > a.deadline {
                 return Err("autostart timed out".into());
             }
             // Only look at the screen once BASIC idles (keyboard buffer empty).
@@ -399,8 +920,19 @@ impl Emu {
                     a.typing = ascii_to_petscii(&cmd);
                     Ok(true)
                 }
-                Some(AutoFile::Disk(disk)) => {
-                    m.attach_disk(8, Some(disk));
+                Some(f @ (AutoFile::Disk(_) | AutoFile::Storage(_))) => {
+                    match f {
+                        AutoFile::Disk(disk) => {
+                            m.attach_disk(8, Some(disk));
+                        }
+                        AutoFile::Storage(s) => {
+                            if let Some(v) = m.vdrive_mut(8) {
+                                v.dos.storage = s;
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    listed = true;
                     let cmd = "LOAD\"*\",8,1".to_string();
                     a.typing = ascii_to_petscii(&format!("{cmd}\r"));
                     a.load_cmd = Some(cmd);
@@ -413,6 +945,9 @@ impl Emu {
                 None => Ok(true),
             }
         })();
+        if listed {
+            self.list(8);
+        }
         let finish = match result {
             Ok(done) => done,
             Err(e) => {
@@ -432,12 +967,74 @@ impl Emu {
     }
 }
 
-/// Give up an autostart after this many cycles since power-on (~10 min PAL).
-const AUTOSTART_MAX_CYCLES: u64 = 600_000_000;
+/// BASIC's editor waits for a key (PC in the KERNAL GETIN loop).
+fn basic_idle(m: &C64) -> bool {
+    (0xE5CD..=0xE5D6).contains(&m.cpu.pc)
+}
+
+/// PETSCII keystrokes for `LOAD"<name>",…` – the name goes in raw, so names with
+/// shifted or odd characters load exactly.
+fn name_typing(cmd: &str, raw: &[u8]) -> Vec<u8> {
+    let q = cmd.find('"').unwrap_or(0) + 1;
+    let end = cmd.rfind('"').unwrap_or(cmd.len());
+    let mut out = ascii_to_petscii(&cmd[..q]);
+    out.extend_from_slice(raw);
+    out.extend(ascii_to_petscii(&cmd[end..]));
+    out
+}
+
+fn image_listing(img: &badline_core::vdrive::fs::Image) -> Listing {
+    let h = img.header();
+    let title = format!(
+        "{} {}",
+        petscii_name(&h[..16]).trim_end(),
+        petscii_name(&h[18..23])
+    );
+    Listing {
+        title,
+        entries: img
+            .entries()
+            .iter()
+            .map(|e| DirEntry {
+                blocks: e.blocks,
+                raw: e.name.clone(),
+                name: petscii_name(&e.name),
+                kind: format!(
+                    "{}{}{}",
+                    if e.closed() { "" } else { "*" },
+                    file_kind(e.ftype()),
+                    if e.locked() { "<" } else { "" }
+                ),
+            })
+            .collect(),
+        free: Some(img.blocks_free()),
+        note: None,
+    }
+}
+
+fn file_kind(t: u8) -> &'static str {
+    ["DEL", "SEQ", "PRG", "USR", "REL"]
+        .get(t as usize)
+        .copied()
+        .unwrap_or("???")
+}
+
+/// PETSCII (uppercase/graphics set) → readable text; $A0 padding becomes a space.
+pub fn petscii_name(raw: &[u8]) -> String {
+    raw.iter()
+        .map(|&b| match b {
+            0x20..=0x5F => b as char,
+            0xC1..=0xDA => (b - 0x80) as char,
+            0xA0 => ' ',
+            _ => '?',
+        })
+        .collect()
+}
 
 enum AutoFile {
     Prg(Vec<u8>),
-    Disk(badline_core::media::Disk),
+    Disk(Disk),
+    Storage(Storage),
     Sid(badline_core::c64::psid::SidTune),
 }
 
@@ -447,20 +1044,12 @@ struct Autostart {
     load_cmd: Option<String>,
     /// PETSCII still to feed into the keyboard buffer.
     typing: Vec<u8>,
+    /// Give up at this cycle count.
+    deadline: u64,
 }
 
 fn latency_samples(rate: u32) -> usize {
     (rate as f64 * AUDIO_LATENCY.as_secs_f64()) as usize
-}
-
-fn machine(roms: &Roms, dos: &Option<DosRom>, rate: u32) -> C64 {
-    let mut m = C64::new(roms.clone());
-    if let Some(dos) = dos {
-        // True 1541 on #8 with realistic mechanics (MechConfig::default()).
-        m.set_drive(8, Some(dos.clone()));
-    }
-    m.set_audio_rate(rate);
-    m
 }
 
 /// Frame buffer geometry re-exported for the renderer.
@@ -469,8 +1058,7 @@ pub const FRAME_H: usize = FB_HEIGHT;
 
 /// Start the emulation thread.
 pub fn spawn(
-    roms: Roms,
-    dos: Option<DosRom>,
+    setup: Setup,
     shared: Arc<Shared>,
     file: Option<PathBuf>,
 ) -> (Sender<Cmd>, std::thread::JoinHandle<()>) {
@@ -480,7 +1068,23 @@ pub fn spawn(
     }
     let handle = std::thread::Builder::new()
         .name("emulation".into())
-        .spawn(move || Emu::new(roms, dos, shared).run(rx))
+        .spawn(move || Emu::new(setup, shared).run(rx))
         .expect("spawn emulation thread");
     (tx, handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn petscii_names_and_load_typing() {
+        assert_eq!(petscii_name(b"HELLO WORLD"), "HELLO WORLD");
+        assert_eq!(petscii_name(&[0xC1, 0x42, 0xA0, 0x05]), "AB ?");
+        // The raw name sits between the quotes untouched.
+        let t = name_typing("LOAD\"A?B\",8,1", &[0x41, 0xC1, 0x42]);
+        assert_eq!(&t[..5], &ascii_to_petscii("LOAD\"")[..]);
+        assert_eq!(&t[5..8], &[0x41, 0xC1, 0x42]);
+        assert_eq!(&t[8..], &ascii_to_petscii("\",8,1")[..]);
+    }
 }

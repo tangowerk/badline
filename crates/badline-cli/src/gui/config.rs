@@ -1,0 +1,288 @@
+//! Frontend settings, stored as TOML in the platform config directory
+//! (`~/.config/badline/config.toml`, macOS Application Support, `%APPDATA%`).
+//! Missing or unknown fields fall back to defaults, so old files keep loading.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Recent files kept in the config.
+pub const MAX_RECENT: usize = 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyboardMode {
+    /// The character the host layout produces is typed (C64 SHIFT set as needed).
+    #[default]
+    Symbolic,
+    /// PC keys by position (US names) → the C64 key in the same place.
+    Positional,
+    /// Original C64 keyboard on a Keyrah V2 (emulator switch position).
+    Keyrah,
+}
+
+impl KeyboardMode {
+    pub const ALL: [KeyboardMode; 3] = [
+        KeyboardMode::Symbolic,
+        KeyboardMode::Positional,
+        KeyboardMode::Keyrah,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            KeyboardMode::Symbolic => "Symbolic",
+            KeyboardMode::Positional => "Positional",
+            KeyboardMode::Keyrah => "Keyrah",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DriveMode {
+    Off,
+    /// Cycle-exact 1541 (needs the DOS ROM).
+    #[default]
+    True1541,
+    /// Virtual IEC device (host folder or image, optional KERNAL traps).
+    Virtual,
+}
+
+impl DriveMode {
+    pub const ALL: [DriveMode; 3] = [DriveMode::Off, DriveMode::True1541, DriveMode::Virtual];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DriveMode::Off => "off",
+            DriveMode::True1541 => "1541",
+            DriveMode::Virtual => "virtual",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VideoConfig {
+    /// visible (384×272), full (504×312) or window (320×200).
+    pub crop: String,
+    pub blend: bool,
+    pub integer_scale: bool,
+    pub status_line: bool,
+}
+
+impl Default for VideoConfig {
+    fn default() -> Self {
+        VideoConfig {
+            crop: "visible".into(),
+            blend: true,
+            integer_scale: false,
+            status_line: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    /// 0..=100 %.
+    pub volume: u8,
+    pub mute: bool,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        AudioConfig {
+            volume: 100,
+            mute: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DrivesConfig {
+    pub drive8: DriveMode,
+    pub drive9: DriveMode,
+    /// KERNAL LOAD/SAVE traps for virtual drives.
+    pub traps: bool,
+}
+
+impl Default for DrivesConfig {
+    fn default() -> Self {
+        DrivesConfig {
+            drive8: DriveMode::True1541,
+            drive9: DriveMode::Off,
+            traps: true,
+        }
+    }
+}
+
+impl DrivesConfig {
+    pub fn mode(&self, device: u8) -> DriveMode {
+        if device == 9 {
+            self.drive9
+        } else {
+            self.drive8
+        }
+    }
+
+    pub fn set_mode(&mut self, device: u8, mode: DriveMode) {
+        if device == 9 {
+            self.drive9 = mode;
+        } else {
+            self.drive8 = mode;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InputConfig {
+    pub keyboard: KeyboardMode,
+    /// Numpad as a joystick (8/2/4/6, fire 5/0/right Ctrl) in the port pad 1 uses.
+    pub numpad_joystick: bool,
+    /// Pad 1 → port 1 instead of port 2 (F9).
+    pub swap_ports: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub input: InputConfig,
+    pub video: VideoConfig,
+    pub audio: AudioConfig,
+    pub drives: DrivesConfig,
+    /// ROM directory chosen in the ROM dialog (else the usual lookup).
+    pub roms: Option<PathBuf>,
+    /// Most recent first.
+    pub recent: Vec<PathBuf>,
+    /// Folder the file browser opens in.
+    pub last_dir: Option<PathBuf>,
+}
+
+impl Config {
+    /// Platform config file path.
+    pub fn path() -> PathBuf {
+        config_dir().join("config.toml")
+    }
+
+    /// Load from `path`; a missing file gives defaults, a broken one defaults plus an
+    /// error message (the file is left alone until the next save).
+    pub fn load(path: &Path) -> (Config, Option<String>) {
+        match std::fs::read_to_string(path) {
+            Ok(s) => match toml::from_str(&s) {
+                Ok(c) => (c, None),
+                Err(e) => (
+                    Config::default(),
+                    Some(format!("{}: {e} – using defaults", path.display())),
+                ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Config::default(), None),
+            Err(e) => (
+                Config::default(),
+                Some(format!("{}: {e} – using defaults", path.display())),
+            ),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let s = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
+        // Write a sibling and rename: a crash never leaves half a file.
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, s).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+
+    /// Put `file` at the top of the recent list.
+    pub fn add_recent(&mut self, file: &Path) {
+        let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        self.recent.retain(|p| *p != file);
+        self.recent.insert(0, file.clone());
+        self.recent.truncate(MAX_RECENT);
+        if let Some(dir) = file.parent() {
+            self.last_dir = Some(dir.to_path_buf());
+        }
+    }
+}
+
+/// Platform config directory for badline.
+pub fn config_dir() -> PathBuf {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let home = || env("HOME").unwrap_or_default();
+    let base = if cfg!(windows) {
+        env("APPDATA").unwrap_or_default()
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support")
+    } else {
+        env("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"))
+    };
+    base.join("badline")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip() {
+        let mut c = Config::default();
+        c.input.keyboard = KeyboardMode::Keyrah;
+        c.input.numpad_joystick = true;
+        c.video.crop = "full".into();
+        c.audio.volume = 40;
+        c.drives.drive9 = DriveMode::Virtual;
+        c.recent.push("/tmp/a.d64".into());
+        let s = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<Config>(&s).unwrap(), c);
+        assert!(s.contains("keyboard = \"keyrah\""), "{s}");
+        assert!(s.contains("drive9 = \"virtual\""), "{s}");
+    }
+
+    #[test]
+    fn partial_and_unknown_fields_load() {
+        let c: Config = toml::from_str(
+            "future_option = 3\n[video]\nblend = false\n[input]\nkeyboard = \"positional\"\n",
+        )
+        .unwrap();
+        assert!(!c.video.blend);
+        assert_eq!(c.video.crop, "visible");
+        assert_eq!(c.input.keyboard, KeyboardMode::Positional);
+        assert_eq!(c.drives, DrivesConfig::default());
+    }
+
+    #[test]
+    fn load_save_files() {
+        let dir = std::env::temp_dir().join(format!("badline-cfg-{}", std::process::id()));
+        let path = dir.join("sub/config.toml");
+        let (c, err) = Config::load(&path);
+        assert_eq!((c, err), (Config::default(), None));
+        let mut c = Config::default();
+        c.audio.mute = true;
+        c.save(&path).unwrap();
+        assert_eq!(Config::load(&path), (c, None));
+        std::fs::write(&path, "video = 3").unwrap();
+        let (c, err) = Config::load(&path);
+        assert_eq!(c, Config::default());
+        assert!(err.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn recent_list_moves_to_front_and_is_bounded() {
+        let mut c = Config::default();
+        for i in 0..20 {
+            c.add_recent(Path::new(&format!("/nonexistent/f{i}.prg")));
+        }
+        c.add_recent(Path::new("/nonexistent/f10.prg"));
+        assert_eq!(c.recent.len(), MAX_RECENT);
+        assert_eq!(c.recent[0], Path::new("/nonexistent/f10.prg"));
+        assert_eq!(
+            c.recent.iter().filter(|p| p.ends_with("f10.prg")).count(),
+            1
+        );
+        assert_eq!(c.last_dir.as_deref(), Some(Path::new("/nonexistent")));
+    }
+}
