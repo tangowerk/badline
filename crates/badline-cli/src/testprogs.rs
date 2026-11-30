@@ -107,6 +107,11 @@ impl Entry {
     /// Why badline can't run this entry yet (`None` = runnable).
     pub fn unsupported(&self) -> Option<String> {
         match self.kind {
+            Kind::Interactive if self.dir.starts_with("drive/") => {
+                return Some(
+                    "interactive, scripted in badline-core tests/drive_interactive.rs".into(),
+                );
+            }
             Kind::Interactive => return Some("interactive".into()),
             Kind::Analyzer => return Some("analyzer".into()),
             _ => {}

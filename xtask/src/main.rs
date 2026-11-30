@@ -33,6 +33,18 @@ const TESTPROGS_SCOPE: &[&str] = &[
     "drive/",
     "vdrive/",
 ];
+/// Files of the interactive `drive/` entries, scripted in
+/// `badline-core/tests/drive_interactive.rs` (the test list names `write.d64`, the
+/// image is `writer.d64`).
+const INTERACTIVE_FILES: &[&str] = &[
+    "drive/diskchange/pollwp.prg",
+    "drive/diskchange/disk1.d64",
+    "drive/diskchange/disk2.d64",
+    "drive/pwm/pwm.prg",
+    "drive/writeprotect/writer.prg",
+    "drive/writeprotect/writer.d64",
+    "drive/interrupts/watchdog.prg",
+];
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -200,6 +212,9 @@ fn fetch_testprogs(dir: &Path) -> Result<(), String> {
             }
             _ => {}
         }
+    }
+    for f in INTERACTIVE_FILES {
+        prgs.push((format!("{TESTPROGS_URL}/{f}"), dir.join(f)));
     }
     prgs.sort();
     prgs.dedup();

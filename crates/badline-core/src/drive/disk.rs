@@ -188,11 +188,13 @@ enum Change {
 }
 
 /// Drive cycles the jacket blocks the light barrier while a disk is pulled out / slid
-/// in, and the empty gap when one disk replaces another (~human hand speed; the DOS
-/// only needs to see the edges, verify against x64sc/real HW).
-pub const EJECT_CYCLES: u32 = 100_000;
+/// in, and the empty gap when one disk replaces another. VICE `drive/diskchange`
+/// (pollwp readme) measured ~0.58 s per jacket and ~0.6 s gap by hand on real HW and
+/// calls < $20000 ticks (~0.13 s) hard to achieve; KC chose 0.2 s each – above that
+/// bound, still a quick change.
+pub const EJECT_CYCLES: u32 = 200_000;
 pub const EMPTY_CYCLES: u32 = 200_000;
-pub const INSERT_CYCLES: u32 = 100_000;
+pub const INSERT_CYCLES: u32 = 200_000;
 
 impl Default for Mechanics {
     fn default() -> Self {
