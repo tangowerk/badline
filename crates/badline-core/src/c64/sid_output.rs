@@ -5,9 +5,11 @@
 //! measurements stay local.
 //!
 //! Units: 1 U = the step of one voice from waveform output $000 to $FFF at envelope
-//! $FF. Per cycle a voice contributes `E[env] · (W[x] − zero) + voice_dc` (integer,
-//! 2^20 per U); the mixer sums the unrouted voices, the mixer DC and the filter output
-//! and divides by the load of the selected filter outputs; the volume stage is affine
+//! $FF. Per cycle a voice contributes `E[env] · (W[x] − zero)` (integer, 2^20 per U)
+//! plus a DC that depends on the path: the unrouted voices and the mixer together add
+//! `direct_dc[n]` (n = number of unrouted voices), each routed voice adds `filter_dc`
+//! to the filter input. The mixer sums the unrouted voices, their DC and the filter
+//! output and divides by the load of the selected filter outputs; the volume stage is affine
 //! per volume setting: `gain[vol] · u + offset[vol]`. Everything up to the volume
 //! stage is linear, so it is summed per cycle and applied once per output sample.
 
@@ -27,9 +29,13 @@ pub struct OutputProfile {
     /// Voice output level that the envelope does not change (fraction of the
     /// $000-$FFF span, measured from $000).
     pub zero: f64,
-    /// Envelope-independent DC per voice and the mixer's own DC (U).
-    pub voice_dc: f64,
-    pub mixer_dc: f64,
+    /// Envelope-independent DC of the unrouted voices plus the mixer's own DC, by the
+    /// number of unrouted voices (U). Not additive on the 6581: each voice taken out of
+    /// the direct path removes more DC than the one before (M6c S2d, `digi1`).
+    pub direct_dc: [f64; 4],
+    /// DC a routed voice adds to the filter input (U) – larger than its share of the
+    /// direct DC (`digi1`: LP DC ≈ 0.28 U per routed silent voice at every FC).
+    pub filter_dc: f64,
     /// Load of each selected filter output (LP, BP, HP) on the mixer: everything into
     /// the mixer is divided by 1 + Σ load.
     pub load: [f64; 3],
@@ -51,8 +57,10 @@ pub const OUTPUT_6581: OutputProfile = OutputProfile {
     env_ladder: 2.294,
     env_curve: -0.0187,
     zero: 0.266,
-    voice_dc: 0.25,
-    mixer_dc: 0.277,
+    // `digi1` (all voices silent, vol 15 vs 0, filter mode 0): 0.03 / 0.45 / 0.77 /
+    // 0.99 U with 0-3 unrouted voices (run drift ~5 %, anchored at the S2a idle level).
+    direct_dc: [0.072, 0.487, 0.797, 1.027],
+    filter_dc: 0.45,
     load: [0.150, 0.160, 0.115],
     // Signal gain per volume (AC steps at low mixer DC), relative to volume 15.
     vol_gain: [
@@ -80,8 +88,8 @@ pub const OUTPUT_LINEAR: OutputProfile = OutputProfile {
     env_ladder: 0.0,
     env_curve: 0.0,
     zero: 0xB80 as f64 / 4095.0,
-    voice_dc: 0.0,
-    mixer_dc: 0.2510,
+    direct_dc: [0.2510; 4],
+    filter_dc: 0.0,
     load: [0.0; 3],
     vol_gain: [
         0.0,
@@ -159,9 +167,9 @@ pub struct Output {
     pub wave: Box<[i32; 4096]>,
     /// Envelope DAC, 2^8 at $FF.
     pub env: [i32; 256],
-    /// Voice DC and mixer DC in mixer units (2^20 per U).
-    pub voice_dc: i32,
-    pub mixer_dc: i32,
+    /// Direct-path DC by unrouted voice count and DC per routed voice (2^20 per U).
+    pub direct_dc: [i32; 4],
+    pub filter_dc: i32,
 }
 
 impl Output {
@@ -184,8 +192,8 @@ impl Output {
             profile,
             wave,
             env,
-            voice_dc: (profile.voice_dc * UNIT).round() as i32,
-            mixer_dc: (profile.mixer_dc * UNIT).round() as i32,
+            direct_dc: profile.direct_dc.map(|d| (d * UNIT).round() as i32),
+            filter_dc: (profile.filter_dc * UNIT).round() as i32,
         }
     }
 

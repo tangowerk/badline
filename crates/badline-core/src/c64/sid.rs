@@ -757,6 +757,9 @@ pub struct Sid {
     direct_mask: [i32; 3],
     filter_mask: [i32; 3],
     filter_on: bool,
+    /// DC of the current routing: direct path (unrouted voices + mixer) and filter input.
+    direct_dc: i32,
+    routed_dc: i32,
     /// Unfiltered mixer input summed since the last `flush_mix`, and its cycle count.
     direct: i64,
     mix_n: u32,
@@ -801,6 +804,8 @@ impl Sid {
             direct_mask: [-1; 3],
             filter_mask: [0; 3],
             filter_on: false,
+            direct_dc: 0,
+            routed_dc: 0,
             direct: 0,
             mix_n: 0,
             time: 0,
@@ -819,6 +824,7 @@ impl Sid {
         };
         let scale = [0, 1, 2].map(|i| sid.output.out_scale(i));
         sid.filter.set_out_scale(scale);
+        sid.update_routing();
         sid
     }
 
@@ -1026,18 +1032,18 @@ impl Sid {
         let out = &self.output;
         let v = &self.voices;
         let x3 = v[2].out as usize & self.v3_keep;
-        let dc = out.voice_dc;
         let o = [
-            out.env[v[0].env as usize] * out.wave[v[0].out as usize & 0xFFF] + dc,
-            out.env[v[1].env as usize] * out.wave[v[1].out as usize & 0xFFF] + dc,
-            out.env[v[2].env as usize] * out.wave[x3 & 0xFFF] + dc,
+            out.env[v[0].env as usize] * out.wave[v[0].out as usize & 0xFFF],
+            out.env[v[1].env as usize] * out.wave[v[1].out as usize & 0xFFF],
+            out.env[v[2].env as usize] * out.wave[x3 & 0xFFF],
         ];
         let [m0, m1, m2] = self.direct_mask;
-        self.direct += (out.mixer_dc + (o[0] & m0) + (o[1] & m1) + (o[2] & m2)) as i64;
+        self.direct += (self.direct_dc + (o[0] & m0) + (o[1] & m1) + (o[2] & m2)) as i64;
         self.mix_n += 1;
         if self.filter_on {
             let [f0, f1, f2] = self.filter_mask;
-            self.filter.clock((o[0] & f0) + (o[1] & f1) + (o[2] & f2));
+            self.filter
+                .clock(self.routed_dc + (o[0] & f0) + (o[1] & f1) + (o[2] & f2));
         } else if !self.filter.idle() {
             // Nothing routed: the states decay, then the filter is skipped.
             self.filter.clock(0);
@@ -1060,6 +1066,9 @@ impl Sid {
             self.direct_mask[i] = if on { 0 } else { -1 };
         }
         self.v3_keep = if self.v3_mute { 0 } else { usize::MAX };
+        let n = routed.count_ones();
+        self.direct_dc = self.output.direct_dc[3 - n as usize];
+        self.routed_dc = n as i32 * self.output.filter_dc;
         self.filter_on = routed != 0;
         self.filter.set_routed(routed.count_ones() as u8);
     }
