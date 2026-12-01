@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use badline_core::PAL_CPU_HZ;
 use badline_core::c64::C64;
+use badline_core::c64::input::PotDevice;
 use badline_core::c64::sid::{Board, SidModel};
 use badline_core::drive::MechConfig;
 use badline_core::machine::BareMachine;
@@ -99,6 +100,12 @@ enum Cmd {
         /// 8580 digi boost (mixer DC hardware mod: $D418 digis audible).
         #[arg(long)]
         digiboost: bool,
+        /// Device in control port 1 / 2 besides the joystick: none, paddles (both at
+        /// 128), mouse (1351) or koala (pen centred).
+        #[arg(long, default_value = "none", value_parser = parse_port_device)]
+        port1: PotDevice,
+        #[arg(long, default_value = "none", value_parser = parse_port_device)]
+        port2: PotDevice,
         /// Record the SID output of the final run (after load/typing) as a mono WAV.
         #[arg(long)]
         wav: Option<PathBuf>,
@@ -330,6 +337,8 @@ fn main() -> ExitCode {
             sid,
             board,
             digiboost,
+            port1,
+            port2,
             wav,
             rate,
             disk,
@@ -348,7 +357,7 @@ fn main() -> ExitCode {
             text.as_deref(),
             cycles,
             roms.as_deref(),
-            (sid, board, digiboost),
+            ((sid, board, digiboost), [port1, port2]),
             wav.as_deref().map(|p| (p, rate)),
             &DiskOpts {
                 disk,
@@ -527,7 +536,7 @@ fn c64(
     text: Option<&str>,
     cycles: u64,
     roms_dir: Option<&std::path::Path>,
-    (model, board, digiboost): (SidModel, Board, bool),
+    ((model, board, digiboost), ports): ((SidModel, Board, bool), [PotDevice; 2]),
     wav: Option<(&std::path::Path, u32)>,
     disk: &DiskOpts,
 ) -> Result<Box<C64>, String> {
@@ -537,6 +546,9 @@ fn c64(
     m.set_sid_model(model);
     m.set_sid_board(board);
     m.set_sid_digiboost(digiboost);
+    for (i, d) in ports.into_iter().enumerate() {
+        m.set_port_device(i, d);
+    }
     let device = disk.drive.unwrap_or(8);
     if !(8..=9).contains(&device) {
         return Err("--drive must be 8 or 9".into());
@@ -1152,6 +1164,11 @@ fn fastloaders_cmd(
         return Err(format!("{bad} mismatches/errors"));
     }
     Ok(())
+}
+
+fn parse_port_device(s: &str) -> Result<PotDevice, String> {
+    PotDevice::by_name(s)
+        .ok_or_else(|| format!("unknown device {s} (none, paddles, mouse or koala)"))
 }
 
 fn parse_board(s: &str) -> Result<Board, String> {

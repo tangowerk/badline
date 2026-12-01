@@ -155,6 +155,15 @@ pub struct InputConfig {
     pub numpad_joystick: bool,
     /// Pad 1 → port 1 instead of port 2 (F9).
     pub swap_ports: bool,
+    /// POT device in control port 1 / 2: "none", "paddles", "mouse", "koala" (M6d;
+    /// host mouse coupling comes later).
+    pub port_devices: [String; 2],
+}
+
+impl InputConfig {
+    pub fn port_device(&self, port: usize) -> badline_core::c64::input::PotDevice {
+        badline_core::c64::input::PotDevice::by_name(&self.port_devices[port]).unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

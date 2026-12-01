@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use badline_core::c64::C64;
 use badline_core::c64::cia::CiaModel;
 use badline_core::c64::input::{
-    JOY_DOWN, JOY_FIRE, JOY_LEFT, JOY_RIGHT, JOY_UP, Key, LightPen, PenKind, key_by_name,
+    JOY_DOWN, JOY_FIRE, JOY_LEFT, JOY_RIGHT, JOY_UP, Key, LightPen, PenKind, PotDevice, key_by_name,
 };
 use badline_core::c64::vic::{FB_WIDTH, X_ORIGIN, X_WRAP};
 use badline_core::cpu::disasm;
@@ -734,6 +734,106 @@ impl State {
                     m.bus.input.joy1, m.bus.input.joy2
                 ));
             }
+            "port_device" => {
+                let m = self.m.c64()?;
+                let port = a.get("port").map(num).transpose()?.unwrap_or(1);
+                if !(1..=2).contains(&port) {
+                    return Err("port must be 1 or 2".into());
+                }
+                let i = port as usize - 1;
+                let b = |k: &str| a.get(k).and_then(Value::as_bool);
+                let n = |k: &str| a.get(k).map(num).transpose();
+                let cur = m.port_device(i);
+                let dev = match a.get("device").and_then(Value::as_str) {
+                    Some("none") => PotDevice::None,
+                    Some("paddles") => match cur {
+                        PotDevice::Paddles { .. } => cur,
+                        _ => PotDevice::Paddles {
+                            pos: [128; 2],
+                            fire: [false; 2],
+                        },
+                    },
+                    Some("mouse") => match cur {
+                        PotDevice::Mouse1351 { .. } => cur,
+                        _ => PotDevice::Mouse1351 {
+                            x: 0,
+                            y: 0,
+                            left: false,
+                            right: false,
+                        },
+                    },
+                    Some("koala") => match cur {
+                        PotDevice::Koala { .. } => cur,
+                        _ => PotDevice::Koala {
+                            x: 128,
+                            y: 128,
+                            left: false,
+                            right: false,
+                        },
+                    },
+                    Some(d) => {
+                        return Err(format!(
+                            "device must be none, paddles, mouse or koala, got {d}"
+                        ));
+                    }
+                    None => cur,
+                };
+                let dev = match dev {
+                    PotDevice::None => PotDevice::None,
+                    PotDevice::Paddles { mut pos, mut fire } => {
+                        for (k, key) in ["a", "b"].iter().enumerate() {
+                            if let Some(v) = n(key)? {
+                                pos[k] = v.min(255) as u8;
+                            }
+                            if let Some(f) = b(&format!("fire_{key}")) {
+                                fire[k] = f;
+                            }
+                        }
+                        PotDevice::Paddles { pos, fire }
+                    }
+                    PotDevice::Mouse1351 {
+                        mut x,
+                        mut y,
+                        mut left,
+                        mut right,
+                    } => {
+                        let d = |k: &str| -> Result<i64, String> {
+                            Ok(a.get(k).and_then(Value::as_i64).unwrap_or(0))
+                        };
+                        x = x.wrapping_add(d("dx")? as u16);
+                        y = y.wrapping_add(d("dy")? as u16);
+                        left = b("left").unwrap_or(left);
+                        right = b("right").unwrap_or(right);
+                        PotDevice::Mouse1351 { x, y, left, right }
+                    }
+                    PotDevice::Koala {
+                        mut x,
+                        mut y,
+                        mut left,
+                        mut right,
+                    } => {
+                        if let Some(v) = n("x")? {
+                            x = v.min(255) as u8;
+                        }
+                        if let Some(v) = n("y")? {
+                            y = v.min(255) as u8;
+                        }
+                        left = b("left").unwrap_or(left);
+                        right = b("right").unwrap_or(right);
+                        PotDevice::Koala { x, y, left, right }
+                    }
+                };
+                m.set_port_device(i, dev);
+                if let Some(c) = a.get("cycles").map(num).transpose()? {
+                    m.run_cycles(c.min(MAX_RUN_CYCLES));
+                }
+                return Ok(format!(
+                    "port {port}: {:?}; SID POTX=${:02X} POTY=${:02X} (ports selected by CIA1 PA6/PA7)",
+                    m.port_device(i),
+                    m.bus.sid.peek(0x19, m.bus.now),
+                    m.bus.sid.peek(0x1A, m.bus.now)
+                ));
+            }
             "lightpen" => {
                 let m = self.m.c64()?;
                 if flag("remove") {
@@ -767,7 +867,13 @@ impl State {
                             "up" => PenKind::ButtonUp,
                             "left" => PenKind::ButtonLeft,
                             "none" => PenKind::NoButton,
-                            k => return Err(format!("kind must be up, left or none, got {k}")),
+                            "potx" => PenKind::ButtonPotX,
+                            "poty" => PenKind::ButtonPotY,
+                            k => {
+                                return Err(format!(
+                                    "kind must be up, left, none, potx or poty, got {k}"
+                                ));
+                            }
                         };
                     }
                     if let Some(b) = a.get("button").and_then(Value::as_bool) {
@@ -1139,8 +1245,10 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"press":{"type":"array","items":{"type":"string"}},"release":{"type":"array","items":{"type":"string"}},"tap":{"type":"array","items":{"type":"string"}},"hold_cycles":{"type":["string","integer"]},"release_all":{"type":"boolean"},"restore":{"type":"boolean"}}}},
         {"name":"joystick","description":"C64 joystick state for port 1 or 2 (default 2); directions not given are released. Optionally run `cycles`, then release=true lets go.",
          "inputSchema":{"type":"object","properties":{"port":{"type":"integer","enum":[1,2]},"up":{"type":"boolean"},"down":{"type":"boolean"},"left":{"type":"boolean"},"right":{"type":"boolean"},"fire":{"type":"boolean"},"cycles":{"type":["string","integer"]},"release":{"type":"boolean"}}}},
-        {"name":"lightpen","description":"C64 light pen in control port 1: hold it at (x, y) in screenshot coordinates (same crop and scale as `screenshot`, defaults 'visible' and 2). It fires when the beam draws that pixel with luma level >= min_luma (0..32, default 8 = any color but black; 0 = always, like x64sc), latching $D013 = X/2, $D014 = line once per frame. kind: button wired to joystick 'up' (default), 'left' or 'none'; button=true/false presses it. Fields not given keep their value; remove=true takes the pen away. Optionally runs `cycles`. Returns the pen and $D013/$D014/ILP.",
-         "inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer"},"kind":{"type":"string","enum":["up","left","none"]},"button":{"type":"boolean"},"min_luma":{"type":"integer"},"remove":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
+        {"name":"port_device","description":"C64 POT devices in control port 1 or 2 (joysticks stay connected in parallel): device 'none', 'paddles' (a/b = positions 0-255, fire_a/fire_b = buttons on joystick Left/Right), 'mouse' (Commodore 1351 proportional mode: dx/dy move it in mouse steps, left = fire, right = Up) or 'koala' (Koala Pad: absolute x/y 0-255, left/right buttons). Fields not given keep their value; without `device` the current one is updated. The SID sees the POT lines of the ports CIA1 PA6 (port 1) / PA7 (port 2) select, one 512-cycle period late. Optionally runs `cycles`. Returns the device and POTX/POTY.",
+         "inputSchema":{"type":"object","properties":{"port":{"type":"integer","enum":[1,2]},"device":{"type":"string","enum":["none","paddles","mouse","koala"]},"a":{"type":"integer"},"b":{"type":"integer"},"fire_a":{"type":"boolean"},"fire_b":{"type":"boolean"},"dx":{"type":"integer"},"dy":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"left":{"type":"boolean"},"right":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
+        {"name":"lightpen","description":"C64 light pen in control port 1: hold it at (x, y) in screenshot coordinates (same crop and scale as `screenshot`, defaults 'visible' and 2). It fires when the beam draws that pixel with luma level >= min_luma (0..32, default 8 = any color but black; 0 = always, like x64sc), latching $D013 = X/2, $D014 = line once per frame. kind: button wired to joystick 'up' (default), 'left', 'none', or a POT line of port 1 ('potx'/'poty', POT-trigger guns: pressed = count 0); button=true/false presses it. Fields not given keep their value; remove=true takes the pen away. Optionally runs `cycles`. Returns the pen and $D013/$D014/ILP.",
+         "inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer"},"kind":{"type":"string","enum":["up","left","none","potx","poty"]},"button":{"type":"boolean"},"min_luma":{"type":"integer"},"remove":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
         {"name":"write_memory","description":"Write bytes (hex string, e.g. 'A9 01 8D 00 04') through the CPU view (C64: RAM under ROMs, I/O registers when banked in).",
          "inputSchema":{"type":"object","properties":{"address":addr,"hex":{"type":"string"}},"required":["address","hex"]}},
         {"name":"read_memory","description":"Hex dump of memory (VICE monitor style), up to 4096 bytes. view: 'cpu' (default, current banking incl. ROM/I/O), 'ram' (C64: underlying RAM), 'drive8'/'drive9' (1541 CPU view: RAM, VIAs, DOS ROM).",
