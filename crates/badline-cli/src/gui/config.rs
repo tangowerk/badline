@@ -145,9 +145,29 @@ pub struct InputConfig {
     pub swap_ports: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MachineConfig {
+    /// SID chip: "6581" or "8580" (applied at the next power cycle).
+    pub sid: String,
+}
+
+impl Default for MachineConfig {
+    fn default() -> Self {
+        MachineConfig { sid: "6581".into() }
+    }
+}
+
+impl MachineConfig {
+    pub fn sid_model(&self) -> badline_core::c64::sid::SidModel {
+        badline_core::c64::sid::SidModel::parse(&self.sid).unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub machine: MachineConfig,
     pub input: InputConfig,
     pub video: VideoConfig,
     pub audio: AudioConfig,

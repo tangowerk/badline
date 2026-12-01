@@ -405,6 +405,10 @@ impl C64 {
     }
 
     /// Select the CIA revision of both chips (their register state is kept).
+    pub fn set_sid_model(&mut self, model: sid::SidModel) {
+        self.bus.sid.set_model(model);
+    }
+
     pub fn set_cia_model(&mut self, model: CiaModel) {
         self.bus.cia1.model = model;
         self.bus.cia2.model = model;
