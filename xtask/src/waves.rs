@@ -497,18 +497,14 @@ fn noise(chip: &str, label: &str, reset_frames: Option<u16>, offline: bool) -> R
         std::fs::write(&path, log).map_err(|e| e.to_string())?;
         d
     };
-    // badline: same probe with a short fill (badline fills the register by
-    // NOISE_RESET_CYCLES, far below a second).
-    let src = src
-        .replace(&format!("#<{frames}"), "#<12")
-        .replace(&format!("#>{frames}"), "#>12");
-    let prg = assemble(&src, &format!("noise-{base:04x}-badline"))?;
+    // badline: the same probe (fill times are per chip model,
+    // `SidModel::noise_fill_cycles`).
     let roms = badline_cli::roms::load(&crate::root().join("roms"))?;
     let mut m: C64 = tp::boot(roms, None)?.plain;
     m.set_sid_model(model);
     m.load_prg(&prg)?;
     m.type_text_buffered("RUN\n", 1_000_000);
-    let limit = m.cpu.cycles + 200_000_000;
+    let limit = m.cpu.cycles + 2_000_000_000;
     while m.bus.peek(0x02) != 0xA5 {
         if m.cpu.cycles > limit {
             return Err("badline: probe did not finish".into());

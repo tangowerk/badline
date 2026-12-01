@@ -24,3 +24,9 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Shipped binaries and the x64sc comparison (`cargo xtask bench-vs-x64sc`): fat LTO is
+# ~3 % faster in the heavy bench but a core rebuild takes minutes instead of ~35 s.
+[profile.dist]
+inherits = "release"
+lto = "fat"

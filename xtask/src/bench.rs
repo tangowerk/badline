@@ -71,7 +71,7 @@ fn x64sc_speed(
 fn badline_speed(root: &std::path::Path, args: &[&str]) -> Result<f64, String> {
     let mut v = Vec::new();
     for _ in 0..3 {
-        let out = Command::new(root.join("target/release/badline"))
+        let out = Command::new(root.join("target/dist/badline"))
             .arg("bench")
             .args(args)
             .current_dir(root)
@@ -116,7 +116,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let root = crate::root();
     let status = Command::new("cargo")
-        .args(["build", "--release", "-p", "badline-cli"])
+        .args(["build", "--profile", "dist", "-p", "badline-cli"])
         .current_dir(&root)
         .status()
         .map_err(|e| e.to_string())?;
