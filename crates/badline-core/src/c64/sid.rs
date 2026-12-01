@@ -24,18 +24,10 @@ const RATE_PERIOD: [u16; 16] = [
 /// for about this many cycles (verify).
 const BUS_DECAY_CYCLES: u64 = 0x2000;
 
-/// Test bit held this long fills the noise register with 1s (6581 ~1 s per the VICE
-/// noise-reset routine; verify).
-const NOISE_RESET_CYCLES: u32 = 200_000;
-
 /// The envelope logic sees a gate change this many cycles after the write. Together
 /// with the late rate-period/bypass flags in `clock_env` this is the best fit to the
 /// VICE env_test real-HW tables (1237/1344 cells; ra_* still one cycle late – verify).
 const GATE_DELAY: u8 = 3;
-
-/// Waveform 0 holds the last output for about this long before it reads 0 (VICE
-/// osc3-wave0: "~3 secs"; real bits fade one by one – verify).
-const WAVE0_FADE_CYCLES: u32 = 2_500_000;
 
 /// Chip revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -61,6 +53,29 @@ impl SidModel {
         match self {
             SidModel::Mos6581 => 1,
             SidModel::Mos8580 => 3,
+        }
+    }
+
+    /// Test bit held this long fills the noise register with 1s. Our U64 chips (warm,
+    /// OSC3 per frame, `xtask/probes/sid-digital.asm`): 6581 bit by bit within 1-13
+    /// frames; 8580 6-12 s (the VICE wb_testsuite waits 10 s, "all 10 chips"). Real
+    /// bits fill one by one and the times drift with temperature (verify).
+    #[inline(always)]
+    fn noise_fill_cycles(self) -> u32 {
+        match self {
+            SidModel::Mos6581 => 260_000,
+            SidModel::Mos8580 => 8_000_000,
+        }
+    }
+
+    /// Waveform 0 holds the last output for about this long before it reads 0. Our U64
+    /// chips: 6581 gone after 1-2.5 frames; 8580 bit by bit after 5.3-6.2 s (VICE
+    /// osc3-wave0 only requires < 255 frames / < 1536 frames).
+    #[inline(always)]
+    fn wave0_fade_cycles(self) -> u32 {
+        match self {
+            SidModel::Mos6581 => 40_000,
+            SidModel::Mos8580 => 5_800_000,
         }
     }
 
@@ -341,7 +356,7 @@ impl Voice {
         }
         if self.ctrl & TEST != 0 {
             self.noise_phase1();
-            if self.test_cycles < NOISE_RESET_CYCLES {
+            if self.test_cycles < self.model.noise_fill_cycles() {
                 self.test_cycles += 1;
             } else if self.lfsr != 0x7F_FFFF {
                 self.lfsr = 0x7F_FFFF;
@@ -425,7 +440,7 @@ impl Voice {
         let high = self.pulse_high(cmp);
         self.pulse_prev = cmp;
         if self.ctrl & 0xF0 == 0 {
-            if self.wave0_cycles < WAVE0_FADE_CYCLES {
+            if self.wave0_cycles < self.model.wave0_fade_cycles() {
                 self.wave0_cycles += 1;
             } else {
                 self.out = 0;
