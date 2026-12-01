@@ -55,18 +55,21 @@ pub fn base_args(cia_new: bool) -> Vec<String> {
     a
 }
 
-/// badline's power-on RAM pattern (64 × $00 / 64 × $FF blocks, no randomness), so
+/// badline's power-on RAM pattern (C64C 250469 R4: 00,00,FF,FF,FF,FF,00,00, inverted
+/// every $4000, no randomness – `power_on_ram`), so
 /// oracle RAM diffs only show real differences. Not used for `vice-suite`: tests like
 /// C64/raminitpattern must see VICE's own default.
 pub const RAM_INIT: &[&str] = &[
     "-raminitstartvalue",
     "0",
     "-raminitvalueinvert",
-    "64",
+    "4",
     "-raminitpatterninvert",
-    "0",
+    "16384",
     "-raminitvalueoffset",
-    "0",
+    "2",
+    "-raminitpatterninvertvalue",
+    "255",
     "-raminitstartrandom",
     "0",
     "-raminitrandomchance",
