@@ -51,6 +51,9 @@ pub struct OutputProfile {
     /// 8580 expands slightly at high levels (`dac1` gain_hi: a voice step grows with two
     /// other voices at $FFF).
     pub poly: [f64; 2],
+    /// Output level of the chip relative to the 6581 (same board path): the 8580 puts
+    /// out ~3.5 dB less per voice step (`lvlt1` tones on the U64, M6d S1).
+    pub out_gain: f64,
 }
 
 /// Our 6581 (U64 socket 1, warm), fitted 2026-12-01 (SPEC "6581 output stage, static
@@ -83,6 +86,7 @@ pub const OUTPUT_6581: OutputProfile = OutputProfile {
     comp_slope: 0.78,
     comp_width: 0.2,
     poly: [0.0; 2],
+    out_gain: 1.0,
 };
 
 /// Our 8580 (U64 socket 2, warm), fitted 2026-12-01 to the lock-in runs `dc1` + `dac1`
@@ -112,7 +116,12 @@ pub const OUTPUT_8580: OutputProfile = OutputProfile {
     comp_knee: 0.0,
     comp_slope: 1.0,
     comp_width: 0.0,
-    poly: [0.0012, 0.0872],
+    // The lock-in steps suggested an expansion (u + 0.0012 u² + 0.087 u³: a voice step
+    // grows with two other voices at $FFF), but at music levels it overshoots – three
+    // coherent full-scale voices come out 1.2-1.7 dB too loud against the chip
+    // (`lvlt1`). Left out (verify with a level model that fits both).
+    poly: [0.0; 2],
+    out_gain: 0.668,
 };
 
 /// The placeholder linear model (the 8580 before M6d; tests): ideal (binary) DACs, zero level at $B80, a
@@ -149,6 +158,7 @@ pub const OUTPUT_LINEAR: OutputProfile = OutputProfile {
     comp_slope: 1.0,
     comp_width: 0.0,
     poly: [0.0; 2],
+    out_gain: 1.0,
 };
 
 /// Bit weights of an n-bit R-2R ladder (LSB first, summing to 1) with leg ratio `r`

@@ -1091,7 +1091,7 @@ impl Sid {
         let nf = n as f64 * UNIT;
         let u = total as f64 * self.output.inv_load((self.mode_vol >> 4) & 7) / nf;
         let u = self.output.compress(u);
-        self.sum += (p.vol_gain[vol] * u + p.vol_offset[vol]) * nf;
+        self.sum += (p.vol_gain[vol] * u + p.vol_offset[vol]) * p.out_gain * nf;
     }
 
     /// Add this cycle's mixer input: unfiltered voices to `direct`, routed
@@ -1524,10 +1524,9 @@ mod tests {
         let boosted = toggle_pp(SidModel::Mos8580, true, &[], 0x18, 0x0F, 0x00);
         let m6581 = toggle_pp(SidModel::Mos6581, false, &[], 0x18, 0x0F, 0x00);
         assert!(boosted > 5.0 * quiet, "boost {boosted} vs {quiet}");
-        assert!(
-            (boosted / m6581 - 1.0).abs() < 0.3,
-            "boost {boosted} vs 6581 {m6581}"
-        );
+        // relative to each chip's output level (the 8580 is ~3.5 dB quieter)
+        let rel = boosted / (m6581 * OUTPUT_8580.out_gain as f32);
+        assert!((rel - 1.0).abs() < 0.3, "boost {boosted} vs 6581 {m6581}");
     }
 
     #[test]
