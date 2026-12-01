@@ -172,7 +172,54 @@ def spec_bleed():
     return segs
 
 
-SPECS = {'dc': spec_dc, 'dac': spec_dac, 'bleed': spec_bleed}
+def spec_digi():
+    """$D418 digis with silent voices routed into the filter (M6c S2d, Turbo Outrun:
+    voices 1/2 test held, voice 3 noise released, all routed, FC 1408, LP+BP, RES 0).
+    Volume toggles (vol 15 vs x) measure the DC at the mixer per routing/mode/FC;
+    routing toggles measure the DC each routed silent voice adds through a mode."""
+    segs = []
+
+    def seg(name, setup, toggle):
+        segs.append((name, base() + setup, toggle))
+
+    def unit(tag):
+        seg(f'unit{tag}', voice(1, HI), (v(1, 4), HI | 1, LO | 1))
+
+    def fc(f, res=0, route=0):
+        return [(0x15, f & 7), (0x16, f >> 3), (0x17, res << 4 | route)]
+
+    unit('')
+    seg('idle', [], (0x18, 0x0F, 0x00))
+    # volume 15 vs 0 per FC × mode × routed silent voices (test held, envelope 0)
+    for f in (0, 512, 1024, 1408, 2047):
+        for m in (0, 1, 2, 3, 4):
+            for r in (0, 1, 3, 7):
+                seg(f'vol_{f}_{m}_{r}', fc(f, 0, r), (0x18, m << 4 | 15, m << 4))
+    # routing toggles at vol 15: none vs 1/2/3 routed voices
+    for f in (1024, 1408, 2047):
+        for m in (1, 2, 3):
+            for r in (1, 3, 7, 2, 4):
+                seg(f'route_{f}_{m}_{r}', fc(f, 0, 0) + [(0x18, m << 4 | 15)], (0x17, 0, r))
+    # voice state of the routed voices: waveform 0 without test, noise released
+    for name, st in (('w0', [(v(n, 4), 0x00) for n in (1, 2, 3)]),
+                     ('noise3', [(v(3, 4), 0x80)])):
+        for m in (1, 3):
+            seg(f'state_{name}_{m}', fc(1408, 0, 7), (0x18, m << 4 | 15, m << 4))
+    # resonance
+    for res in (8, 15):
+        for m in (1, 3):
+            seg(f'res_{res}_{m}', fc(1408, res, 7), (0x18, m << 4 | 15, m << 4))
+    # volume steps in the Turbo Outrun state (vol 15 vs x)
+    to = fc(1408, 0, 7) + [(v(1, 0), 0x18), (v(1, 1), 0x02), (v(2, 0), 0x18), (v(2, 1), 0x02),
+                           (v(3, 0), 0xE6), (v(3, 1), 0xD4), (v(3, 4), 0x80)]
+    for m in (3, 1, 0):
+        for x in range(15):
+            seg(f'to_{m}_{x}', to, (0x18, m << 4 | 15, m << 4 | x))
+    unit('_end')
+    return segs
+
+
+SPECS = {'dc': spec_dc, 'dac': spec_dac, 'bleed': spec_bleed, 'digi': spec_digi}
 
 
 def delay(n):

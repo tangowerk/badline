@@ -193,11 +193,13 @@ pub const FILTER_6581: FilterProfile = FilterProfile {
     gh_fc: Smooth([
         -7.493, -0.0097022, -0.11804, -0.08975, 977.79, 108.01, -1.1481, 2039.1, 81.216,
     ]), // Fitted 2026-12-01 to the level/DC sweeps lvl1s2, lvl3, dclo/dcmid/dchi and ctl8
-    // (cutoff rms 14 % over all of them vs 40 % for the static profile).
+    // (cutoff rms 14 % over all of them vs 40 % for the static profile). S2d: a routed
+    // voice adds `OUTPUT_6581.filter_dc` = 0.45 U (was 0.25) to the input, so μref and
+    // `route_dc` moved by 0.2 U – Δμ, and with it the fit, is unchanged.
     level: Level {
-        mu_ref: 0.383,
+        mu_ref: 0.583,
         sigma_ref: 0.146,
-        route_dc: 0.479,
+        route_dc: 0.279,
         knee_shift: 77.0,
         knee_widen: 65.0,
         width_floor: 0.724,
@@ -556,12 +558,12 @@ mod level_tests {
         // reference point = static profile
         assert_eq!(f(1024, lv.mu_ref, lv.sigma_ref), p.cutoff(1024, 0));
         // small signals: knee sharper, lower cutoff (lvl1s2: 572 Hz vs 750 Hz)
-        assert!(f(1024, 0.286, 0.04) < 0.85 * f(1024, lv.mu_ref, lv.sigma_ref));
+        assert!(f(1024, 0.486, 0.04) < 0.85 * f(1024, lv.mu_ref, lv.sigma_ref));
         // DC lowers the cutoff above the knee (dchi FC 1536: 5.8-6.4 kHz vs 8.6 kHz)
-        let hi = f(1536, 0.383 + 0.984 + lv.route_dc, 0.146);
+        let hi = f(1536, lv.mu_ref + 0.984 + lv.route_dc, 0.146);
         assert!(hi < 0.8 * f(1536, lv.mu_ref, lv.sigma_ref), "{hi}");
         // loud input opens the knee (lvl3 FC 1024: 2.2 kHz)
-        assert!(f(1024, 1.533 + 2.0 * lv.route_dc, 0.5) > 1500.0);
+        assert!(f(1024, lv.mu_ref + 1.15 + 2.0 * lv.route_dc, 0.5) > 1500.0);
     }
 
     #[test]
