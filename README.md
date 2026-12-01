@@ -117,47 +117,20 @@ is no stutter and no crackling.
   CPU, with a DOS on top of a D64/G64 image or a host directory – files (PRG/SEQ/USR,
   REL records with side sectors), channel 15 commands (N/S/R/C/V/I, P, B-R/B-W/B-A/
   B-F/B-P, U1/U2, M-R/M-W) and direct-access buffers. KERNAL LOAD/SAVE are trapped
-  (instant) unless `--no-traps`. Behaviour is checked against the true-drive 1541
-  running the original DOS (`tests/vdrive_vs_1541.rs`). No fast loaders (no M-E).
-- VICE testprogs runner (`badline testprogs`): exit-code and screenshot tests,
-  checked against a baseline of known failures – 935 of 994 runnable tests pass
-  (several of the rest fail on x64sc too); x64sc oracle tooling for state diffs
-  (`cargo xtask oracle`).
+  (instant) unless `--no-traps`. Behaves like a real 1541 running the original
+  DOS. No fast loaders (no M-E).
+- Passes 935 of 994 runnable VICE testprogs (several of the rest fail on VICE
+  itself).
 - ~250 MHz on a bare CPU, ~33× PAL realtime as a full C64 at the BASIC prompt and
-  ~20× in a heavy scenario (sprites, raster splits, three SID voices, 48 kHz audio;
-  `badline bench --heavy`, `cargo xtask bench-vs-x64sc`) on a modern desktop.
+  ~20× in a heavy scenario (sprites, raster splits, three SID voices, 48 kHz audio)
+  on a modern desktop.
 
-## Build & test
+## Build
 
 ```sh
 cargo build --release  # Linux needs libasound2-dev and libudev-dev
 cargo build --release -p badline-cli --no-default-features   # headless, no GUI deps
-cargo xtask fetch      # downloads third-party test data into testdata/ (~1.1 GB)
-cargo test --workspace
 ```
-
-Test data is never committed; `xtask fetch` pins upstream commits and checksums.
-
-The VICE testprogs run as part of `cargo test` (needs ROMs in `roms/`) against
-`crates/badline-cli/tests/testprogs-baseline.txt`: only tests outside the baseline
-run by default (`BADLINE_TESTPROGS_ALL=1` runs all, `BADLINE_TESTPROGS=<substr>`
-filters). With a local x64sc (VICE ≥ 3.6) as black-box oracle:
-
-```sh
-cargo xtask oracle some.prg [--sync exit|<pc>[:hits]]   # diff regs/RAM/IO/frame vs x64sc
-cargo xtask vice-suite [--all] [filter…]                # tag baseline tests x64sc fails too
-```
-
-An Ultimate 64 on the LAN serves as a second black-box oracle for the SID
-(`BADLINE_U64_HOST=<ip>`, optional `BADLINE_U64_PASSWORD`):
-
-```sh
-cargo xtask u64-oracle probe.prg --dump C000:512 [--audio 2] [--profile 6581]
-```
-
-The probe PRG signals completion by writing `$A5` to `$02` (`--done ADDR=VAL`); RAM
-ranges are compared against badline, the U64's audio stream (multicast) is saved as
-WAV. Configuration changes are volatile and reverted after each run.
 
 ## CLI
 
@@ -171,8 +144,6 @@ badline c64 --disk ./folder --type 'LOAD"$",8\n'             # virtual drive on 
 badline sid tune.sid --song 2 --seconds 60 --wav out.wav     # play a SID tune headless
 badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
 badline bench [--c64|--heavy]                               # speed vs PAL realtime
-badline testprogs [filter…] [-v]                             # VICE testprogs vs baseline
-badline fastloaders [filter]                                 # fast-loader smoke tests
 badline mcp                                                  # MCP server on 127.0.0.1:6464/mcp
 ```
 
