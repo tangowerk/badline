@@ -1,5 +1,5 @@
 ; OSC3 sweep probe for M6b (own code). Generated per run by `cargo xtask u64-waves`:
-; the placeholders BASE, CTRL, FREQ and the ;DELAY line are filled in before acme runs.
+; the placeholders BASE, CTRL, FREQ, PWIDTH and the ;DELAY line are filled in before acme runs.
 ; Voice 3 of the SID at BASE runs waveform CTRL at frequency FREQ from a test-bit reset;
 ; OSC3 is read every 14 cycles (24 at a page change) into $1000-$4FFF (16384 reads).
 ; Screen off (no bad lines), interrupts off. Done flag: $02 = $A5.
@@ -18,8 +18,11 @@
         sta $d015
         sta $d418
         sta $d438
-        sta BASE+$10       ; pw = 0: pulse always high
+        lda #<PWIDTH       ; pulse width (0: pulse always high)
+        sta BASE+$10
+        lda #>PWIDTH
         sta BASE+$11
+        lda #0
         sta BASE+$13
         sta BASE+$14
         lda #<FREQ

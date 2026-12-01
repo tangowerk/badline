@@ -27,7 +27,7 @@ const FREQ: u16 = 73;
 const DELAYS: [u32; 14] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 
 pub fn usage() -> &'static str {
-    "usage: cargo xtask u64-waves sweep <6581|8580> <label> [ctrl,…] [--delays d,…] [--freq N] \
+    "usage: cargo xtask u64-waves sweep <6581|8580> <label> [ctrl,…] [--delays d,…] [--freq N] [--pw HEX] \
      | u64-waves pair [--freq N] | u64-waves tables <label> \
      | u64-waves verify <6581|8580> <label> [ctrl,…] [--freq N] [--delays d,…] [--offline] \
      | u64-waves noise <6581|8580> <label> [--reset-frames N] [--offline]"
@@ -48,7 +48,7 @@ pub fn data_dir() -> PathBuf {
 }
 
 /// Assemble the sweep probe for one configuration.
-pub fn probe(base: u16, ctrl: u8, freq: u16, delay: u32) -> Result<Vec<u8>, String> {
+pub fn probe(base: u16, ctrl: u8, freq: u16, pw: u16, delay: u32) -> Result<Vec<u8>, String> {
     let src = std::fs::read_to_string(crate::root().join("xtask/probes/osc3-sweep.asm"))
         .map_err(|e| e.to_string())?;
     let mut d = String::new();
@@ -67,10 +67,13 @@ pub fn probe(base: u16, ctrl: u8, freq: u16, delay: u32) -> Result<Vec<u8>, Stri
         .replace(";DELAY\n", &d)
         .replace("BASE", &format!("${base:04x}"))
         .replace("CTRL", &format!("${ctrl:02x}"))
-        .replace("FREQ", &format!("{freq}"));
+        .replace("FREQ", &format!("{freq}"))
+        .replace("PWIDTH", &format!("{pw}"));
     let dir = crate::root().join("target/u64/build");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let asm = dir.join(format!("sweep-{base:04x}-{ctrl:02x}-{freq}-{delay}.asm"));
+    let asm = dir.join(format!(
+        "sweep-{base:04x}-{ctrl:02x}-{freq}-{pw}-{delay}.asm"
+    ));
     let prg = asm.with_extension("prg");
     std::fs::write(&asm, src).map_err(|e| e.to_string())?;
     let st = Command::new("acme")
@@ -152,6 +155,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut base_override: Option<u16> = None;
     let mut offline = false;
     let mut reset_frames: Option<u16> = None;
+    let mut pw: u16 = 0;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -164,6 +168,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("{e}"))?
             }
             "--offline" => offline = true,
+            "--pw" => {
+                let v = it.next().ok_or("--pw HEX")?;
+                pw = u16::from_str_radix(v.trim_start_matches('$'), 16)
+                    .map_err(|e| format!("{e}"))?
+            }
             "--reset-frames" => {
                 reset_frames = Some(
                     it.next()
@@ -187,7 +196,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let dir = data_dir().join(format!("pair-f{freq}"));
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             for &d in &delays {
-                let (accs, vals) = pairing(&probe(0xD400, 0x20, freq, d)?)?;
+                let (accs, vals) = pairing(&probe(0xD400, 0x20, freq, 0, d)?)?;
                 let bad = accs
                     .iter()
                     .zip(&vals)
@@ -205,7 +214,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 Some(s) => parse_list(s, 16)?.into_iter().map(|c| c as u8).collect(),
                 None => vec![0x30, 0x50, 0x60, 0x70],
             };
-            verify(chip, label, &ctrls, freq, &delays, offline)
+            verify(chip, label, &ctrls, freq, pw, &delays, offline)
         }
         Some("tables") => tables(pos.get(1).ok_or(usage())?, freq),
         Some("noise") => {
@@ -230,7 +239,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             let t0 = Instant::now();
             for &c in &ctrls {
                 for &d in &delays {
-                    let data = run_u64(&u, &probe(base, c, freq, d)?)?;
+                    let data = run_u64(&u, &probe(base, c, freq, pw, d)?)?;
                     let name = format!("c{c:02x}-f{freq}-d{d}.bin");
                     std::fs::write(dir.join(&name), &data).map_err(|e| e.to_string())?;
                 }
@@ -391,6 +400,7 @@ fn verify(
     label: &str,
     ctrls: &[u8],
     freq: u16,
+    pw: u16,
     delays: &[u32],
     offline: bool,
 ) -> Result<(), String> {
@@ -406,7 +416,7 @@ fn verify(
     let (mut total, mut bad) = (0usize, 0usize);
     for &c in ctrls {
         for &d in delays {
-            let prg = probe(base, c, freq, d)?;
+            let prg = probe(base, c, freq, pw, d)?;
             let file = dir.join(format!("c{c:02x}-f{freq}-d{d}.bin"));
             let theirs = match &u {
                 Some(u) => {
