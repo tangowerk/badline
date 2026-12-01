@@ -863,21 +863,18 @@ impl State {
                         return Err("no pen on the screen yet: give x and y".into());
                     }
                     if let Some(k) = a.get("kind").and_then(Value::as_str) {
-                        p.kind = match k {
-                            "up" => PenKind::ButtonUp,
-                            "left" => PenKind::ButtonLeft,
-                            "none" => PenKind::NoButton,
-                            "potx" => PenKind::ButtonPotX,
-                            "poty" => PenKind::ButtonPotY,
-                            k => {
-                                return Err(format!(
-                                    "kind must be up, left, none, potx or poty, got {k}"
-                                ));
-                            }
-                        };
+                        p.kind = PenKind::by_name(k).ok_or_else(|| {
+                            format!(
+                                "kind must be up, left, none, potx, poty, datel, magnum, \
+                                 stack or inkwell, got {k}"
+                            )
+                        })?;
                     }
                     if let Some(b) = a.get("button").and_then(Value::as_bool) {
                         p.button = b;
+                    }
+                    if let Some(b) = a.get("button2").and_then(Value::as_bool) {
+                        p.button2 = b;
                     }
                     if let Some(l) = a.get("min_luma").map(num).transpose()? {
                         p.min_luma = l.min(32) as u8;
@@ -1247,8 +1244,8 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"port":{"type":"integer","enum":[1,2]},"up":{"type":"boolean"},"down":{"type":"boolean"},"left":{"type":"boolean"},"right":{"type":"boolean"},"fire":{"type":"boolean"},"cycles":{"type":["string","integer"]},"release":{"type":"boolean"}}}},
         {"name":"port_device","description":"C64 POT devices in control port 1 or 2 (joysticks stay connected in parallel): device 'none', 'paddles' (a/b = positions 0-255, fire_a/fire_b = buttons on joystick Left/Right), 'mouse' (Commodore 1351 proportional mode: dx/dy move it in mouse steps, left = fire, right = Up) or 'koala' (Koala Pad: absolute x/y 0-255, left/right buttons). Fields not given keep their value; without `device` the current one is updated. The SID sees the POT lines of the ports CIA1 PA6 (port 1) / PA7 (port 2) select, one 512-cycle period late. Optionally runs `cycles`. Returns the device and POTX/POTY.",
          "inputSchema":{"type":"object","properties":{"port":{"type":"integer","enum":[1,2]},"device":{"type":"string","enum":["none","paddles","mouse","koala"]},"a":{"type":"integer"},"b":{"type":"integer"},"fire_a":{"type":"boolean"},"fire_b":{"type":"boolean"},"dx":{"type":"integer"},"dy":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"left":{"type":"boolean"},"right":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
-        {"name":"lightpen","description":"C64 light pen in control port 1: hold it at (x, y) in screenshot coordinates (same crop and scale as `screenshot`, defaults 'visible' and 2). It fires when the beam draws that pixel with luma level >= min_luma (0..32, default 8 = any color but black; 0 = always, like x64sc), latching $D013 = X/2, $D014 = line once per frame. kind: button wired to joystick 'up' (default), 'left', 'none', or a POT line of port 1 ('potx'/'poty', POT-trigger guns: pressed = count 0); button=true/false presses it. Fields not given keep their value; remove=true takes the pen away. Optionally runs `cycles`. Returns the pen and $D013/$D014/ILP.",
-         "inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer"},"kind":{"type":"string","enum":["up","left","none","potx","poty"]},"button":{"type":"boolean"},"min_luma":{"type":"integer"},"remove":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
+        {"name":"lightpen","description":"C64 light pen in control port 1: hold it at (x, y) in screenshot coordinates (same crop and scale as `screenshot`, defaults 'visible' and 2). It fires when the beam draws that pixel with luma level >= min_luma (0..32, default 8 = any color but black; 0 = always, like x64sc), latching $D013 = X/2, $D014 = line once per frame. kind: button wired to joystick 'up' (default), 'left', 'none', a POT line of port 1 ('potx'/'poty': pressed = count 0), or a device kind measured on x64sc 3.10: 'datel' (button Left, reports X+20 px / 5 lines up), 'magnum' (Magnum Light Phaser: trigger POTY, X+30 px / 10 lines up), 'stack' (Stack Light Rifle: trigger Left, X+20 px), 'inkwell' (button Left + button2 POTY, X+20 px); button=true/false presses it, button2 the Inkwell's second button. Fields not given keep their value; remove=true takes the pen away. Optionally runs `cycles`. Returns the pen and $D013/$D014/ILP.",
+         "inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer"},"kind":{"type":"string","enum":["up","left","none","potx","poty","datel","magnum","stack","inkwell"]},"button":{"type":"boolean"},"button2":{"type":"boolean"},"min_luma":{"type":"integer"},"remove":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
         {"name":"write_memory","description":"Write bytes (hex string, e.g. 'A9 01 8D 00 04') through the CPU view (C64: RAM under ROMs, I/O registers when banked in).",
          "inputSchema":{"type":"object","properties":{"address":addr,"hex":{"type":"string"}},"required":["address","hex"]}},
         {"name":"read_memory","description":"Hex dump of memory (VICE monitor style), up to 4096 bytes. view: 'cpu' (default, current banking incl. ROM/I/O), 'ram' (C64: underlying RAM), 'drive8'/'drive9' (1541 CPU view: RAM, VIAs, DOS ROM).",

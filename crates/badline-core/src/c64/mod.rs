@@ -465,9 +465,12 @@ impl C64 {
             _ => 0,
         };
         let pen_pot = match pen {
-            Some(p) if p.button => p.kind.button_pot(),
+            Some(p) if p.button && p.kind.button_pot().is_some() => p.kind.button_pot(),
+            Some(p) if p.button2 => p.kind.button2_pot(),
             _ => None,
         };
+        let (dx, dy) = pen.map_or((0, 0), |p| p.kind.offset());
+        self.bus.vic.set_pen_offset(dx, dy);
         if pen_pot != self.bus.input.pen_pot {
             self.bus.input.pen_pot = pen_pot;
             self.bus.update_pots();

@@ -90,3 +90,44 @@ fn pen_button_pulls_its_joystick_line() {
         assert_eq!(m.bus.cia1_pins().1 & 0x05, 0x05);
     }
 }
+
+/// Pen/gun kinds measured black-box on x64sc 3.10 (M6d S2): latch offsets against the
+/// plain pen and the lines their buttons pull (joystick Left, POTY).
+#[test]
+fn device_kinds_offsets_and_lines() {
+    let Some(mut m) = probe() else { return };
+    let mut base = pen(194, 130);
+    base.min_luma = 0;
+    let (x0, y0, _) = measure(&mut m, base, 4);
+    for (kind, dx, dy) in [
+        (PenKind::Datel, 10i16, -5i16),
+        (PenKind::MagnumPhaser, 15, -10),
+        (PenKind::StackRifle, 10, 0),
+        (PenKind::Inkwell, 10, 0),
+    ] {
+        let mut p = base;
+        p.kind = kind;
+        let (x, y, n) = measure(&mut m, p, 4);
+        assert!(n >= 3, "{kind:?} latches");
+        assert_eq!((x as i16 - x0 as i16, y as i16 - y0 as i16), (dx, dy), "{kind:?}");
+    }
+    // Stack: trigger on Left
+    let mut p = base;
+    p.kind = PenKind::StackRifle;
+    p.button = true;
+    m.set_lightpen(Some(p));
+    assert_eq!(m.bus.cia1_pins().1 & 0x04, 0);
+    // Magnum: trigger pulls POTY of port 1 to 0 (port 1 selected via PA6)
+    p.kind = PenKind::MagnumPhaser;
+    m.set_lightpen(Some(p));
+    assert_eq!(m.bus.cia1_pins().1 & 0x04, 0x04);
+    assert_eq!(m.bus.input.pot_lines()[0], [None, Some(0)]);
+    // Inkwell: button 2 on POTY
+    p.kind = PenKind::Inkwell;
+    p.button = false;
+    p.button2 = true;
+    m.set_lightpen(Some(p));
+    assert_eq!(m.bus.input.pot_lines()[0], [None, Some(0)]);
+    m.set_lightpen(None);
+    assert_eq!(m.bus.input.pot_lines()[0], [None, None]);
+}

@@ -365,6 +365,8 @@ pub struct Vic {
     pen_col: u16,
     pen_line: u16,
     pen_min_luma: u8,
+    /// Latch offset of the pen/gun kind (pixels, lines; x64sc black box, M6d S2).
+    pen_off: (i16, i16),
     pen_hold: u8,
 
     /// Value read in the last φ1 access (seen by the CPU as open bus).
@@ -452,6 +454,7 @@ impl Vic {
             pen_col: 0,
             pen_line: 0,
             pen_min_luma: 0,
+            pen_off: (0, 0),
             pen_hold: 0,
             phi1_data: 0xFF,
             frame: 0,
@@ -907,6 +910,12 @@ impl Vic {
     /// taken as zero, like x64sc's pens with a button on Up/Left (black-box).
     ///
     /// [`palette::luma_level`]: super::palette::luma_level
+    /// Latch offset of the pen kind: the device reports (dx, dy) away from the pixel
+    /// that triggers it.
+    pub fn set_pen_offset(&mut self, dx: i16, dy: i16) {
+        self.pen_off = (dx, dy);
+    }
+
     pub fn set_pen(&mut self, pen: Option<(u16, u16, u8)>) {
         self.pen_cycle = 0;
         if let Some((col, line, min_luma)) = pen {
@@ -939,8 +948,10 @@ impl Vic {
             return;
         }
         if !self.lp_low && !self.lp_triggered {
-            let x = (X_ORIGIN + self.pen_col) % X_WRAP;
-            self.lightpen_latch(x, self.pen_line);
+            let (dx, dy) = self.pen_off;
+            let x = (X_ORIGIN as i32 + self.pen_col as i32 + dx as i32).rem_euclid(X_WRAP as i32);
+            let y = (self.pen_line as i32 + dy as i32).rem_euclid(LINES as i32);
+            self.lightpen_latch(x as u16, y as u16);
         }
         self.lp_low = true;
         self.pen_hold = PEN_PULSE;
