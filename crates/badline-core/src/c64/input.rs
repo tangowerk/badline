@@ -154,7 +154,124 @@ pub struct Input {
     pub joy2: u8,
     /// Light pen button lines in port 1 (ORed with `joy1`, see [`LightPen`]).
     pub pen_joy: u8,
+    /// Button lines of the POT devices in port 1 and 2 (ORed with `joy1`/`joy2`).
+    pub dev_joy: [u8; 2],
+    /// POT devices in control port 1 and 2 (M6d S2).
+    pub pot_dev: [PotDevice; 2],
+    /// Light pen button on a POT line of port 1 (0 = POTX, 1 = POTY), pressed.
+    pub pen_pot: Option<usize>,
     pub restore: bool,
+}
+
+/// A device on the POTX/POTY lines of a control port (M6d S2). Values are the counts the
+/// SID measures (0-255; 255 = open line / nothing connected).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PotDevice {
+    #[default]
+    None,
+    /// Two paddles: POTX = paddle A, POTY = paddle B; fire buttons on joystick Left (A)
+    /// and Right (B).
+    Paddles { pos: [u8; 2], fire: [bool; 2] },
+    /// Commodore 1351 in proportional mode: POTX/POTY carry the position modulo 64 in
+    /// bits 1-6 (bit 0 is noise on the real mouse – 0 here, bit 7 unused); left button =
+    /// fire, right button = Up.
+    Mouse1351 {
+        x: u16,
+        y: u16,
+        left: bool,
+        right: bool,
+    },
+    /// Koala Pad: absolute X/Y on POTX/POTY, buttons on joystick Left and Right (verify).
+    Koala {
+        x: u8,
+        y: u8,
+        left: bool,
+        right: bool,
+    },
+}
+
+impl PotDevice {
+    /// Device names for UIs/CLIs: none, paddles, mouse, koala (fresh state).
+    pub const NAMES: [&'static str; 4] = ["none", "paddles", "mouse", "koala"];
+
+    pub fn by_name(name: &str) -> Option<PotDevice> {
+        Some(match name {
+            "none" => PotDevice::None,
+            "paddles" => PotDevice::Paddles {
+                pos: [128; 2],
+                fire: [false; 2],
+            },
+            "mouse" => PotDevice::Mouse1351 {
+                x: 0,
+                y: 0,
+                left: false,
+                right: false,
+            },
+            "koala" => PotDevice::Koala {
+                x: 128,
+                y: 128,
+                left: false,
+                right: false,
+            },
+            _ => return None,
+        })
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            PotDevice::None => "none",
+            PotDevice::Paddles { .. } => "paddles",
+            PotDevice::Mouse1351 { .. } => "mouse",
+            PotDevice::Koala { .. } => "koala",
+        }
+    }
+
+    /// POTX/POTY counts (`None` = open line).
+    pub fn pots(&self) -> [Option<u8>; 2] {
+        match *self {
+            PotDevice::None => [None, None],
+            PotDevice::Paddles { pos, .. } => [Some(pos[0]), Some(pos[1])],
+            PotDevice::Mouse1351 { x, y, .. } => {
+                [Some(((x & 63) as u8) << 1), Some(((y & 63) as u8) << 1)]
+            }
+            PotDevice::Koala { x, y, .. } => [Some(x), Some(y)],
+        }
+    }
+
+    /// Joystick lines pulled by the device's buttons.
+    pub fn joy_bits(&self) -> u8 {
+        let b = |on: bool, bit: u8| if on { bit } else { 0 };
+        match *self {
+            PotDevice::None => 0,
+            PotDevice::Paddles { fire, .. } => b(fire[0], JOY_LEFT) | b(fire[1], JOY_RIGHT),
+            PotDevice::Mouse1351 { left, right, .. } => b(left, JOY_FIRE) | b(right, JOY_UP),
+            PotDevice::Koala { left, right, .. } => b(left, JOY_LEFT) | b(right, JOY_RIGHT),
+        }
+    }
+}
+
+/// Combined POT count of the control ports selected by CIA1 PA6 (port 1) and PA7 (port
+/// 2) through the 4066 switches: the selected lines are in parallel, so their
+/// resistances (∝ counts) combine like parallel resistors; open lines read 255.
+pub fn pot_mux(pa: u8, lines: [[Option<u8>; 2]; 2], axis: usize) -> u8 {
+    let mut g = 0.0f64;
+    let mut any = false;
+    for (port, sel) in [(0, 0x40), (1, 0x80)] {
+        if pa & sel != 0
+            && let Some(c) = lines[port][axis]
+        {
+            any = true;
+            if c == 0 {
+                return 0;
+            }
+            g += 1.0 / c as f64;
+        }
+    }
+    if any {
+        (1.0 / g).round().min(255.0) as u8
+    } else {
+        255
+    }
 }
 
 /// Where a light pen's button is wired in control port 1 (the pen itself always
@@ -168,6 +285,10 @@ pub enum PenKind {
     ButtonLeft,
     /// No button.
     NoButton,
+    /// Trigger on POTX of port 1 (POT-trigger guns, e.g. Magnum Light Phaser – verify).
+    ButtonPotX,
+    /// Trigger on POTY of port 1 (verify which guns).
+    ButtonPotY,
 }
 
 impl PenKind {
@@ -176,7 +297,16 @@ impl PenKind {
         match self {
             PenKind::ButtonUp => JOY_UP,
             PenKind::ButtonLeft => JOY_LEFT,
-            PenKind::NoButton => 0,
+            PenKind::NoButton | PenKind::ButtonPotX | PenKind::ButtonPotY => 0,
+        }
+    }
+
+    /// POT line (0 = POTX, 1 = POTY) the button pulls to a count of 0.
+    pub fn button_pot(self) -> Option<usize> {
+        match self {
+            PenKind::ButtonPotX => Some(0),
+            PenKind::ButtonPotY => Some(1),
+            _ => None,
         }
     }
 }
@@ -210,6 +340,15 @@ impl LightPen {
 }
 
 impl Input {
+    /// POT lines of both ports as the devices (and a POT-trigger pen) drive them.
+    pub fn pot_lines(&self) -> [[Option<u8>; 2]; 2] {
+        let mut l = [self.pot_dev[0].pots(), self.pot_dev[1].pots()];
+        if let Some(axis) = self.pen_pot {
+            l[0][axis] = Some(0);
+        }
+        l
+    }
+
     pub fn set_key(&mut self, key: Key, down: bool) {
         let bit = 1 << key.row;
         if down {
@@ -227,10 +366,10 @@ impl Input {
     /// driven levels), joystick 1 fire, or a pressed key in row 4 whose column is low.
     #[inline]
     pub fn lightpen_low(&self, pa: u8, pb: u8) -> bool {
-        if (pb & !(self.joy1 | self.pen_joy)) & 0x10 == 0 {
+        if (pb & !(self.joy1 | self.pen_joy | self.dev_joy[0])) & 0x10 == 0 {
             return true;
         }
-        let pa_drv = pa & !(self.joy2 & 0x1F);
+        let pa_drv = pa & !((self.joy2 | self.dev_joy[1]) & 0x1F);
         let rows = u64::from_le_bytes(self.matrix) & 0x1010_1010_1010_1010;
         rows != 0 && (0..8).any(|c| pa_drv & (1 << c) == 0 && self.matrix[c] & 0x10 != 0)
     }
@@ -239,8 +378,8 @@ impl Input {
     /// Pressed keys connect a column and a row line (wired-AND, one level deep;
     /// no ghosting through multiple keys yet).
     pub fn cia1_pins(&self, pa: u8, pb: u8) -> (u8, u8) {
-        let pa_drv = pa & !(self.joy2 & 0x1F);
-        let pb_drv = pb & !((self.joy1 | self.pen_joy) & 0x1F);
+        let pa_drv = pa & !((self.joy2 | self.dev_joy[1]) & 0x1F);
+        let pb_drv = pb & !((self.joy1 | self.pen_joy | self.dev_joy[0]) & 0x1F);
         let mut pa_pins = pa_drv;
         let mut pb_pins = pb_drv;
         for (col, &rows) in self.matrix.iter().enumerate() {

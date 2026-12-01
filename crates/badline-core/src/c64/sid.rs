@@ -752,6 +752,14 @@ pub struct Sid {
     v3_mute: bool,
     /// 8580 digi boost (hardware mod): extra mixer DC so $D418 writes are audible.
     digiboost: bool,
+    /// POT inputs (M6d S2): counts the external circuit produces now, the ones before
+    /// the last change, and the cycle of that change. The chip measures in 512-cycle
+    /// periods (256 discharge, 256 count); a read sees the count of the last finished
+    /// period, taken as the input at the start of its counting half (datasheet, verify
+    /// on the U64).
+    pot_in: [u8; 2],
+    pot_old: [u8; 2],
+    pot_at: u64,
     /// Mask for voice 3's waveform output into the mixer (0 while muted).
     v3_keep: usize,
     /// Some voice uses hard sync or ring modulation (voices clocked in lockstep).
@@ -806,6 +814,9 @@ impl Sid {
             mode_vol: 0,
             v3_mute: false,
             digiboost: false,
+            pot_in: [0xFF; 2],
+            pot_old: [0xFF; 2],
+            pot_at: 0,
             v3_keep: usize::MAX,
             lockstep: false,
             output: Output::new(OUTPUT_6581),
@@ -893,6 +904,27 @@ impl Sid {
             .set_out_scale([0, 1, 2].map(|i| self.output.out_scale(i)));
         self.update_routing();
         self.update_board();
+    }
+
+    /// New POT input counts from `now` on (only call on a change).
+    pub fn set_pot_input(&mut self, v: [u8; 2], now: u64) {
+        if v != self.pot_in {
+            // what reads see right now stays visible until the next period
+            self.pot_old = [self.pot(0, now), self.pot(1, now)];
+            self.pot_in = v;
+            self.pot_at = now;
+        }
+    }
+
+    /// POTX (0) / POTY (1) as read at `now`.
+    fn pot(&self, axis: usize, now: u64) -> u8 {
+        // counting half of the last finished period
+        let start = (now / 512).saturating_sub(1) * 512 + 256;
+        if self.pot_at <= start {
+            self.pot_in[axis]
+        } else {
+            self.pot_old[axis]
+        }
     }
 
     /// Digi boost (the common 8580 hardware mod, a DC into the mixer so volume-register
@@ -1162,8 +1194,7 @@ impl Sid {
     /// register, else the decaying bus value.
     fn value(&self, reg: u8, now: u64) -> (u8, bool) {
         match reg & 0x1F {
-            // No paddles connected (M6d).
-            0x19 | 0x1A => (0xFF, true),
+            0x19 | 0x1A => (self.pot(((reg & 1) ^ 1) as usize, now), true),
             0x1B => {
                 let v = &self.voices[2];
                 let out = match v.model {

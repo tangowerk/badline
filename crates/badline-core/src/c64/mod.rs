@@ -61,6 +61,8 @@ pub struct C64Bus {
     pub cpu_data: u8,
     /// Current cycle (for time-dependent behaviour like floating port bits).
     pub now: u64,
+    /// CIA1 PA6/PA7 as last applied to the POT mux (`update_pots`).
+    pot_mux: u8,
     map: Map,
 }
 
@@ -102,6 +104,7 @@ impl C64Bus {
             phi1_data: 0xFF,
             cpu_data: 0xFF,
             now: 0,
+            pot_mux: 3,
             map: pla::decode(Lines::from_mode(31)),
         };
         bus.update_map();
@@ -249,7 +252,11 @@ impl C64Bus {
             0x8..=0xB => self.color[(addr & 0x3FF) as usize] = value & 0x0F,
             0xC => {
                 self.cia1.sync(self.now);
-                self.cia1.write(reg, value)
+                self.cia1.write(reg, value);
+                // $DC00 / $DC02: PA6/PA7 switch the POT lines of the control ports.
+                if reg & 0x0D == 0 && self.pot_mux != self.cia1.pa_out() >> 6 {
+                    self.update_pots();
+                }
             }
             0xD => {
                 self.cia2.sync(self.now);
@@ -261,6 +268,16 @@ impl C64Bus {
             }
             _ => {}
         }
+    }
+
+    /// Feed the SID the POT counts of the ports selected by CIA1 PA6/PA7 (after a mux
+    /// or device change).
+    pub fn update_pots(&mut self) {
+        let pa = self.cia1.pa_out();
+        self.pot_mux = pa >> 6;
+        let lines = self.input.pot_lines();
+        let v = [0, 1].map(|axis| input::pot_mux(pa, lines, axis));
+        self.sid.set_pot_input(v, self.now);
     }
 
     /// VIC bank base address (CIA2 PA0/PA1 pins, inverted).
@@ -447,7 +464,42 @@ impl C64 {
             Some(p) if p.button => p.kind.button_bits(),
             _ => 0,
         };
+        let pen_pot = match pen {
+            Some(p) if p.button => p.kind.button_pot(),
+            _ => None,
+        };
+        if pen_pot != self.bus.input.pen_pot {
+            self.bus.input.pen_pot = pen_pot;
+            self.bus.update_pots();
+        }
         self.lightpen = pen;
+    }
+
+    /// Plug a POT device into control port 1 or 2 (`port` 0/1) or update its state
+    /// (paddle positions, mouse position, buttons). Joysticks stay connected in
+    /// parallel, like on the real port.
+    pub fn set_port_device(&mut self, port: usize, dev: input::PotDevice) {
+        self.bus.input.pot_dev[port] = dev;
+        self.bus.input.dev_joy[port] = dev.joy_bits();
+        self.bus.update_pots();
+    }
+
+    pub fn port_device(&self, port: usize) -> input::PotDevice {
+        self.bus.input.pot_dev[port]
+    }
+
+    /// Move a 1351 mouse in `port` by (dx, dy) mouse steps (y up = positive, as the
+    /// 1351 counts); no effect on other devices.
+    pub fn move_mouse(&mut self, port: usize, dx: i32, dy: i32) {
+        if let input::PotDevice::Mouse1351 { x, y, left, right } = self.bus.input.pot_dev[port] {
+            let dev = input::PotDevice::Mouse1351 {
+                x: x.wrapping_add(dx as u16),
+                y: y.wrapping_add(dy as u16),
+                left,
+                right,
+            };
+            self.set_port_device(port, dev);
+        }
     }
 
     pub fn lightpen(&self) -> Option<input::LightPen> {

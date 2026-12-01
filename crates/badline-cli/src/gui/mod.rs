@@ -203,6 +203,7 @@ impl App {
                     sid: self.cfg.machine.sid_model(),
                     board: self.cfg.audio.board(),
                     digiboost: self.cfg.audio.digiboost,
+                    ports: [0, 1].map(|p| self.cfg.input.port_device(p)),
                 };
                 let (tx, handle) =
                     emu::spawn(setup, Arc::clone(&self.shared), self.opts.file.take());

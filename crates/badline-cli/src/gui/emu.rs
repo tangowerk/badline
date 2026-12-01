@@ -174,6 +174,7 @@ pub enum Cmd {
     /// Board audio output stage (takes effect at once).
     Board(Board),
     Digiboost(bool),
+    PortDevice(usize, badline_core::c64::input::PotDevice),
     /// Re-read the directory of a drive.
     List(u8),
     /// `LOAD"<name>",<dev>,1` + RUN at the BASIC prompt.
@@ -199,6 +200,7 @@ pub struct Setup {
     pub sid: SidModel,
     pub board: Board,
     pub digiboost: bool,
+    pub ports: [badline_core::c64::input::PotDevice; 2],
 }
 
 /// What sits in a drive slot, carried across power cycles.
@@ -248,6 +250,9 @@ impl Emu {
                 c.set_sid_model(setup.sid);
                 c.set_sid_board(setup.board);
                 c.set_sid_digiboost(setup.digiboost);
+                for (i, d) in setup.ports.into_iter().enumerate() {
+                    c.set_port_device(i, d);
+                }
                 c
             },
             setup,
@@ -522,6 +527,11 @@ impl Emu {
                 self.c64.set_sid_board(board);
                 Ok(())
             }
+            Cmd::PortDevice(port, dev) => {
+                self.setup.ports[port] = dev;
+                self.c64.set_port_device(port, dev);
+                Ok(())
+            }
             Cmd::Digiboost(on) => {
                 self.setup.digiboost = on;
                 self.c64.set_sid_digiboost(on);
@@ -604,6 +614,9 @@ impl Emu {
         self.c64.set_sid_model(self.setup.sid);
         self.c64.set_sid_board(self.setup.board);
         self.c64.set_sid_digiboost(self.setup.digiboost);
+        for (i, d) in self.setup.ports.into_iter().enumerate() {
+            self.c64.set_port_device(i, d);
+        }
         for (i, m) in media.into_iter().enumerate() {
             let dev = 8 + i as u8;
             self.attach_slot(dev);

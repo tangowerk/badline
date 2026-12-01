@@ -827,6 +827,29 @@ impl Ui {
                 egui::Checkbox::new(&mut cfg.input.numpad_joystick, numpad_text),
             )
             .changed();
+        // POT devices (M6d S2): plugged in next to the joystick; positions/buttons come
+        // from MCP for now (host mouse coupling: backlog #20/#21).
+        for port in 0..2 {
+            ui.horizontal(|ui| {
+                ui.label(format!("Port {} device", port + 1));
+                let before = cfg.input.port_devices[port].clone();
+                egui::ComboBox::from_id_salt(("potdev", port))
+                    .selected_text(cfg.input.port_device(port).name())
+                    .show_ui(ui, |ui| {
+                        for n in badline_core::c64::input::PotDevice::NAMES {
+                            ui.selectable_value(
+                                &mut cfg.input.port_devices[port],
+                                n.to_string(),
+                                n,
+                            );
+                        }
+                    });
+                if cfg.input.port_devices[port] != before {
+                    self.emu(Cmd::PortDevice(port, cfg.input.port_device(port)));
+                    changed = true;
+                }
+            });
+        }
         ui.add_space(6.0);
         egui::Grid::new("pads").striped(true).show(ui, |ui| {
             if v.pads.is_empty() {
