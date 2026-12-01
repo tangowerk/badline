@@ -197,6 +197,8 @@ pub struct Voice {
     period_dirty: bool,
     /// Cycles left in which the gate/state pipelines still move.
     busy: u8,
+    /// Pulse comparator output of the previous cycle (the 6581's pulse output).
+    pulse_prev: bool,
 }
 
 impl Default for Voice {
@@ -242,6 +244,7 @@ impl Default for Voice {
             period: RATE_PERIOD[0],
             period_dirty: true,
             busy: 8,
+            pulse_prev: false,
         };
         v.noise_cache = v.noise_out();
         v
@@ -369,16 +372,12 @@ impl Voice {
     /// sweeps; the low nibble follows the plain AND where the table's bit 4 is set –
     /// not observable via OSC3, verify).
     #[inline(always)]
-    fn compute(&self, src_acc: u32, settled: bool) -> u16 {
+    fn compute(&self, src_acc: u32, settled: bool, high: bool) -> u16 {
         let acc = self.acc;
         // Ring: MSB EOR NOT source MSB (VICE ringmod readme, real HW).
         let flip = !src_acc & ((self.ring as u32) << 23);
         let saw = (acc >> 12) as u16;
-        let pulse = if self.ctrl & TEST != 0 || saw >= self.pw {
-            0xFFF
-        } else {
-            0
-        };
+        let pulse = if high { 0xFFF } else { 0 };
         let v = if self.table == 0 {
             let msb = (acc ^ flip) >> 23 & 1;
             let tri = (((acc ^ 0u32.wrapping_sub(msb)) >> 11) & 0xFFF) as u16;
@@ -390,6 +389,24 @@ impl Voice {
             t[!settled as usize][(((acc ^ flip) >> 12) & 0xFFF) as usize] & (pulse | self.m_pulse)
         };
         v & (self.noise_cache | self.m_noise)
+    }
+
+    /// Pulse comparator for the current accumulator (the test bit forces it high).
+    #[inline(always)]
+    fn pulse_cmp(&self) -> bool {
+        self.ctrl & TEST != 0 || (self.acc >> 12) as u16 >= self.pw
+    }
+
+    /// Pulse output this cycle given the comparator `cmp`. 6581: the output lags the
+    /// accumulator by one cycle (latched comparator; VICE waveforms-40-6581 and
+    /// oscsample1-6581 real-HW references, our U64 6581).
+    #[inline(always)]
+    fn pulse_high(&self, cmp: bool) -> bool {
+        if self.model == SidModel::Mos6581 {
+            self.pulse_prev
+        } else {
+            cmp
+        }
     }
 
     /// The table index (accumulator bits 23..12) has not changed for `settle` cycles:
@@ -404,6 +421,9 @@ impl Voice {
     /// 6581 sweeps never show the upper half – SPEC M6b).
     #[inline(always)]
     fn clock_wave(&mut self, src_acc: u32) {
+        let cmp = self.pulse_cmp();
+        let high = self.pulse_high(cmp);
+        self.pulse_prev = cmp;
         if self.ctrl & 0xF0 == 0 {
             if self.wave0_cycles < WAVE0_FADE_CYCLES {
                 self.wave0_cycles += 1;
@@ -413,7 +433,7 @@ impl Voice {
             return;
         }
         self.wave0_cycles = 0;
-        let v = self.compute(src_acc, self.settled());
+        let v = self.compute(src_acc, self.settled(), high);
         if self.saw_pulldown && v & 0x800 == 0 {
             self.acc &= !0x80_0000;
         }
@@ -425,7 +445,7 @@ impl Voice {
         if self.ctrl & 0xF0 == 0 {
             return self.out;
         }
-        self.compute(src_acc, self.settled())
+        self.compute(src_acc, self.settled(), self.pulse_high(self.pulse_cmp()))
     }
 
     /// Decode the waveform selection after a control register write.
@@ -946,6 +966,32 @@ mod tests {
             out.push(s.read(0x1B, at + 4));
         }
         out
+    }
+
+    /// OSC3 of voice 3 running `ctrl` at freq $1000 (the 12-bit index steps once per
+    /// cycle) with pulse width 16, read `k` cycles after the test-bit release.
+    fn osc3_after(model: SidModel, ctrl: u8, k: u64) -> u8 {
+        let mut s = sid();
+        s.set_model(model);
+        s.write(0x0F, 0x10, 0);
+        s.write(0x10, 16, 0);
+        s.write(0x11, 0, 0);
+        s.write(0x12, ctrl | TEST, 1);
+        s.write(0x12, ctrl, 10);
+        s.read(0x1B, 10 + k)
+    }
+
+    #[test]
+    fn pulse_lags_sawtooth_on_6581() {
+        for model in [SidModel::Mos6581, SidModel::Mos8580] {
+            // First read where the sawtooth shows index 16 (OSC3 $01).
+            let k = (0..64)
+                .find(|&k| osc3_after(model, SAW, k) == 0x01)
+                .unwrap();
+            let lag = model == SidModel::Mos6581;
+            assert_eq!(osc3_after(model, PULSE, k), if lag { 0 } else { 0xFF });
+            assert_eq!(osc3_after(model, PULSE, k + 1), 0xFF);
+        }
     }
 
     #[test]

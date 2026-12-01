@@ -1,9 +1,10 @@
-; SID digital-part probe for M6b S2 (own code). BASE = SID address (placeholder).
+; SID digital-part probe for M6b S2 (own code). BASE = SID address, STEP = frames per
+; read (placeholders).
 ; A) noise fill: run noise for a while (register holds 0s and 1s), then hold the test
-;    bit and read OSC3 once per frame for 600 frames -> how fast the bits fill with 1s.
+;    bit and read OSC3 every STEP frames, 600 times -> how fast the bits fill with 1s.
 ;    Three runs with different start states: $C000, $C258, $C4B0 (600 bytes each).
 ; B) waveform 0 fade: pulse with pulse width 0 (OSC3 = $FF), then waveform 0 and read
-;    OSC3 once per frame for 600 frames -> $C800.
+;    OSC3 every STEP frames, 600 times -> $C800.
 ;    Then the same from sawtooth at a frozen accumulator (test bit off, freq 0) -> $CA58.
 ; Screen off, interrupts off, reads at raster line 256 (no DMA polling while running).
 ; Done flag: $02 = $A5.
@@ -106,7 +107,8 @@ read600:
         lda #>600
         sta cnt+1
         ldy #0
-rl:     jsr frame1
+rl:     lda #STEP
+        jsr frames
         lda BASE+$1b
         sta ($fb),y
         iny
