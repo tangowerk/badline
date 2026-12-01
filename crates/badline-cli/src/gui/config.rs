@@ -87,6 +87,14 @@ pub struct AudioConfig {
     /// 0..=100 %.
     pub volume: u8,
     pub mute: bool,
+    /// Board output stage: "auto", "250407", "250469" or "off".
+    pub board: String,
+}
+
+impl AudioConfig {
+    pub fn board(&self) -> badline_core::c64::sid::Board {
+        badline_core::c64::sid::Board::parse(&self.board).unwrap_or_default()
+    }
 }
 
 impl Default for AudioConfig {
@@ -94,6 +102,7 @@ impl Default for AudioConfig {
         AudioConfig {
             volume: 100,
             mute: false,
+            board: "auto".into(),
         }
     }
 }

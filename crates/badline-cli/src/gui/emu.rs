@@ -13,7 +13,7 @@ use badline_core::PAL_CPU_HZ;
 use badline_core::c64::C64;
 use badline_core::c64::kernal::ascii_to_petscii;
 use badline_core::c64::roms::Roms;
-use badline_core::c64::sid::SidModel;
+use badline_core::c64::sid::{Board, SidModel};
 use badline_core::c64::vic::{FB_HEIGHT, FB_WIDTH};
 use badline_core::drive::DosRom;
 use badline_core::media::Disk;
@@ -171,6 +171,8 @@ pub enum Cmd {
     Traps(bool),
     /// SID chip for the next power cycle.
     Sid(SidModel),
+    /// Board audio output stage (takes effect at once).
+    Board(Board),
     /// Re-read the directory of a drive.
     List(u8),
     /// `LOAD"<name>",<dev>,1` + RUN at the BASIC prompt.
@@ -194,6 +196,7 @@ pub struct Setup {
     pub traps: bool,
     pub volume: f32,
     pub sid: SidModel,
+    pub board: Board,
 }
 
 /// What sits in a drive slot, carried across power cycles.
@@ -241,6 +244,7 @@ impl Emu {
             c64: {
                 let mut c = C64::new(setup.roms.clone());
                 c.set_sid_model(setup.sid);
+                c.set_sid_board(setup.board);
                 c
             },
             setup,
@@ -510,6 +514,11 @@ impl Emu {
                 self.setup.sid = model;
                 Ok(())
             }
+            Cmd::Board(board) => {
+                self.setup.board = board;
+                self.c64.set_sid_board(board);
+                Ok(())
+            }
             Cmd::Traps(on) => {
                 self.setup.traps = on;
                 for dev in 8..=9 {
@@ -585,6 +594,7 @@ impl Emu {
         let media = [self.take_media(8), self.take_media(9)];
         self.c64 = C64::new(self.setup.roms.clone());
         self.c64.set_sid_model(self.setup.sid);
+        self.c64.set_sid_board(self.setup.board);
         for (i, m) in media.into_iter().enumerate() {
             let dev = 8 + i as u8;
             self.attach_slot(dev);

@@ -30,6 +30,130 @@ const BUS_DECAY_CYCLES: u64 = 0x2000;
 /// Output sample level of 1 U (one voice from $000 to $FFF at envelope $FF, volume 15).
 const OUTPUT_LEVEL: f64 = 0.4;
 
+/// C64 board audio stage behind SID pin 27 (schematics 251138 for assembly 250407,
+/// 250469 rev. B): pull-down 1 kΩ, 10 kΩ + 1000 pF low-pass into a 2SC1815 emitter
+/// follower (1 kΩ), 10 µF coupling capacitor to the A/V jack. Both boards have the same
+/// values; the 250469's 470 pF base-emitter capacitor is bootstrapped by the follower
+/// (gain ≈ 1) and does nothing audible, its missing pull-down on 8580 boards only moves
+/// the DC bias. So both boards share one linear model.
+const BOARD_LP_HZ: f64 = 1.0 / (2.0 * std::f64::consts::PI * 10_000.0 * 1000e-12);
+/// Coupling capacitor into the load at the jack: 10 µF into an assumed 10 kΩ input
+/// (monitor/amplifier; not on the schematic – verify). Also used without a board stage
+/// as the DC blocker.
+const BOARD_HP_HZ: f64 = 1.0 / (2.0 * std::f64::consts::PI * 10e-6 * 10_000.0);
+
+/// First-order RC low-pass at the sample rate (on top of the boxcar average of the
+/// cycles). A matched pole alone falls short near Nyquist (−1.7 instead of −3 dB at
+/// 15.9 kHz at 48 kHz), so one pole + one zero: gain 1 at DC, the analog magnitude at
+/// the corner and at Nyquist.
+#[derive(Clone, Copy, Debug, Default)]
+struct BoardLp {
+    on: bool,
+    b0: f64,
+    b1: f64,
+    a1: f64,
+    x1: f64,
+    y1: f64,
+}
+
+impl BoardLp {
+    fn new(fc: f64, rate: f64) -> BoardLp {
+        let analog = |f: f64| 1.0 / (1.0 + (f / fc) * (f / fc));
+        let gn = analog(rate / 2.0).sqrt();
+        // H(z) = b0 (1 + β z⁻¹) / (1 − α z⁻¹): DC 1 and Nyquist gn fix b0 and β for a
+        // given α; bisect α for |H(fc)|² = 1/2.
+        let coeffs = |a: f64| {
+            // b0 (1 + β) = 1 − α, b0 (1 − β) = gn (1 + α).
+            let b0 = ((1.0 - a) + gn * (1.0 + a)) / 2.0;
+            let beta = (1.0 - a) / b0 - 1.0;
+            (b0, beta)
+        };
+        let mag2 = |a: f64, f: f64| {
+            let (b0, beta) = coeffs(a);
+            let w = 2.0 * std::f64::consts::PI * f / rate;
+            let (c, s) = (w.cos(), w.sin());
+            let num = (1.0 + beta * c).powi(2) + (beta * s).powi(2);
+            let den = (1.0 - a * c).powi(2) + (a * s).powi(2);
+            b0 * b0 * num / den
+        };
+        let (mut lo, mut hi) = (-0.99, 0.99);
+        for _ in 0..60 {
+            let mid = (lo + hi) / 2.0;
+            // A larger α (pole closer to 1) lowers the corner gain.
+            if mag2(mid, fc) > 0.5 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let a1 = (lo + hi) / 2.0;
+        let (b0, beta) = coeffs(a1);
+        BoardLp {
+            on: true,
+            b0,
+            b1: b0 * beta,
+            a1,
+            x1: 0.0,
+            y1: 0.0,
+        }
+    }
+
+    #[inline(always)]
+    fn run(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.a1 * self.y1;
+        self.x1 = x;
+        self.y1 = y;
+        y
+    }
+
+    fn clear(&mut self) {
+        self.x1 = 0.0;
+        self.y1 = 0.0;
+    }
+}
+
+/// Board output stage selection (`audio.board`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Board {
+    /// 6581 → 250407 (breadbin), 8580 → 250469 (C64C).
+    #[default]
+    Auto,
+    B250407,
+    B250469,
+    /// The chip's pin output, only AC coupled (no board low-pass).
+    Off,
+}
+
+impl Board {
+    pub fn name(self) -> &'static str {
+        match self {
+            Board::Auto => "auto",
+            Board::B250407 => "250407",
+            Board::B250469 => "250469",
+            Board::Off => "off",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Board> {
+        match s {
+            "auto" => Some(Board::Auto),
+            "250407" => Some(Board::B250407),
+            "250469" => Some(Board::B250469),
+            "off" => Some(Board::Off),
+            _ => None,
+        }
+    }
+
+    /// The board actually used with `model` (`Auto` resolved).
+    pub fn resolve(self, model: SidModel) -> Board {
+        match (self, model) {
+            (Board::Auto, SidModel::Mos6581) => Board::B250407,
+            (Board::Auto, SidModel::Mos8580) => Board::B250469,
+            (b, _) => b,
+        }
+    }
+}
+
 /// The envelope logic sees a gate change this many cycles after the write. Together
 /// with the late rate-period/bypass flags in `clock_env` this is the best fit to the
 /// VICE env_test real-HW tables (1237/1344 cells; ra_* still one cycle late – verify).
@@ -649,6 +773,9 @@ pub struct Sid {
     hp_a: f64,
     hp_x: f64,
     hp_y: f64,
+    /// Board stage selection and its low-pass (coefficient 0 = no low-pass).
+    board: Board,
+    lp: BoardLp,
     samples: Vec<f32>,
 }
 
@@ -686,6 +813,8 @@ impl Sid {
             hp_a: 0.0,
             hp_x: 0.0,
             hp_y: 0.0,
+            board: Board::Auto,
+            lp: BoardLp::default(),
             samples: Vec::new(),
         };
         let scale = [0, 1, 2].map(|i| sid.output.out_scale(i));
@@ -696,13 +825,17 @@ impl Sid {
     /// RES line: registers and voice state cleared; time base, profiles and the sample
     /// stream keep going.
     pub fn reset(&mut self) {
-        let keep = (self.time, self.rate, self.phase, self.hp_a);
+        let keep = (
+            self.time, self.rate, self.phase, self.hp_a, self.lp, self.board,
+        );
         let samples = std::mem::take(&mut self.samples);
         let model = self.model();
         let filter = *self.filter.profile;
         let output = self.output.clone();
         *self = Sid::new();
-        (self.time, self.rate, self.phase, self.hp_a) = keep;
+        (
+            self.time, self.rate, self.phase, self.hp_a, self.lp, self.board,
+        ) = keep;
         self.filter = Filter::new(filter);
         self.output = output;
         self.samples = samples;
@@ -729,18 +862,40 @@ impl Sid {
         self.filter
             .set_out_scale([0, 1, 2].map(|i| self.output.out_scale(i)));
         self.update_routing();
+        self.update_board();
+    }
+
+    /// Select the board output stage (`Auto` follows the chip model).
+    pub fn set_board(&mut self, board: Board) {
+        self.board = board;
+        self.update_board();
+    }
+
+    pub fn board(&self) -> Board {
+        self.board
+    }
+
+    /// Low-pass for the current board and sample rate.
+    fn update_board(&mut self) {
+        self.lp = match self.board.resolve(self.model()) {
+            Board::Off => BoardLp::default(),
+            _ if self.rate == 0 => BoardLp::default(),
+            _ => BoardLp::new(BOARD_LP_HZ, self.rate as f64),
+        };
     }
 
     /// Start (rate > 0) or stop (0) collecting output samples at `rate` Hz.
     pub fn set_sample_rate(&mut self, rate: u32) {
         self.rate = rate;
         if rate > 0 {
-            let rc = 1.0 / (2.0 * std::f64::consts::PI * 16.0);
+            let rc = 1.0 / (2.0 * std::f64::consts::PI * BOARD_HP_HZ);
             let dt = 1.0 / rate as f64;
             self.hp_a = rc / (rc + dt);
         }
+        self.update_board();
         self.hp_x = 0.0;
         self.hp_y = 0.0;
+        self.lp.clear();
         self.phase = 0;
         self.direct = 0;
         self.mix_n = 0;
@@ -830,9 +985,11 @@ impl Sid {
         if self.phase >= CLOCK_HZ {
             self.phase -= CLOCK_HZ;
             self.flush_mix();
-            let x = self.sum / (self.n as f64 * UNIT) * OUTPUT_LEVEL;
-            // Output coupling capacitor: first-order high-pass (placeholder for the
-            // analog output stage, M6c; corner ~16 Hz, verify).
+            let mut x = self.sum / (self.n as f64 * UNIT) * OUTPUT_LEVEL;
+            // Board stage: RC low-pass, then the coupling capacitor (high-pass).
+            if self.lp.on {
+                x = self.lp.run(x);
+            }
             self.hp_y = self.hp_a * (self.hp_y + x - self.hp_x);
             self.hp_x = x;
             self.samples.push(self.hp_y as f32);
@@ -1033,6 +1190,41 @@ impl Sid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The board low-pass follows the analog RC within 0.5 dB up to 20 kHz.
+    #[test]
+    fn board_lowpass_tracks_rc() {
+        for rate in [44_100.0, 48_000.0, 96_000.0] {
+            let mut lp = BoardLp::new(BOARD_LP_HZ, rate);
+            for f in [0.0, 1000.0, 5000.0, 10_000.0, BOARD_LP_HZ, 20_000.0] {
+                if f >= rate / 2.0 {
+                    continue;
+                }
+                lp.clear();
+                let n = rate as usize;
+                let (mut si, mut sq) = (0.0, 0.0);
+                for k in 0..n {
+                    let ph = 2.0 * std::f64::consts::PI * f * k as f64 / rate;
+                    let y = lp.run(ph.cos());
+                    if k >= n / 2 {
+                        si += y * ph.cos();
+                        sq += y * ph.sin();
+                    }
+                }
+                let amp = if f == 0.0 {
+                    si / (n / 2) as f64
+                } else {
+                    2.0 * (si * si + sq * sq).sqrt() / (n / 2) as f64
+                };
+                let db = 20.0 * amp.log10();
+                let want = -10.0 * (1.0 + (f / BOARD_LP_HZ).powi(2)).log10();
+                assert!(
+                    (db - want).abs() < 0.5,
+                    "rate {rate} f {f}: {db:.2} dB, RC {want:.2} dB"
+                );
+            }
+        }
+    }
 
     fn sid() -> Sid {
         Sid::new()

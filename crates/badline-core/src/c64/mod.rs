@@ -411,6 +411,11 @@ impl C64 {
         self.bus.sid.set_model(model);
     }
 
+    /// Select the board audio output stage (`Board::Auto` follows the SID model).
+    pub fn set_sid_board(&mut self, board: sid::Board) {
+        self.bus.sid.set_board(board);
+    }
+
     /// Select the CIA revision of both chips (their register state is kept).
     pub fn set_cia_model(&mut self, model: CiaModel) {
         self.bus.cia1.model = model;
