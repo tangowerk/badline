@@ -69,6 +69,9 @@ def main():
             worst.append((rms, key, MODES[m], mx))
             if verbose:
                 print(f'{key[0]:5d} {key[1]:2d} {MODES[m]} rms {rms:5.2f} max {mx:5.2f} mean {e.mean():+5.2f}')
+    if not diffs:  # mixed-only sweep
+        mixed(f, chip, fo, ours, n)
+        return
     e = np.concatenate(diffs)
     print(f'bands: {len(e)}, |diff| <= 1 dB: {(np.abs(e) <= 1).mean() * 100:.1f} %, '
           f'<= 2 dB: {(np.abs(e) <= 2).mean() * 100:.1f} %, rms {np.sqrt((e ** 2).mean()):.2f} dB')

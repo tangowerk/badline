@@ -10,6 +10,8 @@
 
 use std::io::Read;
 use std::net::UdpSocket;
+
+use badline_core::c64::sid::SidModel;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -360,6 +362,27 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
 /// Run `f` with the UltiSID `profile` applied; the changed items are snapshotted and
 /// written back afterwards (load_from_flash does not revert runtime changes on
 /// firmware 3.15a).
+/// Run `f` with config `items` of `category` set, then write the old values back.
+fn with_config<T>(
+    u: &Client,
+    category: &str,
+    items: &[(&str, &str)],
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut saved = Vec::new();
+    for (item, value) in items {
+        saved.push((*item, u.get_config(category, item)?));
+        u.set_config(category, item, value)?;
+    }
+    let result = f();
+    let restore: Result<(), String> = saved
+        .iter()
+        .try_for_each(|(item, value)| u.set_config(category, item, value));
+    let r = result?;
+    restore?;
+    Ok(r)
+}
+
 fn with_profile<T>(
     u: &Client,
     profile: Option<&str>,
@@ -500,7 +523,8 @@ pub fn run(o: &Options) -> Result<(), String> {
 }
 
 pub fn sid_usage() -> &'static str {
-    "usage: cargo xtask u64-sid <tune.sid> [--song N] [--seconds S] [--profile 6581|…] [--out DIR]"
+    "usage: cargo xtask u64-sid <tune.sid> [--song N] [--seconds S] [--profile 6581|…] \
+     [--chip 6581|8580] [--out DIR]"
 }
 
 /// `cargo xtask u64-sid`: record a tune on the U64 (built-in SID player, UltiSID
@@ -511,6 +535,7 @@ pub fn sid(args: &[String]) -> Result<(), String> {
     let mut seconds = 20.0;
     let mut profile = Some("6581".to_string());
     let mut out = crate::root().join("target/u64");
+    let mut chip = SidModel::Mos6581;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || {
@@ -526,6 +551,7 @@ pub fn sid(args: &[String]) -> Result<(), String> {
                 profile = if p == "none" { None } else { Some(p) };
             }
             "--out" => out = PathBuf::from(val()?),
+            "--chip" => chip = SidModel::parse(&val()?).ok_or("--chip 6581|8580")?,
             f if !f.starts_with("--") && file.is_none() => file = Some(PathBuf::from(f)),
             _ => return Err(sid_usage().into()),
         }
@@ -540,12 +566,24 @@ pub fn sid(args: &[String]) -> Result<(), String> {
         .into_owned();
 
     let u = Client::from_env()?;
-    let (samples, lost) = with_profile(&u, profile.as_deref(), || {
-        u.sid_play(&data, song)?;
-        let r = u.record_audio(seconds);
-        // Stop the music again.
-        let _ = u.reset();
-        r
+    // The built-in player plays at $D400: for the 8580 (socket 2) swap the socket
+    // addresses for this run (RAM config only, restored afterwards).
+    let swap: &[(&str, &str)] = if chip == SidModel::Mos8580 {
+        &[
+            ("SID Socket 1 Address", "$D420"),
+            ("SID Socket 2 Address", "$D400"),
+        ]
+    } else {
+        &[]
+    };
+    let (samples, lost) = with_config(&u, "SID Addressing", swap, || {
+        with_profile(&u, profile.as_deref(), || {
+            u.sid_play(&data, song)?;
+            let r = u.record_audio(seconds);
+            // Stop the music again.
+            let _ = u.reset();
+            r
+        })
     })?;
     let path = out.join(format!("{stem}-{song}.u64.wav"));
     std::fs::write(&path, badline_cli::audio::wav_i16(&samples, 2, AUDIO_RATE))
@@ -558,6 +596,7 @@ pub fn sid(args: &[String]) -> Result<(), String> {
     if !m.run_until_ready(10_000_000) {
         return Err("badline: no READY.".into());
     }
+    m.set_sid_model(chip);
     m.start_sid_tune(&tune, song)?;
     // The U64 stream has its own analog path: compare against the chip output.
     m.set_sid_board(badline_core::c64::sid::Board::Off);

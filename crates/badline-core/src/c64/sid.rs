@@ -10,10 +10,14 @@
 //! tight loop on every register access and when the host drains samples – bit-identical
 //! to ticking every φ2 cycle.
 
-use super::sid_filter::{FILTER_6581, Filter};
-use super::sid_output::{OUTPUT_6581, OUTPUT_LINEAR, Output, UNIT};
+use super::sid_filter::{FILTER_6581, FILTER_8580, Filter};
+use super::sid_output::{OUTPUT_6581, OUTPUT_8580, Output, UNIT};
 
 /// PAL φ2 clock.
+/// Mixer DC of the digi boost (U, 2^20 per U): about the 6581's idle mixer DC, so
+/// $D418 digis come out at 6581-like levels on an 8580 (verify against a modded board).
+const DIGIBOOST_DC: i32 = 1 << 20;
+
 pub const CLOCK_HZ: u64 = 985_248;
 
 /// Rate counter periods per ADSR nibble (cycles per envelope step = period + 1).
@@ -746,6 +750,8 @@ pub struct Sid {
     pub mode_vol: u8,
     /// Voice 3 off ($D418 bit 7) and not routed to the filter.
     v3_mute: bool,
+    /// 8580 digi boost (hardware mod): extra mixer DC so $D418 writes are audible.
+    digiboost: bool,
     /// Mask for voice 3's waveform output into the mixer (0 while muted).
     v3_keep: usize,
     /// Some voice uses hard sync or ring modulation (voices clocked in lockstep).
@@ -799,6 +805,7 @@ impl Sid {
             res_filt: 0,
             mode_vol: 0,
             v3_mute: false,
+            digiboost: false,
             v3_keep: usize::MAX,
             lockstep: false,
             output: Output::new(OUTPUT_6581),
@@ -835,7 +842,13 @@ impl Sid {
     /// stream keep going.
     pub fn reset(&mut self) {
         let keep = (
-            self.time, self.rate, self.phase, self.hp_a, self.lp, self.board,
+            self.time,
+            self.rate,
+            self.phase,
+            self.hp_a,
+            self.lp,
+            self.board,
+            self.digiboost,
         );
         let samples = std::mem::take(&mut self.samples);
         let model = self.model();
@@ -843,7 +856,13 @@ impl Sid {
         let output = self.output.clone();
         *self = Sid::new();
         (
-            self.time, self.rate, self.phase, self.hp_a, self.lp, self.board,
+            self.time,
+            self.rate,
+            self.phase,
+            self.hp_a,
+            self.lp,
+            self.board,
+            self.digiboost,
         ) = keep;
         self.filter = Filter::new(filter);
         self.output = output;
@@ -862,16 +881,31 @@ impl Sid {
             v.model = model;
             v.update_sel();
         }
-        // 8580 analog part: M6d – until then the linear placeholder.
-        let profile = match model {
-            SidModel::Mos6581 => OUTPUT_6581,
-            SidModel::Mos8580 => OUTPUT_LINEAR,
+        let (profile, filter) = match model {
+            SidModel::Mos6581 => (OUTPUT_6581, FILTER_6581),
+            SidModel::Mos8580 => (OUTPUT_8580, FILTER_8580),
         };
         self.output = Output::new(profile);
+        self.filter = Filter::new(filter);
+        self.filter
+            .set(self.fc, self.res_filt >> 4, (self.mode_vol >> 4) & 7);
         self.filter
             .set_out_scale([0, 1, 2].map(|i| self.output.out_scale(i)));
         self.update_routing();
         self.update_board();
+    }
+
+    /// Digi boost (the common 8580 hardware mod, a DC into the mixer so volume-register
+    /// digis play); off by default, works on both models.
+    pub fn set_digiboost(&mut self, on: bool) {
+        if on != self.digiboost {
+            self.digiboost = on;
+            self.update_routing();
+        }
+    }
+
+    pub fn digiboost(&self) -> bool {
+        self.digiboost
     }
 
     /// Select the board output stage (`Auto` follows the chip model).
@@ -1060,23 +1094,29 @@ impl Sid {
 
     /// Recompute the routing masks after $D417/$D418 writes or a model change.
     fn update_routing(&mut self) {
-        // 8580 filter: M6d – until then its routed voices bypass the filter.
-        let routed = if self.model() == SidModel::Mos6581 {
-            self.res_filt & 7
-        } else {
-            0
-        };
+        let routed = self.res_filt & 7;
         for i in 0..3 {
             let on = routed & (1 << i) != 0;
             self.filter_mask[i] = if on { -1 } else { 0 };
             self.direct_mask[i] = if on { 0 } else { -1 };
         }
-        self.v3_keep = if self.v3_mute { 0 } else { usize::MAX };
+        // Voice 3 off: the 6581 forces the waveform to 0 (envelope term and DC stay),
+        // the 8580 drops the whole voice signal (M6d S1, `dc1` 3off_*).
+        let full_mute = self.model() == SidModel::Mos8580;
+        self.v3_keep = if self.v3_mute && !full_mute {
+            0
+        } else {
+            usize::MAX
+        };
+        if self.v3_mute && full_mute {
+            self.direct_mask[2] = 0;
+        }
         let n = routed.count_ones();
         // Cycles mixed so far keep the old direct-path DC.
         self.direct += self.direct_dc as i64 * (self.mix_n - self.dc_mark) as i64;
         self.dc_mark = self.mix_n;
-        self.direct_dc = self.output.direct_dc[3 - n as usize];
+        self.direct_dc =
+            self.output.direct_dc[3 - n as usize] + if self.digiboost { DIGIBOOST_DC } else { 0 };
         self.routed_dc = n as i32 * self.output.filter_dc;
         self.filter_on = routed != 0;
         self.filter.set_routed(routed.count_ones() as u8);
@@ -1399,6 +1439,64 @@ mod tests {
         s.write(0x04, 0x80, 0);
         s.clock_to(128 + 1);
         assert_ne!(s.voices[0].lfsr, start);
+    }
+
+    /// Peak-to-peak output of a 985 Hz square toggle of register `reg` between `a` and
+    /// `b`, after `setup` writes (board stage off).
+    fn toggle_pp(model: SidModel, boost: bool, setup: &[(u8, u8)], reg: u8, a: u8, b: u8) -> f32 {
+        let mut s = sid();
+        s.set_model(model);
+        s.set_board(Board::Off);
+        s.set_digiboost(boost);
+        s.set_sample_rate(48_000);
+        let mut t = 0;
+        for &(r, v) in setup {
+            t += 10;
+            s.write(r, v, t);
+        }
+        // let the AC coupling (τ ≈ 0.1 s) settle after the gate
+        t += 2_000_000;
+        s.clock_to(t);
+        s.take_samples();
+        for k in 0..400 {
+            s.write(reg, if k % 2 == 0 { a } else { b }, t);
+            t += 500;
+        }
+        s.clock_to(t);
+        let x = s.take_samples();
+        let x = &x[x.len() / 2..];
+        x.iter().cloned().fold(f32::MIN, f32::max) - x.iter().cloned().fold(f32::MAX, f32::min)
+    }
+
+    /// Voice 3 off: the 6581 forces the waveform to 0 (a voice already at $000 does not
+    /// change), the 8580 drops the whole voice (M6d S1, `dc1` 3off_lo).
+    #[test]
+    fn voice3_off_mutes_the_whole_voice_on_the_8580() {
+        // voice 3: sawtooth + test ($000), sustain 15, gate; unit = its $000 → $FFF step
+        let setup = [(0x18, 0x0F), (0x13, 0x00), (0x14, 0xF0), (0x12, 0x29)];
+        let mut r = [0.0; 2];
+        for (i, model) in [SidModel::Mos6581, SidModel::Mos8580]
+            .into_iter()
+            .enumerate()
+        {
+            let unit = toggle_pp(model, false, &setup, 0x12, 0x49, 0x29);
+            r[i] = toggle_pp(model, false, &setup, 0x18, 0x0F, 0x8F) / unit;
+        }
+        assert!(r[0] < 0.02, "6581: {}", r[0]);
+        assert!((r[1] - 0.58).abs() < 0.05, "8580: {}", r[1]);
+    }
+
+    /// $D418 digis are nearly silent on a stock 8580; the digi boost makes them loud.
+    #[test]
+    fn digiboost_makes_volume_digis_audible_on_the_8580() {
+        let quiet = toggle_pp(SidModel::Mos8580, false, &[], 0x18, 0x0F, 0x00);
+        let boosted = toggle_pp(SidModel::Mos8580, true, &[], 0x18, 0x0F, 0x00);
+        let m6581 = toggle_pp(SidModel::Mos6581, false, &[], 0x18, 0x0F, 0x00);
+        assert!(boosted > 5.0 * quiet, "boost {boosted} vs {quiet}");
+        assert!(
+            (boosted / m6581 - 1.0).abs() < 0.3,
+            "boost {boosted} vs 6581 {m6581}"
+        );
     }
 
     #[test]

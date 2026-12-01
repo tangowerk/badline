@@ -114,24 +114,26 @@ def bands(f, p, lo=30.0, hi=20000.0, per_oct=12, min_bins=6):
     return np.array(cs), np.stack(ps, -1)
 
 
-def model(f, f0, q, fa):
+def model(f, f0, q, fa, h=0.0):
     """LP/BP/HP magnitudes (dB) of a 2-integrator loop with lossy integrators
     w/(s + a). Parametrized by the resulting pole pair (f0, Q) and the loss fa (Hz):
-    LP = f0^2/D, BP = f0 (s + fa)/D, HP = (s + fa)^2/D, D = s^2 + s f0/Q + f0^2."""
+    LP = f0^2/D, BP = f0 (s + fa)/D, HP = (s + fa)^2/D, D = s^2 + s f0/Q + f0^2.
+    h (`--leak`, M6d 8580): part of the HP node in the BP output, BP += h s^2/D."""
     s = 1j * f
     d = s * s + s * f0 / q + f0 * f0
-    return np.stack([20 * np.log10(np.abs(f0 * f0 / d)), 20 * np.log10(np.abs(f0 * (s + fa) / d)),
+    return np.stack([20 * np.log10(np.abs(f0 * f0 / d)),
+                     20 * np.log10(np.abs((f0 * (s + fa) + h * s * s) / d)),
                      20 * np.log10(np.abs((s + fa) ** 2 / d))])
 
 
 def residual(f, hdb, wts, p):
-    m = model(f, *np.exp(p))
+    m = model(f, *np.exp(p[:3]), *p[3:])
     r = hdb - m
     g = (r * wts).sum(1) / (wts.sum(1) + 1e-12)
     return ((r - g[:, None]) * np.sqrt(wts)).ravel(), g
 
 
-def fit(f, hdb, wts, lossy=True):
+def fit(f, hdb, wts, lossy=True, leak=False):
     """Coarse grid over (f0, Q) with fa = 0, then Levenberg-Marquardt on log params."""
     best = None
     for f0 in np.exp(np.linspace(np.log(30), np.log(40000), 90)):
@@ -144,6 +146,15 @@ def fit(f, hdb, wts, lossy=True):
     if lossy:
         p[2] = np.log(f0 * 0.01 if (f0 := np.exp(p[0])) else 1.0)
     free = [0, 1, 2] if lossy else [0, 1]
+    if leak:
+        best_l = None
+        for h in (-0.6, -0.3, -0.1, 0.0, 0.1, 0.3, 0.6):
+            q = np.append(p[:3], h)
+            e = (residual(f, hdb, wts, q)[0] ** 2).sum()
+            if best_l is None or e < best_l[0]:
+                best_l = (e, q)
+        p = best_l[1]
+        free = free + [3]
     lam = 1e-2
     r, _ = residual(f, hdb, wts, p)
     for _ in range(200):
@@ -171,7 +182,7 @@ def fit(f, hdb, wts, lossy=True):
                 break
     r, g = residual(f, hdb, wts, p)
     rms = np.sqrt((r ** 2).sum() / wts.sum())
-    return np.exp(p), g, rms
+    return np.append(np.exp(p[:3]), p[3:]), g, rms
 
 
 def load_segments(d, name, nfft=4096):
@@ -215,19 +226,24 @@ def transfer(f, psd, hi=20000.0):
 
 
 def main():
-    d = sys.argv[1]
-    name = sys.argv[2] if len(sys.argv) > 2 else 'sweep.wav'
+    args = [a for a in sys.argv[1:] if a != '--leak']
+    leak = '--leak' in sys.argv
+    d = args[0]
+    name = args[1] if len(args) > 1 else 'sweep.wav'
     rate, spf, f, psd, segs = load_segments(d, name)
     print(f'{spf:.3f} samples/frame (nominal {rate * FRAME_CYCLES / CLOCK:.3f})')
     fb, tf = transfer(f, psd, hi=min(20000, rate * 0.45))
     lines, store = [], {}
     for (fc, res), (hdb, wts) in sorted(tf.items()):
         store[f'{fc}_{res}'] = hdb
-        (f0, q, fa), g, rms = fit(fb, hdb, wts)
-        lines.append(f'{fc} {res} {f0:.1f} {q:.3f} {fa:.1f} {g[0]:.2f} {g[1]:.2f} {g[2]:.2f} {rms:.2f}')
+        pr, g, rms = fit(fb, hdb, wts, leak=leak)
+        f0, q, fa = pr[:3]
+        h = f' {pr[3]:.4f}' if leak else ''
+        lines.append(f'{fc} {res} {f0:.1f} {q:.3f} {fa:.1f} {g[0]:.2f} {g[1]:.2f} {g[2]:.2f} {rms:.2f}{h}')
         print(lines[-1], flush=True)
-    stem = name.rsplit('.wav', 1)[0]
-    open(f'{d}/{stem}.fit.txt', 'w').write('# fc res f0 Q fa gL gB gH rms\n' + '\n'.join(lines) + '\n')
+    stem = name.rsplit('.wav', 1)[0] + ('.leak' if leak else '')
+    head = '# fc res f0 Q fa gL gB gH rms' + (' h' if leak else '')
+    open(f'{d}/{stem}.fit.txt', 'w').write(head + '\n' + '\n'.join(lines) + '\n')
     np.savez(f'{d}/{stem}.h.npz', f=fb, **store)
 
 

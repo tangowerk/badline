@@ -926,6 +926,17 @@ impl Ui {
             self.emu(Cmd::Board(board));
             self.actions.push(Action::Config);
         }
+        ui.add_space(6.0);
+        if ui
+            .checkbox(
+                &mut cfg.audio.digiboost,
+                "Digi boost – 8580 mod that makes volume-register samples audible",
+            )
+            .changed()
+        {
+            self.emu(Cmd::Digiboost(cfg.audio.digiboost));
+            self.actions.push(Action::Config);
+        }
     }
 
     fn side(&mut self, ui: &mut egui::Ui, cfg: &Config, v: &View) {

@@ -47,6 +47,10 @@ pub struct OutputProfile {
     pub comp_knee: f64,
     pub comp_slope: f64,
     pub comp_width: f64,
+    /// Mixer polynomial before the knee (M6d, 8580): u + poly[0] u² + poly[1] u³ – the
+    /// 8580 expands slightly at high levels (`dac1` gain_hi: a voice step grows with two
+    /// other voices at $FFF).
+    pub poly: [f64; 2],
 }
 
 /// Our 6581 (U64 socket 1, warm), fitted 2026-12-01 (SPEC "6581 output stage, static
@@ -78,9 +82,40 @@ pub const OUTPUT_6581: OutputProfile = OutputProfile {
     comp_knee: 2.35,
     comp_slope: 0.78,
     comp_width: 0.2,
+    poly: [0.0; 2],
 };
 
-/// The placeholder linear model (8580 until M6d): ideal (binary) DACs, zero level at $B80, a
+/// Our 8580 (U64 socket 2, warm), fitted 2026-12-01 to the lock-in runs `dc1` + `dac1`
+/// (M6d S1, SPEC "8580 output stage"): 6.6 mU rms over all segments. Nearly ideal
+/// ladders, voice zero at 0.58 of the span, small negative mixer DC (quiet $D418
+/// digis), no mixer load, almost linear volume, slight expansion at high levels.
+pub const OUTPUT_8580: OutputProfile = OutputProfile {
+    wave_ladder: 1.9555,
+    wave_curve: -0.0818,
+    env_ladder: 2.4074,
+    env_curve: 0.0,
+    zero: 0.5816,
+    // `digi1` (silent voices, vol 15 vs 0): additive on the 8580 – each voice carries
+    // −0.0453 U of DC on either path (mixer DC +0.0087 U); routed, it comes out of LP
+    // inverted (+0.049 U per voice at the output), BP/HP pass no DC.
+    direct_dc: [0.0087, -0.0366, -0.0819, -0.1272],
+    filter_dc: -0.042,
+    load: [0.0; 3],
+    vol_gain: [
+        0.0084, 0.0663, 0.1324, 0.1974, 0.2701, 0.3351, 0.4012, 0.4664, 0.5344, 0.5996, 0.6661,
+        0.7315, 0.8048, 0.8704, 0.9373, 1.0,
+    ],
+    vol_offset: [
+        0.0149, 0.0139, 0.0119, 0.0100, 0.0083, 0.0067, 0.0054, 0.0042, 0.0030, 0.0021, 0.0013,
+        0.0006, 0.0000, -0.0004, -0.0006, 0.0,
+    ],
+    comp_knee: 0.0,
+    comp_slope: 1.0,
+    comp_width: 0.0,
+    poly: [0.0012, 0.0872],
+};
+
+/// The placeholder linear model (the 8580 before M6d; tests): ideal (binary) DACs, zero level at $B80, a
 /// mixer DC of a quarter of a voice step, linear volume.
 pub const OUTPUT_LINEAR: OutputProfile = OutputProfile {
     wave_ladder: 0.0,
@@ -113,6 +148,7 @@ pub const OUTPUT_LINEAR: OutputProfile = OutputProfile {
     comp_knee: 0.0,
     comp_slope: 1.0,
     comp_width: 0.0,
+    poly: [0.0; 2],
 };
 
 /// Bit weights of an n-bit R-2R ladder (LSB first, summing to 1) with leg ratio `r`
@@ -211,6 +247,7 @@ impl Output {
     #[inline]
     pub fn compress(&self, u: f64) -> f64 {
         let p = &self.profile;
+        let u = u + u * u * (p.poly[0] + p.poly[1] * u);
         if p.comp_slope == 1.0 {
             return u;
         }

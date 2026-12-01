@@ -72,12 +72,33 @@ def lm(fun, p, n=400):
 
 
 def main():
-    d = load(sys.argv[1:])
+    # `--chip 8580` (M6d): nearly linear cutoff – start the knee at the bottom.
+    args = sys.argv[1:]
+    chip = '6581'
+    if '--chip' in args:
+        i = args.index('--chip')
+        chip = args[i + 1]
+        del args[i:i + 2]
+    d = load(args)
     d = d[(d[:, 8] < 2.0) & (d[:, 3] < 20) & (d[:, 2] < 39000)]  # drop failed fits
+    reg = 0.0
+    if chip == '8580':
+        # FC 0 sits below the 30 Hz band floor; the nearly flat corrections need
+        # their bump/step amplitudes held small or they cancel each other wildly.
+        d = d[(d[:, 0] > 0) & (d[:, 8] < 1.5)]
+        reg = 0.3
     fc, res, f0, q, fa, gl, gb, gh, rms = d.T
     # cutoff: fit in log domain (relative error), all resonance settings
-    p0 = [265, 27, 1250, 92, np.log(1e5)] + [0.0] * len(BITS)
-    pc, r = lm(lambda p: np.log(cutoff(p, fc)) - np.log(f0), p0)
+    p0 = ([265, 27, 1250, 92, np.log(1e5)] if chip == '6581' else [50, 6, 0, 30, np.log(1e5)]) \
+        + [0.0] * len(BITS)
+    if chip == '8580':
+        # FC 0: LP/BP sit at the stream noise floor on the chip (f0 of a few Hz, below
+        # the 30 Hz band) – anchor the cutoff curve there so it does not stay open.
+        pc, r = lm(lambda p: np.concatenate([np.log(cutoff(p, fc)) - np.log(f0),
+                                             [3 * (np.log(max(cutoff(p, np.array([0]))[0], 1e-3)) - np.log(4.0))]]), p0)
+        r = r[:-1]
+    else:
+        pc, r = lm(lambda p: np.log(cutoff(p, fc)) - np.log(f0), p0)
     print(f'cutoff: base {pc[0]:.1f} span {pc[1]:.3f} knee {pc[2]:.1f} width {pc[3]:.1f} sat {np.exp(pc[4]):.0f}, '
           f'rms {np.sqrt((r ** 2).mean()) * 100:.1f} %, max {np.abs(r).max() * 100:.1f} %')
     print('  bit weight errors: ' + ' '.join(f'b{i} {x * 100:+.1f}%' for i, x in zip(BITS, pc[5:])))
@@ -89,15 +110,22 @@ def main():
     x = dac(pc[5:], fc)
     r = res / 15
     # resonance-dependent cutoff shift (ln f0 correction)
-    pf, rr = lm(lambda p: np.log(cutoff(pc, fc)) + smooth(p, x, r) - np.log(f0), [0.0, 0.0] + SMOOTH_START)
+    def regd(rv, p, ab=True):
+        if not reg:
+            return rv
+        c, d_, e = (p[2], p[3], p[6]) if ab else (p[0], p[1], p[4])
+        return np.concatenate([rv, reg * np.array([c, d_, e])])
+    pf, rr = lm(lambda p: regd(np.log(cutoff(pc, fc)) + smooth(p, x, r) - np.log(f0), p), [0.0, 0.0] + SMOOTH_START)
+    rr = rr[:len(fc)]
     print(f'cutoff with RES correction: rms {np.sqrt((rr ** 2).mean()) * 100:.1f} %, max {np.abs(rr).max() * 100:.1f} %')
     # Q: per measured res a base value times a smooth FC factor
     rs = sorted(set(res))
     def qres(p):
         base = dict(zip(rs, p[:len(rs)]))
         m = np.array([base[v] for v in res]) * np.exp(smooth(p[len(rs):], x, r, fixed_ab=True))
-        return np.log(m) - np.log(q)
+        return regd(np.log(m) - np.log(q), p[len(rs):], ab=False)
     pq, rr = lm(qres, [1.0] * len(rs) + SMOOTH_START)
+    rr = rr[:len(fc)]
     qbase = pq[:len(rs)]
     qs = np.concatenate([[0, 0], pq[len(rs):]])
     print(f'Q: ' + ' '.join(f'res {int(a)} {b:.3f}' for a, b in zip(rs, qbase)) +
@@ -109,12 +137,13 @@ def main():
     fits = {'f0': pf, 'q': qs}
     for name, y in (('loss', fa / f0), ('gl', gl), ('gb', gb), ('gh', gh)):
         start = [np.median(y), 0.0] + SMOOTH_START
-        pp, rr = lm(lambda p: smooth(p, x, r) - y, start)
+        pp, rr = lm(lambda p: regd(smooth(p, x, r) - y, p), start)
+        rr = rr[:len(fc)]
         unit = '' if name == 'loss' else ' dB'
         print(f'{name}: rms {np.sqrt((rr ** 2).mean()):.3f}{unit}, max {np.abs(rr).max():.3f}{unit}')
         fits[name] = pp
     print()
-    print('pub const FILTER_6581: FilterProfile = FilterProfile {')
+    print(f'pub const FILTER_{chip}: FilterProfile = FilterProfile {{')
     print(f'    base: {pc[0]:.2f},\n    span: {pc[1]:.4f},\n    knee: {pc[2]:.2f},\n    width: {pc[3]:.2f},\n    sat: {np.exp(pc[4]):.0f}.0,')
     print('    bits: [' + ', '.join(f'{v:.4f}' for v in pc[5:]) + '],')
     print('    q: [\n        ' + ', '.join(f'{v:.3f}' for v in qtab) + ',\n    ],')
