@@ -2,7 +2,7 @@
 //! ROM dialog. Style "A": dark translucent glass, C64 light blue accents, Pixelify
 //! Sans (OFL, `assets/fonts`) for headings, navigation, buttons and the status line.
 
-use badline_core::c64::sid::SidModel;
+use badline_core::c64::sid::{Board, SidModel};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -786,9 +786,9 @@ impl Ui {
         ui.add_space(8.0);
         ui.label(
             RichText::new(
-                "SID: digital part with combined waveforms measured on real chips; the \
-                 filter follows later. Savestates, cartridges and tapes come in later \
-                 packages.",
+                "SID: digital part with combined waveforms measured on real chips; 6581 \
+                 filter and output stage measured on a real chip, the 8580's analog part \
+                 follows later. Savestates, cartridges and tapes come in later packages.",
             )
             .color(MUTED),
         );
@@ -907,6 +907,23 @@ impl Ui {
         }
         if changed {
             self.emu(Cmd::Volume(volume(cfg)));
+            self.actions.push(Action::Config);
+        }
+        ui.add_space(10.0);
+        heading(ui, "Output stage", "C64 board between SID and A/V jack");
+        let mut board = cfg.audio.board();
+        let mut changed = false;
+        for (b, text) in [
+            (Board::Auto, "Auto – board that matches the SID chip"),
+            (Board::B250407, "250407 – breadbin"),
+            (Board::B250469, "250469 – C64C"),
+            (Board::Off, "Off – raw chip output"),
+        ] {
+            changed |= ui.radio_value(&mut board, b, text).changed();
+        }
+        if changed {
+            cfg.audio.board = board.name().into();
+            self.emu(Cmd::Board(board));
             self.actions.push(Action::Config);
         }
     }

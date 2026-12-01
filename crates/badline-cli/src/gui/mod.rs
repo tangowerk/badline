@@ -201,6 +201,7 @@ impl App {
                     traps: self.cfg.drives.traps,
                     volume: ui::volume(&self.cfg),
                     sid: self.cfg.machine.sid_model(),
+                    board: self.cfg.audio.board(),
                 };
                 let (tx, handle) =
                     emu::spawn(setup, Arc::clone(&self.shared), self.opts.file.take());

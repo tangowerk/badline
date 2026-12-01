@@ -559,6 +559,8 @@ pub fn sid(args: &[String]) -> Result<(), String> {
         return Err("badline: no READY.".into());
     }
     m.start_sid_tune(&tune, song)?;
+    // The U64 stream has its own analog path: compare against the chip output.
+    m.set_sid_board(badline_core::c64::sid::Board::Off);
     m.set_audio_rate(AUDIO_RATE);
     let mut ours = Vec::new();
     let mut left = (seconds * 985_248.0) as u64;

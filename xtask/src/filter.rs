@@ -267,6 +267,8 @@ fn badline_run(prg: &[u8], model: SidModel, seconds: f64) -> Result<(Vec<f32>, V
     m.set_sid_model(model);
     m.load_prg(prg)?;
     m.type_text_buffered("RUN\n", 1_000_000);
+    // The U64 stream has its own analog path: compare against the chip output.
+    m.set_sid_board(badline_core::c64::sid::Board::Off);
     m.set_audio_rate(AUDIO_RATE * 4);
     let mut ours = Vec::new();
     let mut left = (seconds * 985_248.0) as u64;
