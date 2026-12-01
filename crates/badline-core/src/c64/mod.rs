@@ -454,6 +454,16 @@ impl C64 {
     }
 
     /// 8580 digi boost (mixer DC hardware mod) on or off.
+    /// Delay the 50 Hz mains pulses on the TOD pins by `cycles` CPU cycles. The mains
+    /// is not locked to the CPU clock on a real machine, so its phase against the video
+    /// frame is arbitrary; tests that depend on that beat (VICE `CIA/tod/hzsync6`,
+    /// "not 100% stable - rerun on failure") get rerun with other phases.
+    pub fn shift_mains_phase(&mut self, cycles: u32) {
+        let period = PAL_CLOCK_HZ / PAL_TOD_HZ;
+        let back = (cycles % period) * PAL_TOD_HZ;
+        self.tod_phase = (self.tod_phase + PAL_CLOCK_HZ - back) % PAL_CLOCK_HZ;
+    }
+
     pub fn set_sid_digiboost(&mut self, on: bool) {
         let now = self.bus.now;
         self.bus.sid.clock_to(now);

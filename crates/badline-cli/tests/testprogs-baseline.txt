@@ -6,7 +6,6 @@ CIA/shiftregister/cia-sdr-icr/cia1-sdr-icr-test2-0_7f.prg+cia-new | vice-fails |
 CIA/shiftregister/cia-sdr-icr/cia1-sdr-icr-test2-0_7f.prg+cia-old | vice-fails | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia2-sdr-icr-test2-0_7f.prg+cia-new | vice-fails | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia2-sdr-icr-test2-0_7f.prg+cia-old | vice-fails | exit code $FF
-CIA/tod/hzsync6.prg+vicii-pal | fail | exit code $FF
 SID/env_test/env_test_adra_1.prg | vice-fails | exit code $FF
 SID/env_test/env_test_adra_2.prg | vice-fails | exit code $FF
 SID/env_test/env_test_ar_1.prg | vice-fails | exit code $FF
