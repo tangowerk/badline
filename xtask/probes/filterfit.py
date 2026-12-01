@@ -200,14 +200,14 @@ def transfer(f, psd, hi=20000.0):
     _, ref_b = bands(f, np.mean([p for k, p in psd.items() if k[2] == 0], 0), hi=hi)
     out = {}
     for (fc, res, filt, mode) in psd:
-        if filt == 0 or mode != 1:
+        if filt == 0 or mode != 1:  # filt = routing mask (1 voice: 1, 3 voices: 7)
             continue
-        if not all((fc, res, 1, m) in psd for m in (1, 2, 4)):
+        if not all((fc, res, filt, m) in psd for m in (1, 2, 4)):
             continue
         ref = ref_b
         rows, wts = [], []
         for m in (1, 2, 4):
-            _, p = bands(f, psd[(fc, res, 1, m)], hi=hi)
+            _, p = bands(f, psd[(fc, res, filt, m)], hi=hi)
             rows.append(10 * np.log10(p / ref))
             wts.append((p > floor_b * 10).astype(float))
         out[(fc, res)] = (np.stack(rows), np.stack(wts))

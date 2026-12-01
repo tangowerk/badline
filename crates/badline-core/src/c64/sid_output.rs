@@ -1,0 +1,228 @@
+//! SID analog output, static part (M6c S2a): waveform and envelope DACs, voice zero
+//! level and DC, mixer DC and the load the filter outputs put on the mixer, volume
+//! stage. Fitted to lock-in level measurements of a real 6581 (U64 socket 1,
+//! `xtask/probes/sidlevels.py`, SPEC "6581 output stage, static part"); the raw
+//! measurements stay local.
+//!
+//! Units: 1 U = the step of one voice from waveform output $000 to $FFF at envelope
+//! $FF. Per cycle a voice contributes `E[env] · (W[x] − zero) + voice_dc` (integer,
+//! 2^20 per U); the mixer sums the unrouted voices, the mixer DC and the filter output
+//! and divides by the load of the selected filter outputs; the volume stage is affine
+//! per volume setting: `gain[vol] · u + offset[vol]`. Everything up to the volume
+//! stage is linear, so it is summed per cycle and applied once per output sample.
+
+/// Fixed-point scale of the per-cycle mixer values (1 U = 2^20).
+pub const UNIT: f64 = (1u64 << 20) as f64;
+
+/// Fitted output profile of one chip.
+#[derive(Clone, Copy, Debug)]
+pub struct OutputProfile {
+    /// Waveform DAC: R-2R ladder with leg ratio `wave_ladder` (2R/R, no termination;
+    /// 0 = exact binary weights), bent by `wave_curve` · d (1 − d).
+    pub wave_ladder: f64,
+    pub wave_curve: f64,
+    /// Envelope DAC, same form.
+    pub env_ladder: f64,
+    pub env_curve: f64,
+    /// Voice output level that the envelope does not change (fraction of the
+    /// $000-$FFF span, measured from $000).
+    pub zero: f64,
+    /// Envelope-independent DC per voice and the mixer's own DC (U).
+    pub voice_dc: f64,
+    pub mixer_dc: f64,
+    /// Load of each selected filter output (LP, BP, HP) on the mixer: everything into
+    /// the mixer is divided by 1 + Σ load.
+    pub load: [f64; 3],
+    /// Volume stage: output = gain[vol] · u + offset[vol] (U).
+    pub vol_gain: [f64; 16],
+    pub vol_offset: [f64; 16],
+}
+
+/// Our 6581 (U64 socket 1, warm), fitted 2026-12-01 (SPEC "6581 output stage, static
+/// part"): waveform DAC rms 0.23 % of full scale, envelope DAC rms 1.2 %.
+pub const OUTPUT_6581: OutputProfile = OutputProfile {
+    wave_ladder: 2.040,
+    wave_curve: 0.1733,
+    env_ladder: 2.294,
+    env_curve: -0.0187,
+    zero: 0.266,
+    voice_dc: 0.25,
+    mixer_dc: 0.277,
+    load: [0.150, 0.160, 0.115],
+    // Signal gain per volume (AC steps at low mixer DC), relative to volume 15.
+    vol_gain: [
+        0.0, 0.0790, 0.1541, 0.2267, 0.3004, 0.3709, 0.4425, 0.5100, 0.6045, 0.6673, 0.7299,
+        0.7882, 0.8455, 0.8990, 0.9516, 1.0,
+    ],
+    // Chosen so that volume steps at the idle mixer DC (all voices silent, 1.0268 U)
+    // match the measured steps exactly – the $D418 digi levels.
+    vol_offset: [
+        0.0, -0.0064, -0.0021, 0.0011, 0.0032, 0.0042, 0.0040, 0.0035, 0.0033, 0.0018, 0.0006,
+        -0.0005, -0.0010, -0.0014, -0.0009, 0.0,
+    ],
+};
+
+/// The placeholder linear model (8580 until M6d): ideal (binary) DACs, zero level at $B80, a
+/// mixer DC of a quarter of a voice step, linear volume.
+pub const OUTPUT_LINEAR: OutputProfile = OutputProfile {
+    wave_ladder: 0.0,
+    wave_curve: 0.0,
+    env_ladder: 0.0,
+    env_curve: 0.0,
+    zero: 0xB80 as f64 / 4095.0,
+    voice_dc: 0.0,
+    mixer_dc: 0.2510,
+    load: [0.0; 3],
+    vol_gain: [
+        0.0,
+        1.0 / 15.0,
+        2.0 / 15.0,
+        3.0 / 15.0,
+        4.0 / 15.0,
+        5.0 / 15.0,
+        6.0 / 15.0,
+        7.0 / 15.0,
+        8.0 / 15.0,
+        9.0 / 15.0,
+        10.0 / 15.0,
+        11.0 / 15.0,
+        12.0 / 15.0,
+        13.0 / 15.0,
+        14.0 / 15.0,
+        1.0,
+    ],
+    vol_offset: [0.0; 16],
+};
+
+/// Bit weights of an n-bit R-2R ladder (LSB first, summing to 1) with leg ratio `r`
+/// (2R/R) and the MSB node as output, no termination at the LSB end. Nodal analysis
+/// with superposition; Gaussian elimination keeps it to + − × ÷ (deterministic).
+/// `r` = 0: exact binary weights.
+pub fn ladder_weights(n: usize, r: f64) -> Vec<f64> {
+    if r <= 0.0 {
+        let full = ((1u32 << n) - 1) as f64;
+        return (0..n).map(|i| (1u32 << i) as f64 / full).collect();
+    }
+    let mut w = Vec::with_capacity(n);
+    for k in 0..n {
+        // Tridiagonal system G v = b: node i has conductance 1/r to its bit and 1 to
+        // each neighbour.
+        let mut diag: Vec<f64> = (0..n)
+            .map(|i| 1.0 / r + if i > 0 { 1.0 } else { 0.0 } + if i < n - 1 { 1.0 } else { 0.0 })
+            .collect();
+        let mut rhs: Vec<f64> = (0..n).map(|i| if i == k { 1.0 / r } else { 0.0 }).collect();
+        // Thomas algorithm (off-diagonals are −1).
+        for i in 1..n {
+            let m = 1.0 / diag[i - 1];
+            diag[i] -= m;
+            rhs[i] += m * rhs[i - 1];
+        }
+        let mut v = vec![0.0; n];
+        v[n - 1] = rhs[n - 1] / diag[n - 1];
+        for i in (0..n - 1).rev() {
+            v[i] = (rhs[i] + v[i + 1]) / diag[i];
+        }
+        w.push(v[n - 1]);
+    }
+    let sum: f64 = w.iter().sum();
+    w.iter().map(|x| x / sum).collect()
+}
+
+fn dac(value: u32, weights: &[f64], curve: f64) -> f64 {
+    let d: f64 = weights
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| value >> i & 1 != 0)
+        .map(|(_, w)| w)
+        .sum();
+    d + curve * d * (1.0 - d)
+}
+
+/// Tables and constants derived from a profile.
+#[derive(Clone, Debug)]
+pub struct Output {
+    pub profile: OutputProfile,
+    /// Waveform DAC minus the zero level, 2^12 per U-span (`W[x]`).
+    pub wave: Box<[i32; 4096]>,
+    /// Envelope DAC, 2^8 at $FF.
+    pub env: [i32; 256],
+    /// Voice DC and mixer DC in mixer units (2^20 per U).
+    pub voice_dc: i32,
+    pub mixer_dc: i32,
+}
+
+impl Output {
+    pub fn new(profile: OutputProfile) -> Output {
+        let ww = ladder_weights(12, profile.wave_ladder);
+        let lo = dac(0, &ww, profile.wave_curve);
+        let span = dac(4095, &ww, profile.wave_curve) - lo;
+        let mut wave = Box::new([0i32; 4096]);
+        for (x, w) in wave.iter_mut().enumerate() {
+            let v = (dac(x as u32, &ww, profile.wave_curve) - lo) / span - profile.zero;
+            *w = (v * 4096.0).round() as i32;
+        }
+        let we = ladder_weights(8, profile.env_ladder);
+        let top = dac(255, &we, profile.env_curve);
+        let mut env = [0i32; 256];
+        for (e, v) in env.iter_mut().enumerate() {
+            *v = (dac(e as u32, &we, profile.env_curve) / top * 256.0).round() as i32;
+        }
+        Output {
+            profile,
+            wave,
+            env,
+            voice_dc: (profile.voice_dc * UNIT).round() as i32,
+            mixer_dc: (profile.mixer_dc * UNIT).round() as i32,
+        }
+    }
+
+    /// 1 / (1 + Σ load) for the selected filter outputs (mode bits LP=1, BP=2, HP=4).
+    pub fn inv_load(&self, mode: u8) -> f64 {
+        let l: f64 = (0..3)
+            .filter(|i| mode >> i & 1 != 0)
+            .map(|i| self.profile.load[i])
+            .sum();
+        1.0 / (1.0 + l)
+    }
+
+    /// Scale of filter output `i` in the mixer relative to its single-mode gain (the
+    /// fitted filter gains already include their own load).
+    pub fn out_scale(&self, i: usize) -> f64 {
+        1.0 + self.profile.load[i]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ladder_with_ideal_ratio_is_nearly_binary() {
+        let w = ladder_weights(8, 2.0);
+        for (i, x) in w.iter().enumerate() {
+            let want = (1u32 << i) as f64 / 255.0;
+            // No termination: the LSB end is off by one LSB's share.
+            assert!((x - want).abs() < 0.01, "bit {i}: {x} vs {want}");
+        }
+    }
+
+    #[test]
+    fn wave_dac_of_the_6581_is_not_monotonic_at_the_msb() {
+        let o = Output::new(OUTPUT_6581);
+        // Measured: $7FC 0.548 > $800 0.533 (U).
+        assert!(o.wave[0x7FC] > o.wave[0x800]);
+        assert_eq!(o.wave[4095] - o.wave[0], 4096);
+        assert_eq!(o.env[255], 256);
+        assert_eq!(o.env[0], 0);
+    }
+
+    #[test]
+    fn linear_profile_is_linear() {
+        let o = Output::new(OUTPUT_LINEAR);
+        for x in [0usize, 1, 0x7FF, 0x800, 4095] {
+            let want = ((x as f64 / 4095.0 - OUTPUT_LINEAR.zero) * 4096.0).round() as i32;
+            assert!((o.wave[x] - want).abs() <= 1, "{x}");
+        }
+        assert!((o.env[128] - 128).abs() <= 1);
+    }
+}
