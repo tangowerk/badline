@@ -3,12 +3,14 @@
 //! waveforms measured on real chips (slow/fast tables, SPEC "SID combined waveforms"),
 //! 23-bit noise LFSR, ADSR envelope generators with the 15-bit rate counter (ADSR delay
 //! bug) and the piecewise exponential decay, OSC3/ENV3 readback, and a mono mixer with
-//! master volume. The filter is bypassed until M6c (SPEC "Decisions (M6 SID)"). Sources: MOS 6581 datasheet, Yannes interview,
-//! Codebase64; constants marked (verify) are calibrated against the U64 rig.
+//! master volume. The filter (M6c) is in `sid_filter.rs`. Sources: MOS 6581 datasheet,
+//! Yannes interview, Codebase64; constants marked (verify) are calibrated against the U64 rig.
 //!
 //! Clocking is lazy: the chip remembers the cycle it has run up to and catches up in a
 //! tight loop on every register access and when the host drains samples – bit-identical
 //! to ticking every φ2 cycle.
+
+use super::sid_filter::{FILTER_6581, Filter};
 
 /// PAL φ2 clock.
 pub const CLOCK_HZ: u64 = 985_248;
@@ -637,6 +639,13 @@ pub struct Sid {
     /// Some voice uses hard sync or ring modulation (voices clocked in lockstep).
     lockstep: bool,
     pub profile: SidProfile,
+    pub filter: Filter,
+    /// Voice output masks (0 / −1): unfiltered into the mixer, routed into the filter.
+    direct_mask: [i32; 3],
+    filter_mask: [i32; 3],
+    filter_on: bool,
+    /// Unfiltered mixer input summed since the last `flush_mix`.
+    direct: i64,
     /// Cycle the chip has been clocked up to (exclusive).
     pub time: u64,
     bus_value: u8,
@@ -669,6 +678,11 @@ impl Sid {
             v3_mute: false,
             lockstep: false,
             profile: SidProfile::DEFAULT_6581,
+            filter: Filter::new(FILTER_6581),
+            direct_mask: [-1; 3],
+            filter_mask: [0; 3],
+            filter_on: false,
+            direct: 0,
             time: 0,
             bus_value: 0,
             bus_time: 0,
@@ -689,8 +703,10 @@ impl Sid {
         let keep = (self.time, self.profile, self.rate, self.phase, self.hp_a);
         let samples = std::mem::take(&mut self.samples);
         let model = self.model();
+        let filter = *self.filter.profile;
         *self = Sid::new();
         (self.time, self.profile, self.rate, self.phase, self.hp_a) = keep;
+        self.filter = Filter::new(filter);
         self.samples = samples;
         self.set_model(model);
     }
@@ -706,6 +722,7 @@ impl Sid {
             v.model = model;
             v.update_sel();
         }
+        self.update_routing();
     }
 
     /// Start (rate > 0) or stop (0) collecting output samples at `rate` Hz.
@@ -719,6 +736,8 @@ impl Sid {
         self.hp_x = 0.0;
         self.hp_y = 0.0;
         self.phase = 0;
+        self.direct = 0;
+        self.filter.take();
         self.sum = 0;
         self.n = 0;
     }
@@ -795,15 +814,15 @@ impl Sid {
         }
     }
 
-    /// Accumulate this cycle's mixer output; emit a sample when one is due.
+    /// Accumulate this cycle's mixer input; emit a sample when one is due.
     #[inline(always)]
     fn sample(&mut self) {
-        let out = self.mix();
-        self.sum += out as i64;
+        self.mix();
         self.n += 1;
         self.phase += self.rate as u64;
         if self.phase >= CLOCK_HZ {
             self.phase -= CLOCK_HZ;
+            self.flush_mix();
             let full =
                 3 * (0x800 + self.profile.voice_dc.abs()) * 255 + self.profile.mixer_dc.abs();
             let x = self.sum as f64 / (self.n as f64 * 15.0 * full as f64);
@@ -817,19 +836,53 @@ impl Sid {
         }
     }
 
-    /// Current mixer output × 15 (wave × envelope units × volume, before
-    /// normalization; the /15 of the volume DAC is applied per output sample).
+    /// Fold the accumulated mixer input (unfiltered voices + filter output) into the
+    /// sample sum at the current volume. Mixer and volume DAC are linear, so this
+    /// runs once per sample and before every write that changes them.
+    fn flush_mix(&mut self) {
+        let total = std::mem::take(&mut self.direct) + self.filter.take();
+        self.sum += total * (self.mode_vol & 0x0F) as i64;
+    }
+
+    /// Add this cycle's mixer input: unfiltered voices (+ mixer DC) to `direct`, routed
+    /// voices into the filter. Voice 3 off only mutes an unrouted voice 3.
     #[inline(always)]
-    fn mix(&self) -> i32 {
+    fn mix(&mut self) {
         let dc = self.profile.voice_dc - 0x800;
         let v = &self.voices;
-        let mut sum = self.profile.mixer_dc
-            + (v[0].out as i32 + dc) * v[0].env as i32
-            + (v[1].out as i32 + dc) * v[1].env as i32;
-        if !self.v3_mute {
-            sum += (v[2].out as i32 + dc) * v[2].env as i32;
+        let o = [
+            (v[0].out as i32 + dc) * v[0].env as i32,
+            (v[1].out as i32 + dc) * v[1].env as i32,
+            (v[2].out as i32 + dc) * v[2].env as i32,
+        ];
+        let [m0, m1, m2] = self.direct_mask;
+        self.direct += (self.profile.mixer_dc + (o[0] & m0) + (o[1] & m1) + (o[2] & m2)) as i64;
+        if self.filter_on {
+            let [f0, f1, f2] = self.filter_mask;
+            self.filter.clock((o[0] & f0) + (o[1] & f1) + (o[2] & f2));
+        } else if !self.filter.idle() {
+            // Nothing routed: the states decay, then the filter is skipped.
+            self.filter.clock(0);
+        } else {
+            self.filter.clear();
         }
-        sum * (self.mode_vol & 0x0F) as i32
+    }
+
+    /// Recompute the routing masks after $D417/$D418 writes or a model change.
+    fn update_routing(&mut self) {
+        // 8580 filter: M6d – until then its routed voices bypass the filter.
+        let routed = if self.model() == SidModel::Mos6581 {
+            self.res_filt & 7
+        } else {
+            0
+        };
+        for i in 0..3 {
+            let on = routed & (1 << i) != 0;
+            self.filter_mask[i] = if on { -1 } else { 0 };
+            let muted = i == 2 && self.v3_mute;
+            self.direct_mask[i] = if on || muted { 0 } else { -1 };
+        }
+        self.filter_on = routed != 0;
     }
 
     /// Run all cycles before `now`.
@@ -936,6 +989,9 @@ impl Sid {
             }
             return;
         }
+        if self.rate > 0 {
+            self.flush_mix();
+        }
         match reg {
             0x15 => self.fc = (self.fc & 0x7F8) | (value as u16 & 0x07),
             0x16 => self.fc = (self.fc & 0x007) | (value as u16) << 3,
@@ -945,7 +1001,10 @@ impl Sid {
         }
         if reg == 0x17 || reg == 0x18 {
             self.v3_mute = self.mode_vol & 0x80 != 0 && self.res_filt & 0x04 == 0;
+            self.update_routing();
         }
+        self.filter
+            .set(self.fc, self.res_filt >> 4, (self.mode_vol >> 4) & 7);
     }
 }
 

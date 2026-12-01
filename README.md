@@ -5,8 +5,8 @@ A cycle-exact, modern C64 emulator written in Rust.
 > Status: **early development, first preview release (v0.0.1)**. The CPU, memory
 > map, both CIAs, the VIC-II, the 1541 drive and the SID's digital part are cycle-exact
 > and run real software (games, demos, fast loaders) in a desktop window on Linux,
-> Windows and macOS. Missing: the SID filter and analog stage, NTSC and the newer
-> VIC-II revisions, cartridges, tapes, save states.
+> Windows and macOS. Missing: the 8580 filter and the SID's analog non-linearities,
+> NTSC and the newer VIC-II revisions, cartridges, tapes, save states.
 
 ## Download
 
@@ -97,7 +97,9 @@ is no stutter and no crackling.
   combined-waveform writeback, ADSR envelopes incl. the rate-counter delay bug,
   OSC3/ENV3 readback, bus value; mono output at a host-chosen sample rate
   (`badline c64 --wav out.wav`); PSID/RSID tunes play headless
-  (`badline sid tune.sid --wav out.wav`). The filter is still bypassed.
+  (`badline sid tune.sid --wav out.wav`). 6581 filter: a state-variable filter
+  whose cutoff curve, resonance and output levels are fitted to measurements of a
+  real 6581 (linear part; distortion follows). The 8580 filter is still bypassed.
 - 1541: drive 6502 at an exact 1.000 MHz against the PAL clock,
   2 KiB RAM, DOS ROM, both 6522 VIAs (timers, PB7 output, handshakes), IEC bus with
   the ATN acknowledge logic; the drive is caught up lazily at `$DD00` accesses. The

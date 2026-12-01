@@ -174,7 +174,7 @@ impl State {
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": "badline M7b: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
-                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581 digital part, filter bypassed – tools audio, sid_state; true-drive 1541 with D64/G64/SCP read+write, motor/head inertia, seeded RPM wobble and read noise – tool disk, load_file .d64) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581/8580 digital part + 6581 filter (8580 filter bypassed) – tools audio, sid_state; true-drive 1541 with D64/G64/SCP read+write, motor/head inertia, seeded RPM wobble and read noise – tool disk, load_file .d64) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
                 C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick/lightpen for direct input; load_file(tune.sid, song) -> audio(seconds, path) records the SID as WAV. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
@@ -483,7 +483,7 @@ impl State {
                     ));
                 }
                 out.push_str(&format!(
-                    "filter: fc ${:03X} res/filt ${:02X} mode/vol ${:02X} (filter bypassed until M6c); clocked to cycle {}",
+                    "filter: fc ${:03X} res/filt ${:02X} mode/vol ${:02X} (6581 filter, 8580 bypassed until M6d); clocked to cycle {}",
                     sid.fc, sid.res_filt, sid.mode_vol, sid.time
                 ));
                 return Ok(out);
