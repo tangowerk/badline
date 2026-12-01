@@ -10,11 +10,15 @@ Experiment kinds:
   A: gate on after a long rest (envelope at 0 for thousands of cycles).
   B: short note (gate on 40 cycles), gate off, wait W cycles (release reaches 0 after
      a few rate periods), then the measured gate on - like VICE env_test's rezero.
-For each kind, phase p = 0..8 and read offset r = 0..7: gate on, delay, 6 ENV3 reads
-8 cycles apart -> one byte each at RESULT + 48 * (9 * kind + p) + 6 * r + j.
+For each kind, phase p = 0..8 and read slot r = 0..9: gate on, delay, 6 ENV3 reads
+-> one byte each at RESULT + 64 * (9 * kind + p) + 6 * r + j. Slot r = 0..7: first
+read 6 + r cycles after the gate write, then every 8 cycles; r = 8: +4 (lda right
+after sta), r = 9: +5 (lda abs,X crossing a page, like env_test). The exact read
+offsets go to <out.asm>.json: {"kind,p": [[offset, address], ...]}.
 
 usage: envgen.py <base hex, e.g. d400> <out.asm> [wait_b]
 """
+import json
 import sys
 
 BASE = int(sys.argv[1], 16)
@@ -80,9 +84,12 @@ lines += [
 
 G = f"${BASE + 0x12:04x}"
 E = f"${BASE + 0x1c:04x}"
+EX = f"${BASE + 0x1c - 0xff:04x},x"
+offsets = {}
 for kind in (0, 1):
     for p in range(9):
-        for r in range(8):
+        offsets[f"{kind},{p}"] = []
+        for r in range(10):
             # Reference point: start of this experiment. Pad so that the gate-on write
             # happens at cycle (9 * m + p) relative to the previous experiment's
             # reference (cyc counts from that reference).
@@ -97,24 +104,34 @@ for kind in (0, 1):
                 delay(WAIT_B)
             else:
                 delay(4000)
+            emit("ldx #$ff", 2)
             emit("lda #$01", 2)
             # the write happens in the last cycle of sta abs
             gate_at = cyc + 3
             emit(f"sta {G}", 4)
-            delay(2 + r)
+            if r < 8:
+                delay(2 + r)
             for j in range(SAMPLES):
-                emit(f"lda {E}", 4)
-                emit(f"sta ${RESULT + 48 * (9 * kind + p) + 6 * r + j:04x}", 4)
+                addr = RESULT + 64 * (9 * kind + p) + 6 * r + j
+                if r == 9:
+                    # abs,X crossing a page: dummy read in cycle 4, the read in cycle 5
+                    offsets[f"{kind},{p}"].append([cyc + 4 - gate_at, addr])
+                    emit(f"lda {EX}", 5)
+                else:
+                    offsets[f"{kind},{p}"].append([cyc + 3 - gate_at, addr])
+                    emit(f"lda {E}", 4)
+                emit(f"sta ${addr:04x}", 4)
             emit("lda #$00", 2)
             emit(f"sta {G}", 4)
             delay(3000)  # release to 0 (exp period 1: one step per 9 cycles)
             # pad: next experiment's gate-on must be p_next relative to a multiple of 9
             # from this gate-on. Next kind/p/r gate offset from its reference point is
             # gate_at again (same code shape), so pad this block to 9*m + (p_next - p).
-            nxt = (p + (1 if r == 7 else 0)) % 9
+            nxt = (p + (1 if r == 9 else 0)) % 9
             total = cyc
             want = (nxt - p) % 9
             pad = (want - total) % 9
             delay(pad + 18)
 lines += ["        lda #$a5", "        sta $02", "        jmp *"]
 open(OUT, "w").write("\n".join(lines) + "\n")
+json.dump(offsets, open(OUT + ".json", "w"))
