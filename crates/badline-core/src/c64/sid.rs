@@ -1,9 +1,9 @@
-//! SID 6581 – digital part (M6a): three oscillators (24-bit phase accumulators, hard
-//! sync, ring modulation), waveform generators, 23-bit noise LFSR, ADSR envelope
-//! generators with the 15-bit rate counter (ADSR delay bug) and the piecewise
-//! exponential decay, OSC3/ENV3 readback, and a mono mixer with master volume.
-//! The filter is bypassed and combined waveforms are a plain AND until M6b/M6c
-//! (SPEC "Decisions (M6 SID)"). Sources: MOS 6581 datasheet, Yannes interview,
+//! SID 6581/8580 – digital part (M6a/M6b): three oscillators (24-bit phase
+//! accumulators, hard sync, ring modulation), waveform generators with combined
+//! waveforms measured on real chips (slow/fast tables, SPEC "SID combined waveforms"),
+//! 23-bit noise LFSR, ADSR envelope generators with the 15-bit rate counter (ADSR delay
+//! bug) and the piecewise exponential decay, OSC3/ENV3 readback, and a mono mixer with
+//! master volume. The filter is bypassed until M6c (SPEC "Decisions (M6 SID)"). Sources: MOS 6581 datasheet, Yannes interview,
 //! Codebase64; constants marked (verify) are calibrated against the U64 rig.
 //!
 //! Clocking is lazy: the chip remembers the cycle it has run up to and catches up in a
@@ -36,6 +36,82 @@ const GATE_DELAY: u8 = 3;
 /// Waveform 0 holds the last output for about this long before it reads 0 (VICE
 /// osc3-wave0: "~3 secs"; real bits fade one by one – verify).
 const WAVE0_FADE_CYCLES: u32 = 2_500_000;
+
+/// Chip revision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SidModel {
+    #[default]
+    Mos6581 = 0,
+    Mos8580 = 1,
+}
+
+impl SidModel {
+    pub fn name(self) -> &'static str {
+        match self {
+            SidModel::Mos6581 => "6581",
+            SidModel::Mos8580 => "8580",
+        }
+    }
+
+    /// Cycles a combined waveform's table index must stay unchanged before the slow
+    /// (settled) table applies: fits of the U64 frequency series (SPEC "SID combined
+    /// waveforms"; 6581 1, 8580 3).
+    #[inline(always)]
+    fn settle(self) -> u8 {
+        match self {
+            SidModel::Mos6581 => 1,
+            SidModel::Mos8580 => 3,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<SidModel> {
+        match s {
+            "6581" => Some(SidModel::Mos6581),
+            "8580" => Some(SidModel::Mos8580),
+            _ => None,
+        }
+    }
+}
+
+/// 12-bit output of a combination from its measured OSC3 byte `e` at table index `i`
+/// (pulse high): the low nibble is not observable via OSC3 – it follows the plain AND
+/// of the selected waveforms where the byte's lowest bit is set (verify).
+const fn widen(e: u8, i: usize, combo: usize) -> u16 {
+    let acc = (i as u32) << 12;
+    let tri = if acc & 0x80_0000 != 0 { !acc } else { acc };
+    let tri = ((tri >> 11) & 0xFFF) as u16;
+    let saw = i as u16;
+    // combo 0..3 = ST, PT, PS, PST
+    let and = match combo {
+        0 => tri & saw,
+        1 => tri,
+        2 => saw,
+        _ => tri & saw,
+    };
+    let e = e as u16;
+    (e << 4) | if e & 1 != 0 { and & 0xF } else { 0 }
+}
+
+/// File layout: slow ST, PT, PS, PST, then fast ST, PT, PS, PST → `[combo][slow, fast]`.
+const fn split_tables(b: &[u8; 8 * 4096]) -> [[[u16; 4096]; 2]; 4] {
+    let mut t = [[[0u16; 4096]; 2]; 4];
+    let mut i = 0;
+    while i < 8 * 4096 {
+        let k = i / 4096;
+        t[k % 4][k / 4][i % 4096] = widen(b[i], i % 4096, k % 4);
+        i += 1;
+    }
+    t
+}
+
+/// Combined waveforms per model, 12-bit, by accumulator bits 23..12 (pulse high):
+/// OSC3 majority of the real-chip sweeps (`cargo xtask u64-waves`, SPEC "SID combined
+/// waveforms"). `[combo][0]` = index stable ("slow"), `[combo][1]` = index changing
+/// every cycle ("fast": pull-downs not settled yet).
+static WAVES: [[[[u16; 4096]; 2]; 4]; 2] = [
+    split_tables(include_bytes!("sid_waves/6581.bin")),
+    split_tables(include_bytes!("sid_waves/8580.bin")),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum EnvState {
@@ -105,9 +181,15 @@ pub struct Voice {
     m_saw: u16,
     m_pulse: u16,
     m_noise: u16,
-    ring_m: u32,
-    saw_combo: bool,
+    /// Ring modulation selected (0/1).
+    ring: u8,
+    /// Selected tri/saw/pulse combination + 1 (`WAVES[model][table - 1]`), 0 = none.
+    /// Kept small: `Voice` must stay within one 64-byte cache line (hot path).
+    table: u8,
+    /// 6581 sawtooth combination: zero output bit 11 clears the accumulator MSB.
+    saw_pulldown: bool,
     noise_combo: bool,
+    model: SidModel,
     noise_cache: u16,
     /// Phase 1 in the test-release cycle: the test line still feeds the feedback.
     release_phase: bool,
@@ -150,9 +232,11 @@ impl Default for Voice {
             m_saw: 0xFFF,
             m_pulse: 0xFFF,
             m_noise: 0xFFF,
-            ring_m: 0,
-            saw_combo: false,
+            ring: 0,
+            table: 0,
+            saw_pulldown: false,
             noise_combo: false,
+            model: SidModel::Mos6581,
             noise_cache: 0,
             release_phase: false,
             period: RATE_PERIOD[0],
@@ -261,10 +345,46 @@ impl Voice {
         }
     }
 
-    /// 12-bit waveform output for this cycle; `src_acc` = the ring-modulation source's
-    /// accumulator. 6581: a combined waveform with sawtooth that outputs 0 in bit 11
-    /// pulls the accumulator MSB low (VICE osc_topbit).
-    #[inline]
+    /// 12-bit waveform output for the current accumulator (ring-modulation source
+    /// accumulator `src_acc`). Combinations of triangle, sawtooth and pulse come from
+    /// the measured per-chip tables (upper 8 bits = OSC3 majority over the U64
+    /// sweeps; the low nibble follows the plain AND where the table's bit 4 is set –
+    /// not observable via OSC3, verify).
+    #[inline(always)]
+    fn compute(&self, src_acc: u32, settled: bool) -> u16 {
+        let acc = self.acc;
+        // Ring: MSB EOR NOT source MSB (VICE ringmod readme, real HW).
+        let flip = !src_acc & ((self.ring as u32) << 23);
+        let saw = (acc >> 12) as u16;
+        let pulse = if self.ctrl & TEST != 0 || saw >= self.pw {
+            0xFFF
+        } else {
+            0
+        };
+        let v = if self.table == 0 {
+            let msb = (acc ^ flip) >> 23 & 1;
+            let tri = (((acc ^ 0u32.wrapping_sub(msb)) >> 11) & 0xFFF) as u16;
+            (tri | self.m_tri) & (saw | self.m_saw) & (pulse | self.m_pulse)
+        } else {
+            let t = &WAVES[self.model as usize][(self.table - 1) as usize & 3];
+            // Index = accumulator as the triangle sees it (ring flips its MSB); a low
+            // pulse pulls every combination to 0.
+            t[!settled as usize][(((acc ^ flip) >> 12) & 0xFFF) as usize] & (pulse | self.m_pulse)
+        };
+        v & (self.noise_cache | self.m_noise)
+    }
+
+    /// The table index (accumulator bits 23..12) has not changed for `settle` cycles:
+    /// the low 12 bits have advanced by at least that many steps since the last carry.
+    #[inline(always)]
+    fn settled(&self) -> bool {
+        self.acc & 0xFFF >= self.freq as u32 * self.model.settle() as u32
+    }
+
+    /// Waveform output for this cycle. 6581: a combined waveform with sawtooth that
+    /// outputs 0 in bit 11 pulls the accumulator MSB low (VICE osc_topbit; the real
+    /// 6581 sweeps never show the upper half – SPEC M6b).
+    #[inline(always)]
     fn clock_wave(&mut self, src_acc: u32) {
         if self.ctrl & 0xF0 == 0 {
             if self.wave0_cycles < WAVE0_FADE_CYCLES {
@@ -275,45 +395,19 @@ impl Voice {
             return;
         }
         self.wave0_cycles = 0;
-        let acc = self.acc;
-        // Ring: MSB EOR NOT source MSB (VICE ringmod readme, real HW).
-        let msb = (acc ^ (!src_acc & self.ring_m)) >> 23 & 1;
-        let tri = (((acc ^ 0u32.wrapping_sub(msb)) >> 11) & 0xFFF) as u16;
-        let saw = (acc >> 12) as u16;
-        let pulse = if self.ctrl & TEST != 0 || saw >= self.pw {
-            0xFFF
-        } else {
-            0
-        };
-        let v = (tri | self.m_tri)
-            & (saw | self.m_saw)
-            & (pulse | self.m_pulse)
-            & (self.noise_cache | self.m_noise);
-        if self.saw_combo && v & 0x800 == 0 {
+        let v = self.compute(src_acc, self.settled());
+        if self.saw_pulldown && v & 0x800 == 0 {
             self.acc &= !0x80_0000;
         }
         self.out = v;
     }
 
-    /// Waveform output for the current accumulator without side effects (ring source
-    /// accumulator `src_acc`).
+    /// Waveform output for the current accumulator without side effects.
     fn wave_value(&self, src_acc: u32) -> u16 {
         if self.ctrl & 0xF0 == 0 {
             return self.out;
         }
-        let acc = self.acc;
-        let msb = (acc ^ (!src_acc & self.ring_m)) >> 23 & 1;
-        let tri = (((acc ^ 0u32.wrapping_sub(msb)) >> 11) & 0xFFF) as u16;
-        let saw = (acc >> 12) as u16;
-        let pulse = if self.ctrl & TEST != 0 || saw >= self.pw {
-            0xFFF
-        } else {
-            0
-        };
-        (tri | self.m_tri)
-            & (saw | self.m_saw)
-            & (pulse | self.m_pulse)
-            & (self.noise_cache | self.m_noise)
+        self.compute(src_acc, self.settled())
     }
 
     /// Decode the waveform selection after a control register write.
@@ -324,8 +418,16 @@ impl Voice {
         self.m_saw = m(SAW);
         self.m_pulse = m(PULSE);
         self.m_noise = m(NOISE);
-        self.ring_m = if self.ctrl & RING != 0 { 0x80_0000 } else { 0 };
-        self.saw_combo = sel & SAW != 0 && sel != SAW;
+        self.ring = (self.ctrl & RING != 0) as u8;
+        let combo = sel & 0x70;
+        self.table = match combo {
+            0x30 => 1,
+            0x50 => 2,
+            0x60 => 3,
+            0x70 => 4,
+            _ => 0,
+        };
+        self.saw_pulldown = self.model == SidModel::Mos6581 && sel & SAW != 0 && sel != SAW;
         self.noise_combo = sel & NOISE != 0 && sel != NOISE;
     }
 
@@ -451,6 +553,8 @@ impl Voice {
 #[derive(Clone, Debug)]
 pub struct Sid {
     pub voices: [Voice; 3],
+    /// Voice 3 waveform output of the previous cycle (the 8580's OSC3 shows it).
+    osc3_prev: u16,
     pub fc: u16,
     pub res_filt: u8,
     pub mode_vol: u8,
@@ -484,6 +588,7 @@ impl Sid {
     pub fn new() -> Sid {
         Sid {
             voices: Default::default(),
+            osc3_prev: 0,
             fc: 0,
             res_filt: 0,
             mode_vol: 0,
@@ -509,9 +614,24 @@ impl Sid {
     pub fn reset(&mut self) {
         let keep = (self.time, self.profile, self.rate, self.phase, self.hp_a);
         let samples = std::mem::take(&mut self.samples);
+        let model = self.model();
         *self = Sid::new();
         (self.time, self.profile, self.rate, self.phase, self.hp_a) = keep;
         self.samples = samples;
+        self.set_model(model);
+    }
+
+    pub fn model(&self) -> SidModel {
+        self.voices[0].model
+    }
+
+    /// Switch the chip revision (a different chip in the socket; the host power-cycles
+    /// for a clean start).
+    pub fn set_model(&mut self, model: SidModel) {
+        for v in &mut self.voices {
+            v.model = model;
+            v.update_sel();
+        }
     }
 
     /// Start (rate > 0) or stop (0) collecting output samples at `rate` Hz.
@@ -545,6 +665,7 @@ impl Sid {
     /// One φ2 cycle; `SAMPLE` = collect output samples.
     #[inline(always)]
     fn clock<const SAMPLE: bool>(&mut self) {
+        self.osc3_prev = self.voices[2].out;
         if self.lockstep {
             self.clock_lockstep();
         } else {
@@ -662,7 +783,15 @@ impl Sid {
         match reg & 0x1F {
             // No paddles connected (M6d).
             0x19 | 0x1A => (0xFF, true),
-            0x1B => ((self.voices[2].out >> 4) as u8, true),
+            0x1B => {
+                let v = &self.voices[2];
+                let out = match v.model {
+                    SidModel::Mos6581 => v.out,
+                    // One cycle more read latency than the 6581 (U64 sweeps, verify).
+                    SidModel::Mos8580 => self.osc3_prev,
+                };
+                ((out >> 4) as u8, true)
+            }
             // ENV3 shows the previous cycle's envelope value.
             0x1C => (self.voices[2].env_prev, true),
             _ if now.wrapping_sub(self.bus_time) < BUS_DECAY_CYCLES => (self.bus_value, false),
@@ -710,8 +839,12 @@ impl Sid {
         if reg < 0x15 {
             let v = &mut self.voices[(reg / 7) as usize];
             match reg % 7 {
-                0 => v.freq = (v.freq & 0xFF00) | value as u16,
-                1 => v.freq = (v.freq & 0x00FF) | (value as u16) << 8,
+                0 => {
+                    v.freq = (v.freq & 0xFF00) | value as u16;
+                }
+                1 => {
+                    v.freq = (v.freq & 0x00FF) | (value as u16) << 8;
+                }
                 2 => v.pw = (v.pw & 0xF00) | value as u16,
                 3 => v.pw = (v.pw & 0x0FF) | ((value as u16 & 0x0F) << 8),
                 4 => {
@@ -748,6 +881,11 @@ mod tests {
 
     fn sid() -> Sid {
         Sid::new()
+    }
+
+    #[test]
+    fn voice_fits_a_cache_line() {
+        assert!(std::mem::size_of::<Voice>() <= 64);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! ROM dialog. Style "A": dark translucent glass, C64 light blue accents, Pixelify
 //! Sans (OFL, `assets/fonts`) for headings, navigation, buttons and the status line.
 
+use badline_core::c64::sid::SidModel;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -423,7 +424,7 @@ impl Ui {
         match self.page {
             Page::Media => self.media_page(ui, cfg, v),
             Page::Drives => self.drives_page(ui, cfg, v),
-            Page::Machine => self.machine_page(ui, v),
+            Page::Machine => self.machine_page(ui, cfg, v),
             Page::Input => self.input_page(ui, cfg, v),
             Page::Video => self.video_page(ui, cfg, v),
             Page::Audio => self.audio_page(ui, cfg, v),
@@ -744,12 +745,8 @@ impl Ui {
             });
     }
 
-    fn machine_page(&mut self, ui: &mut egui::Ui, v: &View) {
-        heading(
-            ui,
-            "Machine",
-            "PAL C64 · 6510 · VIC-II 6569R3 · SID 6581 · CIA 6526",
-        );
+    fn machine_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
+        heading(ui, "Machine", "PAL C64 · 6510 · VIC-II 6569R3 · CIA 6526");
         ui.horizontal(|ui| {
             if ui.add(primary("Reset")).on_hover_text("Ctrl+F12").clicked() {
                 self.emu(Cmd::Reset);
@@ -771,11 +768,27 @@ impl Ui {
                 self.emu(Cmd::Warp(!v.warp));
             }
         });
+        ui.add_space(10.0);
+        heading(ui, "SID", "takes effect at the next power cycle");
+        let mut model = cfg.machine.sid_model();
+        let mut changed = false;
+        for (m, text) in [
+            (SidModel::Mos6581, "6581 – original C64"),
+            (SidModel::Mos8580, "8580 – C64C / C64 II"),
+        ] {
+            changed |= ui.radio_value(&mut model, m, text).changed();
+        }
+        if changed {
+            cfg.machine.sid = model.name().into();
+            self.emu(Cmd::Sid(model));
+            self.actions.push(Action::Config);
+        }
         ui.add_space(8.0);
         ui.label(
             RichText::new(
-                "SID: digital part only (filter and combined waveforms follow with the real \
-                 chips). Savestates, cartridges and tapes come in later packages.",
+                "SID: digital part with combined waveforms measured on real chips; the \
+                 filter follows later. Savestates, cartridges and tapes come in later \
+                 packages.",
             )
             .color(MUTED),
         );

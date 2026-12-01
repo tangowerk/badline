@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use badline_core::PAL_CPU_HZ;
 use badline_core::c64::C64;
+use badline_core::c64::sid::SidModel;
 use badline_core::drive::MechConfig;
 use badline_core::machine::BareMachine;
 use clap::{Parser, Subcommand};
@@ -88,6 +89,9 @@ enum Cmd {
         scale: usize,
         #[arg(long)]
         roms: Option<PathBuf>,
+        /// SID chip: 6581 (default) or 8580.
+        #[arg(long, default_value = "6581", value_parser = parse_sid)]
+        sid: SidModel,
         /// Record the SID output of the final run (after load/typing) as a mono WAV.
         #[arg(long)]
         wav: Option<PathBuf>,
@@ -140,6 +144,9 @@ enum Cmd {
         song: u16,
         #[arg(long, default_value_t = 30.0)]
         seconds: f64,
+        /// SID chip: 6581 (default) or 8580.
+        #[arg(long, default_value = "6581", value_parser = parse_sid)]
+        sid: SidModel,
         /// Output WAV (default: <file>.wav next to the tune).
         #[arg(long)]
         wav: Option<PathBuf>,
@@ -306,6 +313,7 @@ fn main() -> ExitCode {
             crop,
             scale,
             roms,
+            sid,
             wav,
             rate,
             disk,
@@ -324,6 +332,7 @@ fn main() -> ExitCode {
             text.as_deref(),
             cycles,
             roms.as_deref(),
+            sid,
             wav.as_deref().map(|p| (p, rate)),
             &DiskOpts {
                 disk,
@@ -356,10 +365,11 @@ fn main() -> ExitCode {
             file,
             song,
             seconds,
+            sid: model,
             wav,
             rate,
             roms,
-        } => sid(&file, song, seconds, wav, rate, roms.as_deref()),
+        } => sid(&file, song, seconds, model, wav, rate, roms.as_deref()),
         Cmd::Roms { action, dir } => {
             let dir = roms::resolve_dir(dir.as_deref());
             match action {
@@ -491,12 +501,14 @@ fn c64(
     text: Option<&str>,
     cycles: u64,
     roms_dir: Option<&std::path::Path>,
+    model: SidModel,
     wav: Option<(&std::path::Path, u32)>,
     disk: &DiskOpts,
 ) -> Result<Box<C64>, String> {
     let dir = roms::resolve_dir(roms_dir);
     let roms = roms::load(&dir)?;
     let mut m = Box::new(C64::new(roms));
+    m.set_sid_model(model);
     let device = disk.drive.unwrap_or(8);
     if !(8..=9).contains(&device) {
         return Err("--drive must be 8 or 9".into());
@@ -615,6 +627,7 @@ fn sid(
     file: &std::path::Path,
     song: u16,
     seconds: f64,
+    model: SidModel,
     wav: Option<PathBuf>,
     rate: u32,
     roms_dir: Option<&std::path::Path>,
@@ -636,6 +649,7 @@ fn sid(
     );
     let roms = roms::load(&roms::resolve_dir(roms_dir))?;
     let mut m = Box::new(C64::new(roms));
+    m.set_sid_model(model);
     if !m.run_until_ready(10_000_000) {
         return Err("no READY. after 10M cycles".into());
     }
@@ -1108,4 +1122,8 @@ fn fastloaders_cmd(
         return Err(format!("{bad} mismatches/errors"));
     }
     Ok(())
+}
+
+fn parse_sid(s: &str) -> Result<SidModel, String> {
+    SidModel::parse(s).ok_or_else(|| format!("unknown SID model {s} (6581 or 8580)"))
 }

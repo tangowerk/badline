@@ -9,7 +9,6 @@ CIA/shiftregister/cia-sdr-icr/cia1-sdr-icr-test2-0_7f.prg+cia-old | vice-fails |
 CIA/shiftregister/cia-sdr-icr/cia2-sdr-icr-test2-0_7f.prg+cia-new | vice-fails | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia2-sdr-icr-test2-0_7f.prg+cia-old | vice-fails | exit code $FF
 CIA/tod/hzsync6.prg+vicii-pal | fail | exit code $FF
-SID/detect/detect-1-old.prg+sid-old | fail | exit code $FF
 SID/env_test/env_test_adra_1.prg | vice-fails | exit code $FF
 SID/env_test/env_test_adra_2.prg | vice-fails | exit code $FF
 SID/env_test/env_test_ar_1.prg | vice-fails | exit code $FF
@@ -17,7 +16,6 @@ SID/env_test/env_test_ar_2.prg | vice-fails | exit code $FF
 SID/env_test/env_test_ra_0000.prg | vice-fails | exit code $FF
 SID/env_test/env_test_ra_0100.prg | vice-fails | exit code $FF
 SID/noisewriteback/noise_writeback_test2-old.prg+sid-old | vice-fails | exit code $FF
-SID/osc_topbit/osc_topbit_test_triangle_old.prg+sid-old | vice-fails | exit code $FF
 SID/resid-test/envdelay.prg | vice-fails | exit code $FF
 SID/resid-test/envsample.prg@envsample.d64 | vice-fails | exit code $FF (93/24576 decay samples one step low – env phase, M6)
 SID/resid-test/oscsample1-6581.prg+sid-old | vice-fails | exit code $FF

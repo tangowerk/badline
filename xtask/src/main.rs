@@ -7,6 +7,7 @@ mod oracle;
 mod suite;
 mod u64;
 mod vice;
+mod waves;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -246,10 +247,12 @@ fn main() -> ExitCode {
         Some("bench-vs-x64sc") => bench::run(&args[1..]),
         Some("u64-sid") => u64::sid(&args[1..]),
         Some("u64-oracle") => u64::parse_args(&args[1..]).and_then(|o| u64::run(&o)),
+        Some("u64-waves") => waves::run(&args[1..]),
         Some("oracle") => oracle::parse_args(&args[1..]).and_then(|o| oracle::run(&o)),
         _ => Err(format!(
-            "usage: cargo xtask fetch | vice-suite [--all] [filter…] | fastloaders-vice [filter…] | bench-vs-x64sc [cycles] | {} | {} | {}",
+            "usage: cargo xtask fetch | vice-suite [--all] [filter…] | fastloaders-vice [filter…] | bench-vs-x64sc [cycles] | {} | {} | {} | {}",
             oracle::usage(),
+            waves::usage(),
             u64::usage(),
             u64::sid_usage()
         )),
