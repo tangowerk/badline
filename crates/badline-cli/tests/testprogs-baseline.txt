@@ -44,5 +44,4 @@ VICII/videomode/videomode-w.prg:screenshot+vicii-pal+vicii-old | vice-fails | 11
 VICII/videomode/videomode-x.prg:screenshot+vicii-pal+vicii-old | vice-fails | 56 pixels differ, first at (77, 100)
 VICII/videomode/videomode-y.prg:screenshot+vicii-pal+vicii-old | vice-fails | 51 pixels differ, first at (76, 100)
 VICII/vsp-tester/vsp-tester.prg+vicii-pal | vice-fails | no exit code
-general/fuxxortest/ef2-inst1.prg | fail | exit code $FF
 general/fuxxortest/test-fuxxored.prg | vice-fails | no exit code

@@ -67,6 +67,9 @@ const PHASE_SENSITIVE: &[&str] = &[
     "trap17ane.prg",
     "trap17lxa.prg",
 ];
+/// emu-fuxxor tests that talk to a real drive (readme: "fails without true drive
+/// emulation") – a C64 with a 1541 attached, as in the original setting.
+const FUXXOR_DRIVE: &[&str] = &["ef2-inst1.prg", "test-fuxxored.prg"];
 /// Start-phase shifts (cycles before RUN) tried for [`PHASE_SENSITIVE`] tests.
 const PHASE_SHIFTS: &[u64] = &[0, 9_973, 19_391, 31_337];
 
@@ -147,6 +150,7 @@ impl Entry {
     pub fn needs_drive(&self) -> bool {
         self.dir.starts_with("drive/")
             || self.dir == "drive"
+            || (self.dir == "general/fuxxortest" && FUXXOR_DRIVE.contains(&self.prg.as_str()))
             || (self.disk_image().is_some() && !self.needs_vdrive())
     }
 
