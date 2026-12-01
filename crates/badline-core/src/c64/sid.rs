@@ -850,8 +850,15 @@ impl Sid {
         let n = std::mem::take(&mut self.mix_n);
         let p = &self.output.profile;
         let vol = (self.mode_vol & 0x0F) as usize;
-        let u = total as f64 * self.output.inv_load((self.mode_vol >> 4) & 7);
-        self.sum += p.vol_gain[vol] * u + p.vol_offset[vol] * UNIT * n as f64;
+        if n == 0 {
+            return;
+        }
+        // The mixer compresses its (mean) input level – per flush segment, which is
+        // close enough at ~20 cycles per sample.
+        let nf = n as f64 * UNIT;
+        let u = total as f64 * self.output.inv_load((self.mode_vol >> 4) & 7) / nf;
+        let u = self.output.compress(u);
+        self.sum += (p.vol_gain[vol] * u + p.vol_offset[vol]) * nf;
     }
 
     /// Add this cycle's mixer input: unfiltered voices (+ mixer DC) to `direct`, routed
@@ -897,6 +904,7 @@ impl Sid {
         }
         self.v3_keep = if self.v3_mute { 0 } else { usize::MAX };
         self.filter_on = routed != 0;
+        self.filter.set_routed(routed.count_ones() as u8);
     }
 
     /// Run all cycles before `now`.

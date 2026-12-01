@@ -16,6 +16,8 @@ use super::sid::CLOCK_HZ;
 
 /// Fixed-point scale of the integrator coefficient and the damping (Q24).
 const ONE: i64 = 1 << 24;
+/// Filter input units per U (`sid_output::UNIT`).
+const UNIT_IN: f64 = (1u64 << 20) as f64;
 
 /// Fitted filter profile of one chip (SPEC "6581 filter model").
 #[derive(Clone, Copy, Debug)]
@@ -42,6 +44,53 @@ pub struct FilterProfile {
     pub gl_fc: Smooth,
     pub gb_fc: Smooth,
     pub gh_fc: Smooth,
+    /// Level/DC dependence (M6c S2b), relative to the operating point of the sweeps
+    /// the static profile was fitted to.
+    pub level: Level,
+}
+
+/// Operating-point dependence of the filter (M6c S2b, SPEC "6581 filter, level and DC").
+/// The filter input is tracked as a smoothed mean μ and standard deviation σ (U); the
+/// static profile holds at (`mu_ref`, `sigma_ref`) – one noise voice at sustain 8.
+#[derive(Clone, Copy, Debug)]
+pub struct Level {
+    pub mu_ref: f64,
+    pub sigma_ref: f64,
+    /// DC per routed voice beyond the first that the voice-level accounting misses (U).
+    pub route_dc: f64,
+    /// Cutoff knee: shifted up by `knee_shift` · Δμ (DAC units), its width is
+    /// width · sqrt(floor + (1 − floor) (σ/σref)²) widened by `knee_widen` · Δμ.
+    pub knee_shift: f64,
+    pub knee_widen: f64,
+    pub width_floor: f64,
+    /// ln Q += q_dc · Δμ · exp(−((dac − q_at)/q_width)²).
+    pub q_dc: f64,
+    pub q_at: f64,
+    pub q_width: f64,
+    /// LP/HP output gain (dB) per U of Δμ and of Δσ.
+    pub gl_dc: f64,
+    pub gl_sigma: f64,
+    pub gh_dc: f64,
+    pub gh_sigma: f64,
+}
+
+impl Level {
+    /// No dependence (the static profile everywhere).
+    pub const NONE: Level = Level {
+        mu_ref: 0.0,
+        sigma_ref: 1.0,
+        route_dc: 0.0,
+        knee_shift: 0.0,
+        knee_widen: 0.0,
+        width_floor: 1.0,
+        q_dc: 0.0,
+        q_at: 0.0,
+        q_width: 1.0,
+        gl_dc: 0.0,
+        gl_sigma: 0.0,
+        gh_dc: 0.0,
+        gh_sigma: 0.0,
+    };
 }
 
 impl FilterProfile {
@@ -55,16 +104,31 @@ impl FilterProfile {
         v
     }
 
+    /// Cutoff (Hz) at the reference operating point.
     pub fn cutoff(&self, fc: u16, res: u8) -> f64 {
-        let r = (res & 15) as f64 / 15.0;
-        self.cutoff_base(fc) * self.f0_fc.eval(self.dac(fc), r).exp()
+        self.cutoff_at(fc, res, self.level.mu_ref, self.level.sigma_ref)
     }
 
-    fn cutoff_base(&self, fc: u16) -> f64 {
-        let x = (self.dac(fc) - self.knee) / self.width;
+    /// Cutoff (Hz) with the filter input at mean `mu` and deviation `sigma` (U, `mu`
+    /// including `route_dc`).
+    pub fn cutoff_at(&self, fc: u16, res: u8, mu: f64, sigma: f64) -> f64 {
+        let r = (res & 15) as f64 / 15.0;
+        let dac = self.dac(fc);
+        self.cutoff_base(dac, mu, sigma) * self.f0_fc.eval(dac, r).exp()
+    }
+
+    fn cutoff_base(&self, dac: f64, mu: f64, sigma: f64) -> f64 {
+        let lv = &self.level;
+        let dm = mu - lv.mu_ref;
+        let s = sigma / lv.sigma_ref;
+        let wf = lv.width_floor;
+        let width = (self.width * self.width * (wf + (1.0 - wf) * s * s)
+            + (lv.knee_widen * dm).powi(2))
+        .sqrt();
+        let x = (dac - self.knee - lv.knee_shift * dm) / width;
         // softplus without overflow for large x
         let sp = if x > 30.0 { x } else { x.exp().ln_1p() };
-        let l = self.span * self.width * sp;
+        let l = self.span * width * sp;
         self.base + l / (1.0 + l / self.sat)
     }
 
@@ -128,7 +192,23 @@ pub const FILTER_6581: FilterProfile = FilterProfile {
     ]),
     gh_fc: Smooth([
         -7.493, -0.0097022, -0.11804, -0.08975, 977.79, 108.01, -1.1481, 2039.1, 81.216,
-    ]),
+    ]), // Fitted 2026-12-01 to the level/DC sweeps lvl1s2, lvl3, dclo/dcmid/dchi and ctl8
+    // (cutoff rms 14 % over all of them vs 40 % for the static profile).
+    level: Level {
+        mu_ref: 0.383,
+        sigma_ref: 0.146,
+        route_dc: 0.479,
+        knee_shift: 77.0,
+        knee_widen: 65.0,
+        width_floor: 0.724,
+        q_dc: -0.19,
+        q_at: 1400.0,
+        q_width: 200.0,
+        gl_dc: -2.06,
+        gl_sigma: -1.11,
+        gh_dc: -1.13,
+        gh_sigma: 3.32,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -157,7 +237,36 @@ pub struct Filter {
     fc: u16,
     res: u8,
     mode: u8,
+    /// Per-setting values (`update`) the operating point modulates (`apply`).
+    set_dac: f64,
+    set_f0_corr: f64,
+    set_q: f64,
+    set_k: f64,
+    set_gains: [f64; 3],
+    /// Operating point tracking: input sum and square sum of the current block,
+    /// cycles left in it, smoothed mean and mean square (U, U²), routed voice count.
+    sx: i64,
+    sxx: i64,
+    blk: u32,
+    mu: f64,
+    m2: f64,
+    routed: u8,
+    /// Operating point the coefficients were computed for (Δμ, σ).
+    op: (f64, f64),
+    /// The level corrections are measured on AC signals; the DC level through the
+    /// filter follows the static gains (S2a level probes). `dc_corr` = static minus
+    /// corrected lp coefficient (Q24), applied to the tracked DC of the lp state
+    /// (`lp_dc`, state units) over the cycles since the last mix (`mark` = `blk` then).
+    dc_corr: i64,
+    lp_dc: i64,
+    mark: u32,
 }
+
+/// Cycles per operating-point block and the smoothing per block (τ ≈ 8 blocks ≈ 8 ms).
+const BLOCK: u32 = 1024;
+const SMOOTH: f64 = 1.0 / 8.0;
+/// Recompute the coefficients when Δμ or σ moved by more than this (U).
+const OP_STEP: f64 = 0.01;
 
 impl Filter {
     pub fn new(profile: FilterProfile) -> Filter {
@@ -175,7 +284,23 @@ impl Filter {
             fc: 0,
             res: 0,
             mode: 0,
+            set_dac: 0.0,
+            set_f0_corr: 1.0,
+            set_q: 1.0,
+            set_k: 0.0,
+            set_gains: [0.0; 3],
+            sx: 0,
+            sxx: 0,
+            blk: BLOCK,
+            mu: 0.0,
+            m2: 0.0,
+            routed: 0,
+            op: (0.0, 0.0),
+            dc_corr: 0,
+            lp_dc: 0,
+            mark: BLOCK,
         };
+        f.op = f.target_op();
         f.update();
         f
     }
@@ -198,15 +323,79 @@ impl Filter {
         }
     }
 
+    /// Number of routed voices (the operating point's DC depends on it).
+    pub fn set_routed(&mut self, n: u8) {
+        if n != self.routed {
+            self.routed = n;
+            self.operate();
+        }
+    }
+
+    /// Per-setting values, then the coefficients at the current operating point.
     fn update(&mut self) {
         let p = &self.profile;
-        let f0 = p.cutoff(self.fc, self.res);
+        let r = (self.res & 15) as f64 / 15.0;
+        self.set_dac = p.dac(self.fc);
+        self.set_f0_corr = p.f0_fc.eval(self.set_dac, r).exp();
+        self.set_q = p.resonance(self.fc, self.res);
+        self.set_k = p.loss(self.fc, self.res);
+        self.set_gains = p.gains(self.fc, self.res);
+        self.apply();
+    }
+
+    /// Operating point (Δμ, σ) from the smoothed input statistics.
+    fn target_op(&self) -> (f64, f64) {
+        let lv = &self.profile.level;
+        let extra = self.routed.saturating_sub(1) as f64 * lv.route_dc;
+        let sigma = (self.m2 - self.mu * self.mu).max(0.0).sqrt();
+        (self.mu + extra - lv.mu_ref, sigma)
+    }
+
+    /// End of a tracking block: fold it into the smoothed statistics and recompute the
+    /// coefficients if the operating point moved.
+    #[cold]
+    #[inline(never)]
+    fn block(&mut self) {
+        let n = BLOCK as f64;
+        let m = self.sx as f64 / (n * UNIT_IN);
+        let q = self.sxx as f64 / (n * UNIT_IN * UNIT_IN);
+        // cycles of this block so far go with the old DC estimate
+        self.pending += self.mixed();
+        (self.sx, self.sxx, self.blk) = (0, 0, BLOCK);
+        self.mark = BLOCK;
+        self.mu += SMOOTH * (m - self.mu);
+        self.lp_dc = (self.mu * UNIT_IN * 256.0).round() as i64;
+        self.m2 += SMOOTH * (q - self.m2);
+        self.operate();
+    }
+
+    fn operate(&mut self) {
+        let t = self.target_op();
+        if (t.0 - self.op.0).abs() > OP_STEP || (t.1 - self.op.1).abs() > OP_STEP {
+            self.pending += self.mixed();
+            self.op = t;
+            self.apply();
+        }
+    }
+
+    /// Coefficients from the per-setting values and the operating point.
+    fn apply(&mut self) {
+        let p = &self.profile;
+        let lv = &p.level;
+        let (dm, sigma) = self.op;
+        let mu = dm + lv.mu_ref;
+        let ds = sigma - lv.sigma_ref;
+        let f0 = p.cutoff_base(self.set_dac, mu, sigma) * self.set_f0_corr;
         let w = 2.0 * (std::f64::consts::PI * f0 / CLOCK_HZ as f64).sin();
         self.w = (w * ONE as f64).round() as i64;
-        self.d = (ONE as f64 / p.resonance(self.fc, self.res)).round() as i64;
+        let z = (self.set_dac - lv.q_at) / lv.q_width;
+        let q = self.set_q * (lv.q_dc * dm * (-z * z).exp()).exp();
+        self.d = (ONE as f64 / q).round() as i64;
         self.wd = self.w + self.d;
-        let k = p.loss(self.fc, self.res);
-        let [gl, gb, gh] = p.gains(self.fc, self.res);
+        let k = self.set_k;
+        let [gl, gb, gh] = self.set_gains;
+        let gl = gl * 10f64.powf((lv.gl_dc * dm + lv.gl_sigma * ds) / 20.0);
+        let gh = gh * 10f64.powf((lv.gh_dc * dm + lv.gh_sigma * ds) / 20.0);
         let (l, b, h) = (
             (self.mode & 1) as f64 * self.out_scale[0],
             ((self.mode >> 1) & 1) as f64 * self.out_scale[1],
@@ -221,6 +410,9 @@ impl Filter {
             -(gh * h),
         ];
         self.c = c.map(|x| (x * ONE as f64).round() as i64);
+        let [sl, sb, sh] = self.set_gains;
+        let c0 = -(sl * l - sb * k * b + sh * k * k * h);
+        self.dc_corr = (c0 * ONE as f64).round() as i64 - self.c[0];
     }
 
     /// States have decayed to (near) zero: with no input the filter can be skipped.
@@ -239,24 +431,35 @@ impl Filter {
     /// One cycle with input `x` (voice-output units).
     #[inline(always)]
     pub fn clock(&mut self, x: i32) {
+        let xi = x as i64;
         // Chamberlin form (lp from the old bp, hp from the new lp, bp from hp) with
         // hp = x − (lp + w·bp) − d·bp folded into one product: shorter dependency chain
         // per cycle (the loop is latency-bound).
         let (lp, bp) = (self.lp, self.bp);
-        let hp = ((x as i64) << 8) - lp - ((self.wd * bp) >> 24);
+        let hp = (xi << 8) - lp - ((self.wd * bp) >> 24);
         self.lp = lp + ((self.w * bp) >> 24);
         self.bp = bp + ((self.w * hp) >> 24);
         self.acc[0] += self.lp;
         self.acc[1] += self.bp;
         self.acc[2] += hp;
+        self.sx += xi;
+        self.sxx += xi * xi;
+        self.blk -= 1;
+        if self.blk == 0 {
+            self.block();
+        }
     }
 
     /// Accumulated states mixed with the current coefficients (voice-output units).
     fn mixed(&mut self) -> i64 {
         let [l, b, h] = std::mem::take(&mut self.acc);
+        // cycles since the last mix (a mix happens at least once per block)
+        let n = (self.mark - self.blk) as i128;
+        self.mark = self.blk;
         let out = self.c[0] as i128 * l as i128
             + self.c[1] as i128 * b as i128
-            + self.c[2] as i128 * h as i128;
+            + self.c[2] as i128 * h as i128
+            + self.dc_corr as i128 * self.lp_dc as i128 * n;
         (out >> 32) as i64
     }
 
@@ -270,6 +473,14 @@ impl Filter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The static profile (no level/DC dependence).
+    fn stat() -> FilterProfile {
+        FilterProfile {
+            level: Level::NONE,
+            ..FILTER_6581
+        }
+    }
 
     /// Run a sine of `hz` through the filter; returns the output/input amplitude ratio.
     fn gain(f: &mut Filter, hz: f64) -> f64 {
@@ -290,7 +501,7 @@ mod tests {
 
     #[test]
     fn modes_follow_the_fitted_profile() {
-        let p = FILTER_6581;
+        let p = stat();
         let fc = 1400;
         let f0 = p.cutoff(fc, 0);
         let g = p.gains(fc, 0);
@@ -311,7 +522,7 @@ mod tests {
 
     #[test]
     fn resonance_raises_the_peak() {
-        let p = FILTER_6581;
+        let p = stat();
         let fc = 1600;
         let f0 = p.cutoff(fc, 0);
         let mut f = Filter::new(p);
@@ -326,9 +537,43 @@ mod tests {
 
     #[test]
     fn cutoff_is_monotonic_where_measured() {
-        let p = FILTER_6581;
+        let p = stat();
         assert!(p.cutoff(0, 0) > 150.0 && p.cutoff(0, 0) < 400.0);
         assert!(p.cutoff(2047, 0) > 15_000.0);
         assert!(p.cutoff(1536, 0) > p.cutoff(1024, 0));
+    }
+}
+
+#[cfg(test)]
+mod level_tests {
+    use super::*;
+
+    #[test]
+    fn level_and_dc_move_the_cutoff_like_the_chip() {
+        let p = FILTER_6581;
+        let lv = p.level;
+        let f = |fc, mu, s| p.cutoff_at(fc, 0, mu, s);
+        // reference point = static profile
+        assert_eq!(f(1024, lv.mu_ref, lv.sigma_ref), p.cutoff(1024, 0));
+        // small signals: knee sharper, lower cutoff (lvl1s2: 572 Hz vs 750 Hz)
+        assert!(f(1024, 0.286, 0.04) < 0.85 * f(1024, lv.mu_ref, lv.sigma_ref));
+        // DC lowers the cutoff above the knee (dchi FC 1536: 5.8-6.4 kHz vs 8.6 kHz)
+        let hi = f(1536, 0.383 + 0.984 + lv.route_dc, 0.146);
+        assert!(hi < 0.8 * f(1536, lv.mu_ref, lv.sigma_ref), "{hi}");
+        // loud input opens the knee (lvl3 FC 1024: 2.2 kHz)
+        assert!(f(1024, 1.533 + 2.0 * lv.route_dc, 0.5) > 1500.0);
+    }
+
+    #[test]
+    fn operating_point_follows_the_input() {
+        let mut f = Filter::new(FILTER_6581);
+        f.set_routed(1);
+        f.set(1536, 0, 1);
+        let w_quiet = f.w;
+        // a large DC input lowers the cutoff once the tracker has caught up
+        for _ in 0..200_000 {
+            f.clock((1.4 * UNIT_IN) as i32);
+        }
+        assert!(f.w < w_quiet * 9 / 10, "{} {}", f.w, w_quiet);
     }
 }
