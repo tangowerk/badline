@@ -1,0 +1,99 @@
+name: Release
+
+# Push a tag `vX.Y.Z` to build the `badline` binary for Windows, macOS and Linux and
+# publish a GitHub release with the archives. 0.x versions are marked pre-release.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build and release"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          # Cross-compiled on the Apple Silicon runner (Intel runners are being retired).
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+          # Oldest supported Ubuntu runner = broadest glibc compatibility.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: GUI build dependencies (ALSA, udev)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
+      - name: Build
+        run: cargo build --release --locked -p badline-cli --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name="badline-${TAG}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          bin=badline
+          [[ "${{ runner.os }}" == "Windows" ]] && bin=badline.exe
+          cp "target/${{ matrix.target }}/release/$bin" "dist/$name/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          cd dist
+          if [[ "${{ matrix.archive }}" == "zip" ]]; then
+            7z a "$name.zip" "$name" > /dev/null
+          else
+            tar czf "$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.${{ matrix.archive }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          [[ "$TAG" == v0.* ]] && pre="--prerelease"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* $pre --title "badline $TAG" \
+              --generate-notes -R "$GITHUB_REPOSITORY"
+          fi
