@@ -125,6 +125,29 @@ impl Timer {
         uf
     }
 
+    /// Steady counting: every tick only decrements (no load or start in flight).
+    #[inline]
+    fn counting(&self, input: bool) -> bool {
+        input && self.pipe == 7 && !self.load_next && !self.load_now && !self.swallow
+    }
+
+    /// Number of upcoming ticks with a constant `input` that change nothing but the
+    /// counter (decrement without underflow) – the lazy path in `Cia::clock`.
+    #[inline]
+    fn quiet(&self, input: bool) -> u64 {
+        if self.load_next || self.load_now || self.swallow || self.underflow {
+            return 0;
+        }
+        if !input {
+            return if self.pipe == 0 { u64::MAX } else { 0 };
+        }
+        if self.pipe == 7 {
+            self.counter.saturating_sub(1) as u64
+        } else {
+            0
+        }
+    }
+
     /// Level the timer drives on PB6/PB7 when CR bit 1 is set.
     fn pb_out(&self) -> bool {
         if self.cr & CR_TOGGLE != 0 {
@@ -290,6 +313,11 @@ pub struct Cia {
     /// CNT pin level (pulled high; driven by the shift register in output mode).
     pub cnt: bool,
     serial: Serial,
+    /// Lazy ticking (`clock`): ticks applied so far (cycle index of the next tick),
+    /// and the cycle of the next tick that must really run – the ticks before it only
+    /// decrement counting timers and are applied in one step by `sync`.
+    time: u64,
+    quiet_end: u64,
 }
 
 impl Cia {
@@ -325,6 +353,85 @@ impl Cia {
             pend: false,
             cnt: true,
             serial: Serial::default(),
+            time: 0,
+            quiet_end: 0,
+        }
+    }
+
+    /// Timer A input this tick (φ2 counting; CNT mode counts nothing – no CNT source).
+    #[inline]
+    fn ta_input(&self) -> bool {
+        self.ta.cr & CR_START != 0 && self.ta.cr & 0x20 == 0
+    }
+
+    /// Timer B input while no timer A underflow is in sight (quiet ticks only).
+    #[inline]
+    fn tb_input_quiet(&self) -> bool {
+        self.tb.cr & CR_START != 0 && self.tb.cr & 0x60 == 0
+    }
+
+    /// Lazy φ2 tick for cycle `now`: runs `tick` only when something can happen, else
+    /// leaves the cycle to `sync`. Bit-identical to calling `tick` every cycle as long
+    /// as every access goes through `sync` first (`C64Bus`) and every state change
+    /// from outside invalidates the quiet window (`read`, `write`, `flag`, TOD).
+    #[inline]
+    pub fn clock(&mut self, now: u64) {
+        if now < self.quiet_end {
+            return;
+        }
+        self.clock_slow(now);
+    }
+
+    #[inline(never)]
+    fn clock_slow(&mut self, now: u64) {
+        self.sync(now);
+        self.tick();
+        self.time = now + 1;
+        self.quiet_end = self.time.saturating_add(self.quiet_ticks());
+    }
+
+    /// Upcoming ticks that only decrement counting timers.
+    fn quiet_ticks(&self) -> u64 {
+        if self.pend || self.serial.active || self.imr_trigger {
+            return 0;
+        }
+        self.ta
+            .quiet(self.ta_input())
+            .min(self.tb.quiet(self.tb_input_quiet()))
+    }
+
+    /// Apply the quiet ticks before cycle `now` (call before any register access).
+    #[inline]
+    pub fn sync(&mut self, now: u64) {
+        if now <= self.time {
+            return;
+        }
+        let d = now - self.time;
+        self.time = now;
+        if self.ta.counting(self.ta_input()) {
+            self.ta.counter = self.ta.counter.wrapping_sub(d as u16);
+        }
+        if self.tb.counting(self.tb_input_quiet()) {
+            self.tb.counter = self.tb.counter.wrapping_sub(d as u16);
+        }
+    }
+
+    /// `peek` at cycle `now` without applying pending quiet ticks.
+    pub fn peek_at(&self, reg: u8, now: u64) -> u8 {
+        let d = now.saturating_sub(self.time) as u16;
+        let at = |t: &Timer, input: bool| {
+            if d != 0 && t.counting(input) {
+                t.counter.wrapping_sub(d)
+            } else {
+                t.counter
+            }
+        };
+        match reg & 0x0F {
+            0x4 => at(&self.ta, self.ta_input()) as u8,
+            0x5 => (at(&self.ta, self.ta_input()) >> 8) as u8,
+            0x6 => at(&self.tb, self.tb_input_quiet()) as u8,
+            0x7 => (at(&self.tb, self.tb_input_quiet()) >> 8) as u8,
+            _ => self.peek(reg),
         }
     }
 
@@ -372,6 +479,7 @@ impl Cia {
 
     /// Negative edge on the FLAG pin.
     pub fn flag(&mut self) {
+        self.quiet_end = 0;
         self.raise(ICR_FLAG);
     }
 
@@ -380,6 +488,8 @@ impl Cia {
         if self.tod.stopped {
             return;
         }
+        // An alarm may raise a flag (timers untouched, so pending quiet ticks stay valid).
+        self.quiet_end = 0;
         // Ring counter 0..=5, compared with the 50/60 Hz limit only when it ticks:
         // switching to 50 Hz at 5 misses the match and wraps (VICE `hzsync6`).
         let last = if self.ta.cr & 0x80 != 0 { 4 } else { 5 };
@@ -590,6 +700,7 @@ impl Cia {
 
     /// CPU read with side effects (ICR clear, TOD latch).
     pub fn read(&mut self, reg: u8) -> u8 {
+        self.quiet_end = 0;
         let v = self.peek(reg);
         match reg & 0x0F {
             0x8 => self.tod.latch = None,
@@ -622,6 +733,7 @@ impl Cia {
     }
 
     pub fn write(&mut self, reg: u8, v: u8) {
+        self.quiet_end = 0;
         match reg & 0x0F {
             0x0 => self.pra = v,
             0x1 => self.prb = v,
@@ -727,6 +839,60 @@ mod tests {
     fn write_tick(c: &mut Cia, reg: u8, v: u8) {
         c.write(reg, v);
         c.tick();
+    }
+
+    /// Lazy `clock` + `sync` behaves exactly like `tick` every cycle: random timer,
+    /// control, ICR/IMR, SDR and TOD accesses (seeded), all registers and the IRQ
+    /// pin compared after every cycle.
+    #[test]
+    fn lazy_clock_matches_tick_every_cycle() {
+        for model in [CiaModel::Old, CiaModel::New] {
+            let mut seed = 0x2545_F491_4F6C_DD1Du64;
+            let mut rnd = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let mut a = Cia::new(model);
+            let mut b = Cia::new(model);
+            let mut skipped = 0;
+            for t in 0..400_000u64 {
+                let r = rnd();
+                if r % 97 == 0 {
+                    let reg = [4, 5, 6, 7, 0xC, 0xD, 0xE, 0xF, 0x8, 0xB][(r >> 8) as usize % 10];
+                    let v = match reg {
+                        // Short timers so that underflows, cascades and reloads happen.
+                        5 | 7 => (r >> 16) as u8 & 0x03,
+                        // Mostly φ2 counting, sometimes one-shot/cascade/serial out.
+                        0xE => (r >> 16) as u8 & 0x5B,
+                        0xF => (r >> 16) as u8 & 0x7B,
+                        _ => (r >> 16) as u8,
+                    };
+                    b.sync(t);
+                    if (r >> 24) & 3 == 0 {
+                        assert_eq!(a.read(reg), b.read(reg), "read {reg:X} at {t}");
+                    } else {
+                        a.write(reg, v);
+                        b.write(reg, v);
+                    }
+                }
+                a.tick();
+                skipped += (t < b.quiet_end) as u32;
+                b.clock(t);
+                if r % 20_000 == 1 {
+                    a.tod_pulse();
+                    b.tod_pulse();
+                }
+                for reg in 0..16 {
+                    assert_eq!(a.peek(reg), b.peek_at(reg, t + 1), "reg {reg:X} at {t}");
+                }
+                assert_eq!(a.irq, b.irq, "irq at {t}");
+                assert_eq!(a.pb_out(), b.pb_out(), "pb at {t}");
+            }
+            // Quiet windows were actually used.
+            assert!(skipped > 100_000, "{skipped}");
+        }
     }
 
     #[test]

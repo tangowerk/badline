@@ -226,8 +226,12 @@ impl C64Bus {
             0x0..=0x3 => self.vic.peek(reg),
             0x4..=0x7 => self.sid.peek(reg, self.now),
             0x8..=0xB => (self.color[(addr & 0x3FF) as usize] & 0x0F) | (self.phi1_data & 0xF0),
-            0xC => self.cia_port(1, reg).unwrap_or_else(|| self.cia1.peek(reg)),
-            0xD => self.cia_port(2, reg).unwrap_or_else(|| self.cia2.peek(reg)),
+            0xC => self
+                .cia_port(1, reg)
+                .unwrap_or_else(|| self.cia1.peek_at(reg, self.now)),
+            0xD => self
+                .cia_port(2, reg)
+                .unwrap_or_else(|| self.cia2.peek_at(reg, self.now)),
             // I/O1, I/O2: cartridge area, open bus without a cartridge.
             _ => self.phi1_data,
         }
@@ -243,8 +247,12 @@ impl C64Bus {
             0x0..=0x3 => self.vic.write(reg, value),
             0x4..=0x7 => self.sid.write(reg, value, self.now),
             0x8..=0xB => self.color[(addr & 0x3FF) as usize] = value & 0x0F,
-            0xC => self.cia1.write(reg, value),
+            0xC => {
+                self.cia1.sync(self.now);
+                self.cia1.write(reg, value)
+            }
             0xD => {
+                self.cia2.sync(self.now);
                 if reg & 0x0D == 0 {
                     // $DD00 / $DD02: the drives see the old lines up to this cycle.
                     self.sync_drives_write();
@@ -343,8 +351,10 @@ impl C64Bus {
                 return v;
             }
             return if cia == 1 {
+                self.cia1.sync(self.now);
                 self.cia1.read(reg)
             } else {
+                self.cia2.sync(self.now);
                 self.cia2.read(reg)
             };
         }
@@ -553,8 +563,8 @@ impl C64 {
             .lightpen_low(self.bus.cia1.pa_out(), self.bus.cia1.pb_out());
         self.bus.vic.set_lightpen(lp);
         self.bus.vic_phi2();
-        self.bus.cia1.tick();
-        self.bus.cia2.tick();
+        self.bus.cia1.clock(self.bus.now);
+        self.bus.cia2.clock(self.bus.now);
         self.tod_phase += PAL_TOD_HZ;
         if self.tod_phase >= PAL_CLOCK_HZ {
             self.tod_phase -= PAL_CLOCK_HZ;
