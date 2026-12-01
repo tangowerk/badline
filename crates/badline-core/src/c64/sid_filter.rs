@@ -8,7 +8,9 @@
 //!   LP = f0²/D, BP = f0 (s + a)/D, HP = (s + a)²/D, D = s² + s f0/Q + f0²,
 //! which is an ideal SVF (f0, Q) with the outputs mixed:
 //!   BP = bp + k lp, HP = hp + 2k bp + k² lp, k = a/f0.
-//! Each selected output then has its own gain into the mixer; BP enters inverted.
+//! Each selected output then has its own gain into the mixer; BP enters inverted
+//! against LP/HP, and LP/HP are inverted against the unfiltered voices (DC level
+//! measurements, M6c S2a).
 
 use super::sid::CLOCK_HZ;
 
@@ -144,6 +146,9 @@ pub struct Filter {
     wd: i64,
     /// Output mix per state (lp, bp, hp), Q24, from mode bits, gains and loss.
     c: [i64; 3],
+    /// Mixer-side scale per output (LP, BP, HP): undoes the own-mode mixer load that the
+    /// fitted gains include (`Output::out_scale`).
+    out_scale: [f64; 3],
     /// Per-cycle states summed since the last `take` (the output mix is linear, so it
     /// is applied once per output sample, and on coefficient changes).
     acc: [i64; 3],
@@ -164,6 +169,7 @@ impl Filter {
             d: 0,
             wd: 0,
             c: [0; 3],
+            out_scale: [1.0; 3],
             acc: [0; 3],
             pending: 0,
             fc: 0,
@@ -183,6 +189,15 @@ impl Filter {
         }
     }
 
+    /// Mixer-side scale per output (see `out_scale`).
+    pub fn set_out_scale(&mut self, scale: [f64; 3]) {
+        if scale != self.out_scale {
+            self.pending += self.mixed();
+            self.out_scale = scale;
+            self.update();
+        }
+    }
+
     fn update(&mut self) {
         let p = &self.profile;
         let f0 = p.cutoff(self.fc, self.res);
@@ -193,16 +208,17 @@ impl Filter {
         let k = p.loss(self.fc, self.res);
         let [gl, gb, gh] = p.gains(self.fc, self.res);
         let (l, b, h) = (
-            (self.mode & 1) as f64,
-            ((self.mode >> 1) & 1) as f64,
-            ((self.mode >> 2) & 1) as f64,
+            (self.mode & 1) as f64 * self.out_scale[0],
+            ((self.mode >> 1) & 1) as f64 * self.out_scale[1],
+            ((self.mode >> 2) & 1) as f64 * self.out_scale[2],
         );
         // The chip's band-pass output is inverted against LP and HP (mixed modes:
-        // LP+BP+HP 3.9 → 2.2 dB rms against the sweeps).
+        // LP+BP+HP 3.9 → 2.2 dB rms against the sweeps), and LP/HP are inverted against
+        // the unfiltered voices (a routed $FFF voice lowers the LP-mode DC level).
         let c = [
-            gl * l - gb * k * b + gh * k * k * h,
-            -gb * b + 2.0 * gh * k * h,
-            gh * h,
+            -(gl * l - gb * k * b + gh * k * k * h),
+            -(-gb * b + 2.0 * gh * k * h),
+            -(gh * h),
         ];
         self.c = c.map(|x| (x * ONE as f64).round() as i64);
     }

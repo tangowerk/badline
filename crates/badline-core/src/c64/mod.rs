@@ -12,6 +12,7 @@ pub mod psid;
 pub mod roms;
 pub mod sid;
 pub mod sid_filter;
+pub mod sid_output;
 mod traps;
 pub mod vic;
 

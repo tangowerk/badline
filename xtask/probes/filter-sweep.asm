@@ -1,11 +1,12 @@
-; Filter sweep probe for M6c (own code). Voice 1 of the SID at BASE plays white
+; Filter sweep probe for M6c (own code). Voices 1..VOICES of the SID at BASE plays white
 ; noise (freq $FFFF: the LFSR shifts every 16 cycles, ~61.6 kHz) at sustain SUSTAIN;
 ; the segment table (filled in by `cargo xtask u64-filter`) sets FC/RES/FILT/MODE/VOL
 ; for FRAMES frames each. Start and end are marked by a 1 kHz sawtooth on voice 2
 ; (filter off, 25 frames) so the analysis can find the segment grid and the exact
 ; stream rate. Screen off, interrupts off. Done flag: $02 = $A5.
 ;
-; Placeholders: BASE, SUSTAIN (0-15), FRAMES, NSEG (segments), TABLE (byte lines:
+; Placeholders: BASE, SUSTAIN (0-15), VOICES (1-3), DCCTRL/DCSUS (voice 3 as a
+; routed DC source, ctrl 0 = off), FRAMES, NSEG (segments), TABLE (byte lines:
 ; fc_lo, fc_hi, res_filt, mode_vol per segment).
 
 ptr = $fb
@@ -33,14 +34,28 @@ clr:    sta BASE,x
         lda #250           ; settle (the U64 stream starts late)
         jsr frames
         jsr marker
-        ; voice 1: noise, attack 0, sustain SUSTAIN, release 0
-        lda #$ff
-        sta BASE+$00
-        sta BASE+$01
+        ; voices 1..VOICES: noise, attack 0, sustain SUSTAIN, release 0 (same
+        ; frequency and LFSR seed: the voices add up nearly coherently)
+        ldx #0
+        ldy #VOICES
+vinit:  lda #$ff
+        sta BASE+$00,x
+        sta BASE+$01,x
         lda #SUSTAIN*16
-        sta BASE+$06
+        sta BASE+$06,x
         lda #$81
-        sta BASE+$04
+        sta BASE+$04,x
+        txa
+        clc
+        adc #7
+        tax
+        dey
+        bne vinit
+        ; optional DC source on voice 3 (DCCTRL = 0: off)
+        lda #DCSUS*16
+        sta BASE+$14
+        lda #DCCTRL
+        sta BASE+$12
         lda #<table
         sta ptr
         lda #>table
@@ -76,8 +91,11 @@ seg:    ldy #0
         lda cntl
         ora cnth
         bne seg
-        lda #$80           ; voice 1 gate off (release 0)
+        lda #$80           ; gates off (release 0)
         sta BASE+$04
+        sta BASE+$0b
+        lda #0
+        sta BASE+$12
         lda #0
         sta BASE+$17
         lda #$0f

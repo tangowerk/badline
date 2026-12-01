@@ -11,6 +11,7 @@
 //! to ticking every φ2 cycle.
 
 use super::sid_filter::{FILTER_6581, Filter};
+use super::sid_output::{OUTPUT_6581, OUTPUT_LINEAR, Output, UNIT};
 
 /// PAL φ2 clock.
 pub const CLOCK_HZ: u64 = 985_248;
@@ -25,6 +26,9 @@ const RATE_PERIOD: [u16; 16] = [
 /// Last written value stays on the SID's data bus for reads of write-only registers
 /// for about this many cycles (verify).
 const BUS_DECAY_CYCLES: u64 = 0x2000;
+
+/// Output sample level of 1 U (one voice from $000 to $FFF at envelope $FF, volume 15).
+const OUTPUT_LEVEL: f64 = 0.4;
 
 /// The envelope logic sees a gate change this many cycles after the write. Together
 /// with the late rate-period/bypass flags in `clock_env` this is the best fit to the
@@ -136,24 +140,6 @@ pub enum EnvState {
     Decay,
     #[default]
     Release,
-}
-
-/// Chip-profile parameters for the analog output (fitted per chip; SPEC M6).
-#[derive(Clone, Copy, Debug)]
-pub struct SidProfile {
-    /// Waveform DAC zero level relative to the midpoint, in 12-bit DAC units.
-    pub voice_dc: i32,
-    /// Mixer DC offset before the volume DAC, in voice-output units (wave × env) –
-    /// makes `$D418` volume writes audible ("digis") on the 6581.
-    pub mixer_dc: i32,
-}
-
-impl SidProfile {
-    /// Self-derived placeholder 6581 profile (no measured data yet; verify).
-    pub const DEFAULT_6581: SidProfile = SidProfile {
-        voice_dc: -0x380,
-        mixer_dc: 0x40000,
-    };
 }
 
 #[derive(Clone, Debug)]
@@ -636,16 +622,20 @@ pub struct Sid {
     pub mode_vol: u8,
     /// Voice 3 off ($D418 bit 7) and not routed to the filter.
     v3_mute: bool,
+    /// Mask for voice 3's waveform output into the mixer (0 while muted).
+    v3_keep: usize,
     /// Some voice uses hard sync or ring modulation (voices clocked in lockstep).
     lockstep: bool,
-    pub profile: SidProfile,
+    /// Static analog output: DACs, voice/mixer DC, mixer load, volume stage.
+    pub output: Output,
     pub filter: Filter,
     /// Voice output masks (0 / −1): unfiltered into the mixer, routed into the filter.
     direct_mask: [i32; 3],
     filter_mask: [i32; 3],
     filter_on: bool,
-    /// Unfiltered mixer input summed since the last `flush_mix`.
+    /// Unfiltered mixer input summed since the last `flush_mix`, and its cycle count.
     direct: i64,
+    mix_n: u32,
     /// Cycle the chip has been clocked up to (exclusive).
     pub time: u64,
     bus_value: u8,
@@ -653,7 +643,8 @@ pub struct Sid {
     /// Output sample rate (Hz), 0 = no samples collected.
     rate: u32,
     phase: u64,
-    sum: i64,
+    /// Volume-stage output summed over the cycles of the current sample (U · 2^20).
+    sum: f64,
     n: u32,
     hp_a: f64,
     hp_x: f64,
@@ -669,44 +660,51 @@ impl Default for Sid {
 
 impl Sid {
     pub fn new() -> Sid {
-        Sid {
+        let mut sid = Sid {
             voices: Default::default(),
             osc3_prev: 0,
             fc: 0,
             res_filt: 0,
             mode_vol: 0,
             v3_mute: false,
+            v3_keep: usize::MAX,
             lockstep: false,
-            profile: SidProfile::DEFAULT_6581,
+            output: Output::new(OUTPUT_6581),
             filter: Filter::new(FILTER_6581),
             direct_mask: [-1; 3],
             filter_mask: [0; 3],
             filter_on: false,
             direct: 0,
+            mix_n: 0,
             time: 0,
             bus_value: 0,
             bus_time: 0,
             rate: 0,
             phase: 0,
-            sum: 0,
+            sum: 0.0,
             n: 0,
             hp_a: 0.0,
             hp_x: 0.0,
             hp_y: 0.0,
             samples: Vec::new(),
-        }
+        };
+        let scale = [0, 1, 2].map(|i| sid.output.out_scale(i));
+        sid.filter.set_out_scale(scale);
+        sid
     }
 
-    /// RES line: registers and voice state cleared; time base, profile and the sample
+    /// RES line: registers and voice state cleared; time base, profiles and the sample
     /// stream keep going.
     pub fn reset(&mut self) {
-        let keep = (self.time, self.profile, self.rate, self.phase, self.hp_a);
+        let keep = (self.time, self.rate, self.phase, self.hp_a);
         let samples = std::mem::take(&mut self.samples);
         let model = self.model();
         let filter = *self.filter.profile;
+        let output = self.output.clone();
         *self = Sid::new();
-        (self.time, self.profile, self.rate, self.phase, self.hp_a) = keep;
+        (self.time, self.rate, self.phase, self.hp_a) = keep;
         self.filter = Filter::new(filter);
+        self.output = output;
         self.samples = samples;
         self.set_model(model);
     }
@@ -722,6 +720,14 @@ impl Sid {
             v.model = model;
             v.update_sel();
         }
+        // 8580 analog part: M6d – until then the linear placeholder.
+        let profile = match model {
+            SidModel::Mos6581 => OUTPUT_6581,
+            SidModel::Mos8580 => OUTPUT_LINEAR,
+        };
+        self.output = Output::new(profile);
+        self.filter
+            .set_out_scale([0, 1, 2].map(|i| self.output.out_scale(i)));
         self.update_routing();
     }
 
@@ -737,8 +743,9 @@ impl Sid {
         self.hp_y = 0.0;
         self.phase = 0;
         self.direct = 0;
+        self.mix_n = 0;
         self.filter.take();
-        self.sum = 0;
+        self.sum = 0.0;
         self.n = 0;
     }
 
@@ -823,40 +830,47 @@ impl Sid {
         if self.phase >= CLOCK_HZ {
             self.phase -= CLOCK_HZ;
             self.flush_mix();
-            let full =
-                3 * (0x800 + self.profile.voice_dc.abs()) * 255 + self.profile.mixer_dc.abs();
-            let x = self.sum as f64 / (self.n as f64 * 15.0 * full as f64);
+            let x = self.sum / (self.n as f64 * UNIT) * OUTPUT_LEVEL;
             // Output coupling capacitor: first-order high-pass (placeholder for the
             // analog output stage, M6c; corner ~16 Hz, verify).
             self.hp_y = self.hp_a * (self.hp_y + x - self.hp_x);
             self.hp_x = x;
             self.samples.push(self.hp_y as f32);
-            self.sum = 0;
+            self.sum = 0.0;
             self.n = 0;
         }
     }
 
-    /// Fold the accumulated mixer input (unfiltered voices + filter output) into the
-    /// sample sum at the current volume. Mixer and volume DAC are linear, so this
-    /// runs once per sample and before every write that changes them.
+    /// Fold the accumulated mixer input (unfiltered voices + mixer DC + filter output)
+    /// through the mixer load and the volume stage into the sample sum. Both are linear
+    /// (affine) for a fixed register setting, so this runs once per sample and before
+    /// every write that changes them.
     fn flush_mix(&mut self) {
         let total = std::mem::take(&mut self.direct) + self.filter.take();
-        self.sum += total * (self.mode_vol & 0x0F) as i64;
+        let n = std::mem::take(&mut self.mix_n);
+        let p = &self.output.profile;
+        let vol = (self.mode_vol & 0x0F) as usize;
+        let u = total as f64 * self.output.inv_load((self.mode_vol >> 4) & 7);
+        self.sum += p.vol_gain[vol] * u + p.vol_offset[vol] * UNIT * n as f64;
     }
 
     /// Add this cycle's mixer input: unfiltered voices (+ mixer DC) to `direct`, routed
-    /// voices into the filter. Voice 3 off only mutes an unrouted voice 3.
+    /// voices into the filter. Voice 3 off (unrouted voice 3 only) forces its waveform
+    /// to zero – the envelope term and the voice DC stay (6581 level measurements).
     #[inline(always)]
     fn mix(&mut self) {
-        let dc = self.profile.voice_dc - 0x800;
+        let out = &self.output;
         let v = &self.voices;
+        let x3 = v[2].out as usize & self.v3_keep;
+        let dc = out.voice_dc;
         let o = [
-            (v[0].out as i32 + dc) * v[0].env as i32,
-            (v[1].out as i32 + dc) * v[1].env as i32,
-            (v[2].out as i32 + dc) * v[2].env as i32,
+            out.env[v[0].env as usize] * out.wave[v[0].out as usize & 0xFFF] + dc,
+            out.env[v[1].env as usize] * out.wave[v[1].out as usize & 0xFFF] + dc,
+            out.env[v[2].env as usize] * out.wave[x3 & 0xFFF] + dc,
         ];
         let [m0, m1, m2] = self.direct_mask;
-        self.direct += (self.profile.mixer_dc + (o[0] & m0) + (o[1] & m1) + (o[2] & m2)) as i64;
+        self.direct += (out.mixer_dc + (o[0] & m0) + (o[1] & m1) + (o[2] & m2)) as i64;
+        self.mix_n += 1;
         if self.filter_on {
             let [f0, f1, f2] = self.filter_mask;
             self.filter.clock((o[0] & f0) + (o[1] & f1) + (o[2] & f2));
@@ -879,9 +893,9 @@ impl Sid {
         for i in 0..3 {
             let on = routed & (1 << i) != 0;
             self.filter_mask[i] = if on { -1 } else { 0 };
-            let muted = i == 2 && self.v3_mute;
-            self.direct_mask[i] = if on || muted { 0 } else { -1 };
+            self.direct_mask[i] = if on { 0 } else { -1 };
         }
+        self.v3_keep = if self.v3_mute { 0 } else { usize::MAX };
         self.filter_on = routed != 0;
     }
 
