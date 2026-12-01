@@ -29,7 +29,8 @@ const DELAYS: [u32; 14] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
 pub fn usage() -> &'static str {
     "usage: cargo xtask u64-waves sweep <6581|8580> <label> [ctrl,…] [--delays d,…] [--freq N] \
      | u64-waves pair [--freq N] | u64-waves tables <label> \
-     | u64-waves verify <6581|8580> <label> [ctrl,…] [--freq N] [--delays d,…] [--offline]"
+     | u64-waves verify <6581|8580> <label> [ctrl,…] [--freq N] [--delays d,…] [--offline] \
+     | u64-waves noise <6581|8580> <label> [--reset-frames N] [--offline]"
 }
 
 fn chip_base(chip: &str) -> Result<u16, String> {
@@ -150,6 +151,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut freq = FREQ;
     let mut base_override: Option<u16> = None;
     let mut offline = false;
+    let mut reset_frames: Option<u16> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -162,6 +164,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
                     .map_err(|e| format!("{e}"))?
             }
             "--offline" => offline = true,
+            "--reset-frames" => {
+                reset_frames = Some(
+                    it.next()
+                        .ok_or("--reset-frames N")?
+                        .parse()
+                        .map_err(|e| format!("{e}"))?,
+                )
+            }
             "--base" => {
                 let b = it.next().ok_or("--base HEX")?;
                 base_override = Some(
@@ -198,6 +208,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
             verify(chip, label, &ctrls, freq, &delays, offline)
         }
         Some("tables") => tables(pos.get(1).ok_or(usage())?, freq),
+        Some("noise") => {
+            let chip = pos.get(1).ok_or(usage())?;
+            let label = pos.get(2).ok_or(usage())?;
+            noise(chip, label, reset_frames, offline)
+        }
         Some("sweep") => {
             let chip = pos.get(1).ok_or(usage())?;
             let label = pos.get(2).ok_or(usage())?;
@@ -420,4 +435,138 @@ fn verify(
     }
     println!("{chip}: {bad} of {total} reads differ (badline/chip)");
     Ok(())
+}
+
+/// Noise writeback probe (`probes/noise-wb.asm`): all 64 pairs X+test → Y of noise
+/// waveforms on the chip and on badline. Writes `<chip>/noise-<label>.log` in the format
+/// of the VICE wb_testsuite samplings and prints the pairs where badline differs.
+fn noise(chip: &str, label: &str, reset_frames: Option<u16>, offline: bool) -> Result<(), String> {
+    let base = chip_base(chip)?;
+    let model = if chip == "8580" {
+        badline_core::c64::sid::SidModel::Mos8580
+    } else {
+        badline_core::c64::sid::SidModel::Mos6581
+    };
+    // ~1.2 s per pair on the 6581, ~12 s on the 8580 (noise register fill time).
+    let frames = reset_frames.unwrap_or(if chip == "8580" { 600 } else { 60 });
+    let src = std::fs::read_to_string(crate::root().join("xtask/probes/noise-wb.asm"))
+        .map_err(|e| e.to_string())?
+        .replace("BASE", &format!("${base:04x}"))
+        .replace("RESET", &format!("{frames}"));
+    let prg = assemble(&src, &format!("noise-{base:04x}-{frames}"))?;
+    const RES: u16 = 0xC000;
+    const LEN: usize = 64 * 16;
+    let path = data_dir().join(chip).join(format!("noise-{label}.log"));
+    let chip_data = if offline {
+        parse_noise_log(&path)?
+    } else {
+        let u = Client::from_env()?;
+        u.write_mem(0x02, &[0])?;
+        u.run_prg(&prg)?;
+        // No polling while the probe runs (readmem halts the CPU).
+        let secs = 64.0 * (frames as f64 + 2.0) / 50.125 + 3.0;
+        println!("{chip}: probe runs ~{secs:.0} s");
+        std::thread::sleep(Duration::from_secs_f64(secs));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while u.read_mem(0x02, 1)?[0] != 0xA5 {
+            if Instant::now() > deadline {
+                return Err("U64: probe did not finish".into());
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let d = u.read_mem(RES, LEN)?;
+        let mut log = String::new();
+        for p in 0..64 {
+            let (x, y) = noise_pair(p);
+            log.push_str(&format!("*** ${x:02X} -> ${y:02X}\n"));
+            for v in &d[p * 16..p * 16 + 11] {
+                log.push_str(&format!("osc3: ${v:02X}\n"));
+            }
+        }
+        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(&path, log).map_err(|e| e.to_string())?;
+        d
+    };
+    // badline: same probe with a short fill (badline fills the register by
+    // NOISE_RESET_CYCLES, far below a second).
+    let src = src
+        .replace(&format!("#<{frames}"), "#<12")
+        .replace(&format!("#>{frames}"), "#>12");
+    let prg = assemble(&src, &format!("noise-{base:04x}-badline"))?;
+    let roms = badline_cli::roms::load(&crate::root().join("roms"))?;
+    let mut m: C64 = tp::boot(roms, None)?.plain;
+    m.set_sid_model(model);
+    m.load_prg(&prg)?;
+    m.type_text_buffered("RUN\n", 1_000_000);
+    let limit = m.cpu.cycles + 200_000_000;
+    while m.bus.peek(0x02) != 0xA5 {
+        if m.cpu.cycles > limit {
+            return Err("badline: probe did not finish".into());
+        }
+        m.step();
+    }
+    let ours: Vec<u8> = (0..LEN).map(|i| m.bus.peek(RES + i as u16)).collect();
+    let hex = |v: &[u8]| {
+        v.iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut bad = 0;
+    for p in 0..64 {
+        let (x, y) = noise_pair(p);
+        let c = &chip_data[p * 16..p * 16 + 11];
+        let o = &ours[p * 16..p * 16 + 11];
+        if c != o {
+            bad += 1;
+            println!(
+                "${x:02X} -> ${y:02X}\n  chip    {}\n  badline {}",
+                hex(c),
+                hex(o)
+            );
+        }
+    }
+    println!("{chip} {label}: {bad} of 64 pairs differ");
+    Ok(())
+}
+
+fn noise_pair(p: usize) -> (u8, u8) {
+    (0x88 | ((p as u8 >> 3) << 4), 0x80 | ((p as u8 & 7) << 4))
+}
+
+fn parse_noise_log(path: &Path) -> Result<Vec<u8>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut out = vec![0u8; 64 * 16];
+    let (mut p, mut i) = (usize::MAX, 0);
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("*** $") {
+            let x = u8::from_str_radix(&rest[0..2], 16).map_err(|e| e.to_string())?;
+            let y = u8::from_str_radix(&rest[7..9], 16).map_err(|e| e.to_string())?;
+            p = (((x >> 4) & 7) as usize) * 8 + ((y >> 4) & 7) as usize;
+            i = 0;
+        } else if let Some(v) = line.strip_prefix("osc3: $") {
+            out[p * 16 + i] = u8::from_str_radix(v.trim(), 16).map_err(|e| e.to_string())?;
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+fn assemble(src: &str, name: &str) -> Result<Vec<u8>, String> {
+    let dir = crate::root().join("target/u64/build");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let asm = dir.join(format!("{name}.asm"));
+    let prg = asm.with_extension("prg");
+    std::fs::write(&asm, src).map_err(|e| e.to_string())?;
+    let st = Command::new("acme")
+        .args(["-f", "cbm", "-o"])
+        .arg(&prg)
+        .arg(&asm)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("acme: {e}"))?;
+    if !st.success() {
+        return Err(format!("acme failed on {}", asm.display()));
+    }
+    std::fs::read(&prg).map_err(|e| e.to_string())
 }

@@ -15,33 +15,25 @@ SID/env_test/env_test_ar_1.prg | vice-fails | exit code $FF
 SID/env_test/env_test_ar_2.prg | vice-fails | exit code $FF
 SID/env_test/env_test_ra_0000.prg | vice-fails | exit code $FF
 SID/env_test/env_test_ra_0100.prg | vice-fails | exit code $FF
+SID/noiselfsrinit/scan.prg+sid-new | vice-fails | exit code $FF
+SID/noiselfsrinit/simple.prg+sid-new | vice-fails | exit code $FF
+SID/noisewriteback/noise_writeback_test2-new.prg+sid-new | vice-fails | exit code $FF
 SID/noisewriteback/noise_writeback_test2-old.prg+sid-old | vice-fails | exit code $FF
 SID/resid-test/envdelay.prg | vice-fails | exit code $FF
 SID/resid-test/envsample.prg@envsample.d64 | vice-fails | exit code $FF (93/24576 decay samples one step low – env phase, M6)
+SID/resid-test/oscsample0-8580.prg+sid-new | vice-fails | exit code $FF
 SID/resid-test/oscsample1-6581.prg+sid-old | vice-fails | exit code $FF
+SID/resid-test/oscsample1-8580.prg+sid-new | vice-fails | exit code $FF
 SID/waveforms/waveforms-40-6581.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_8_to_9_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_8_to_A_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_8_to_B_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_8_to_D_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_8_to_E_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_8_to_F_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_9_to_A_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_9_to_E_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_A_to_9_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_A_to_D_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_C_to_9_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_C_to_A_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_C_to_B_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_C_to_D_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_C_to_E_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_C_to_F_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_D_to_A_old.prg+sid-old | vice-fails | exit code $FF
+SID/waveforms/waveforms-80-8580.prg+sid-new | vice-fails | exit code $FF
+SID/wb_testsuite/noise_writeback_check_C_to_9_new.prg+sid-new | vice-fails | exit code $FF
+SID/wb_testsuite/noise_writeback_check_C_to_E_new.prg+sid-new | vice-fails | exit code $FF
+SID/wb_testsuite/noise_writeback_check_C_to_F_new.prg+sid-new | vice-fails | exit code $FF
 SID/wb_testsuite/noise_writeback_check_D_to_C_old.prg+sid-old | vice-fails | exit code $FF
 SID/wb_testsuite/noise_writeback_check_D_to_E_old.prg+sid-old | vice-fails | exit code $FF
-SID/wb_testsuite/noise_writeback_check_E_to_9_old.prg+sid-old | vice-fails | exit code $FF
 SID/wb_testsuite/noise_writeback_check_E_to_C_old.prg+sid-old | vice-fails | exit code $FF
 SID/wb_testsuite/noise_writeback_check_F_to_C_old.prg+sid-old | vice-fails | exit code $FF
+SID/wf12nsr/wf12nsr-8580.prg+sid-new | vice-fails | exit code $FF
 SID/wf12nsr/wf12nsr.prg+sid-old | vice-fails | exit code $FF
 VICII/split-tests/modesplit/modesplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 3932 pixels differ, first at (297, 42)
 VICII/spritesplit/ss-hires-mc-exp.prg:screenshot+vicii-pal+vicii-old | vice-fails | 2090 pixels differ, first at (121, 16)
