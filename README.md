@@ -2,13 +2,26 @@
 
 A cycle-exact, modern C64 emulator written in Rust.
 
-> Status: **early development (milestone M7)** – the MOS 6510 CPU, the C64 memory
-> map, both CIAs and the VIC-II (incl. sprites) are done; the stock KERNAL boots to
-> BASIC `READY.` headless, passes Wolfgang Lorenz's complete test suite and most of
-> the in-scope VICE testprogs. The SID's digital part is in (oscillators, noise,
-> envelopes, WAV output); its filter and combined waveforms are still to come. The
-> 1541 drive reads and writes disks (LOAD, SAVE, FORMAT; save to a new D64/G64), and
-> there is no graphical frontend.
+> Status: **early development, first preview release (v0.0.1)**. The CPU, memory
+> map, both CIAs, the VIC-II, the 1541 drive and the SID's digital part are cycle-exact
+> and run real software (games, demos, fast loaders) in a desktop window on Linux,
+> Windows and macOS. Missing: the SID filter and analog stage, NTSC and the newer
+> VIC-II revisions, cartridges, tapes, save states.
+
+## Download
+
+Prebuilt binaries for Windows (x64), macOS (Apple Silicon and Intel) and Linux (x64)
+are on the [releases page](https://github.com/tangowerk/badline/releases). They are
+not signed:
+
+- **macOS**: remove the quarantine flag once – `xattr -d com.apple.quarantine badline`
+  – or allow the app under *System Settings → Privacy & Security*.
+- **Windows**: SmartScreen may warn ("More info" → "Run anyway"); a console window
+  opens next to the emulator window.
+- **Linux**: needs ALSA (`libasound2`) and udev; Vulkan or OpenGL drivers.
+
+On first start badline asks for the Commodore ROMs – it can download them for you
+(see [ROMs](#roms)).
 
 ## Goals
 
@@ -19,10 +32,43 @@ A cycle-exact, modern C64 emulator written in Rust.
   rollback netplay and headless CI testing.
 - **Developer & AI superpowers**: VICE-compatible monitor, a built-in MCP server,
   live VIC-II rasterline/badline visualizer.
-- **Modern frontend** (later): wgpu rendering on Linux, Windows and macOS,
-  stutter-free 50 Hz on 60 Hz displays, CRT/PAL shaders.
+- **Modern frontend**: wgpu rendering on Linux, Windows and macOS, smooth 50 Hz
+  on 60 Hz displays (CRT/PAL shaders later).
 
-Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
+Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID) with
+a 1541 floppy drive.
+
+## Desktop app
+
+```sh
+badline                    # open the window (empty C64 at the BASIC prompt)
+badline game.d64           # autostart a disk (.d64/.g64/.scp/.p64), a .prg or a .sid tune
+```
+
+Files can also be dropped onto the window. The picture is scaled sharply at the PAL
+pixel aspect, and 50 Hz frames are blended to the display rate (`--no-blend`,
+`--integer-scale`, `--crop visible|full|window`). Audio drives the pacing, so there
+is no stutter and no crackling.
+
+| Key | Action |
+|---|---|
+| F12 | menu overlay: media, drives, machine, input, video, audio, keys |
+| F11 | fullscreen |
+| F10 | warp (also used automatically while autostarting) |
+| F9 | swap joystick ports |
+| Ctrl+F12 / Ctrl+Shift+F12 | reset / power cycle |
+
+- **Keyboard**: *symbolic* (default) – types what your host layout prints, so `"`
+  is `"` on German and US keyboards alike; *positional* – keys by position;
+  *Keyrah* – for real C64 keyboards on a Keyrah V2 adapter.
+- **Joysticks**: gamepads (gilrs) and the numpad.
+- **Drives #8/#9**: true 1541, virtual drive (image or host folder) or off; insert,
+  eject, write protect, directory listing with LOAD+RUN by double-click. Changes to
+  a disk are never written behind your back – on eject or quit badline asks
+  whether to save them to the image (D64, or a G64 beside it).
+- **Status line**: drive LEDs and track, joystick ports, keyboard mode, speed, FPS.
+- Settings live in `config.toml` (`~/.config/badline/`, `~/Library/Application
+  Support/badline/` or `%APPDATA%\badline\`).
 
 ## Current state
 
@@ -45,13 +91,14 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
 - VIC-II 6569: cycle-stepped φ1/φ2 accesses, bad lines and BA/RDY stalls, all
   graphics modes incl. invalid ones, border flip-flops, sprites with priorities,
   expansion, crunch and collisions; raw 504×312 framebuffer, PNG screenshots.
-- SID 6581, digital part: oscillators with hard sync and ring modulation, 23-bit
-  noise LFSR with two-phase shifting and combined-waveform writeback, ADSR
-  envelopes incl. the rate-counter delay bug, OSC3/ENV3 readback, bus value; mono
-  output at a host-chosen sample rate (`badline c64 --wav out.wav`); PSID/RSID tunes
-  play headless (`badline sid tune.sid --wav out.wav`). Filter bypassed,
-  combined waveforms approximated (AND) for now.
-- 1541 (in progress): drive 6502 at an exact 1.000 MHz against the PAL clock,
+- SID 6581 or 8580 (`--sid`), digital part: oscillators with hard sync and ring
+  modulation, combined waveforms from tables measured on a real 6581 and 8580
+  (incl. how they settle over time), 23-bit noise LFSR with two-phase shifting and
+  combined-waveform writeback, ADSR envelopes incl. the rate-counter delay bug,
+  OSC3/ENV3 readback, bus value; mono output at a host-chosen sample rate
+  (`badline c64 --wav out.wav`); PSID/RSID tunes play headless
+  (`badline sid tune.sid --wav out.wav`). The filter is still bypassed.
+- 1541: drive 6502 at an exact 1.000 MHz against the PAL clock,
   2 KiB RAM, DOS ROM, both 6522 VIAs (timers, PB7 output, handshakes), IEC bus with
   the ATN acknowledge logic; the drive is caught up lazily at `$DD00` accesses. The
   disk read electronics are modelled on the 16 MHz crystal (bit-cell timing, SYNC,
@@ -61,8 +108,11 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
   `badline c64 --disk game.d64 --autoload`; `--save-disk out.d64|out.g64` writes the
   disk with all changes to a new file (the original is never touched),
   `--write-protect` covers the notch. Swapping disks runs a timed light-barrier
-  sequence the DOS sees as a disk change. All 48 runnable VICE `drive/` tests
-  pass; motor ramps, head inertia, seeded RPM wobble and SCP flux images are in.
+  sequence the DOS sees as a disk change. Motor ramps, head inertia, seeded RPM
+  wobble, SCP and P64 flux images are in. All runnable VICE `drive/` tests pass,
+  with the 1541-II and the original 1541 DOS; fast loaders (Krill, Spindle,
+  Bitfire, Sparkle, …) load demos as on x64sc. An idle drive is fast-forwarded
+  exactly (bit-identical), so an attached 1541 costs almost nothing.
 - Virtual drive (`--vdrive`, or `--disk <directory>`): an IEC device without a drive
   CPU, with a DOS on top of a D64/G64 image or a host directory – files (PRG/SEQ/USR,
   REL records with side sectors), channel 15 commands (N/S/R/C/V/I, P, B-R/B-W/B-A/
@@ -70,16 +120,18 @@ Reference model: PAL C64 breadbin (6510, VIC-II 6569R3, 6526 CIA, 6581 SID).
   (instant) unless `--no-traps`. Behaviour is checked against the true-drive 1541
   running the original DOS (`tests/vdrive_vs_1541.rs`). No fast loaders (no M-E).
 - VICE testprogs runner (`badline testprogs`): exit-code and screenshot tests,
-  checked against a baseline of known failures; x64sc oracle tooling for state
-  diffs (`cargo xtask oracle`).
-- ~250 MHz on a bare CPU, ~35× PAL realtime as a full C64 at the BASIC prompt and
-  ~12× in a heavy scenario (sprites, raster splits, three SID voices, 48 kHz audio;
+  checked against a baseline of known failures – 935 of 994 runnable tests pass
+  (several of the rest fail on x64sc too); x64sc oracle tooling for state diffs
+  (`cargo xtask oracle`).
+- ~250 MHz on a bare CPU, ~33× PAL realtime as a full C64 at the BASIC prompt and
+  ~20× in a heavy scenario (sprites, raster splits, three SID voices, 48 kHz audio;
   `badline bench --heavy`, `cargo xtask bench-vs-x64sc`) on a modern desktop.
 
 ## Build & test
 
 ```sh
-cargo build --release
+cargo build --release  # Linux needs libasound2-dev and libudev-dev
+cargo build --release -p badline-cli --no-default-features   # headless, no GUI deps
 cargo xtask fetch      # downloads third-party test data into testdata/ (~1.1 GB)
 cargo test --workspace
 ```
@@ -110,12 +162,17 @@ WAV. Configuration changes are volatile and reverted after each run.
 ## CLI
 
 ```sh
+badline [file]                                               # desktop app (see above)
 badline roms fetch                                           # download the stock ROMs (see below)
 badline c64 --type 'PRINT 6*7\n'                             # boot, type, print the text screen
-badline c64 --prg hello.prg                                  # boot, load, RUN
+badline c64 --prg hello.prg --screenshot out.png             # boot, load, RUN, save a PNG
+badline c64 --disk game.d64 --autoload                       # true 1541, LOAD"*",8,1 + RUN
+badline c64 --disk ./folder --type 'LOAD"$",8\n'             # virtual drive on a host folder
+badline sid tune.sid --song 2 --seconds 60 --wav out.wav     # play a SID tune headless
 badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
-badline bench [--c64]                                        # speed vs PAL realtime
+badline bench [--c64|--heavy]                               # speed vs PAL realtime
 badline testprogs [filter…] [-v]                             # VICE testprogs vs baseline
+badline fastloaders [filter]                                 # fast-loader smoke tests
 badline mcp                                                  # MCP server on 127.0.0.1:6464/mcp
 ```
 
@@ -123,10 +180,11 @@ badline mcp                                                  # MCP server on 127
 
 `badline mcp` serves the [Model Context Protocol](https://modelcontextprotocol.io)
 over streamable HTTP (localhost only). It runs a C64 when ROMs are available,
-otherwise the bare 6510 machine. Tools: `machine_reset`, `load_file`,
-`screen_text`, `screenshot`, `vic_state`, `type_text`, `keys`, `joystick`,
-`lightpen`, `write_memory`, `read_memory`, `get_registers`, `set_registers`,
-`step`, `run`, `breakpoints`, `disassemble`.
+otherwise the bare 6510 machine. Tools: `machine_reset`, `load_file` (PRG, disk
+images, SID tunes), `screen_text`, `screenshot`, `vic_state`, `sid_state`, `audio`,
+`disk`, `type_text`, `keys`, `joystick`, `lightpen`, `write_memory`, `read_memory`
+(also drive RAM), `get_registers`, `set_registers`, `step`, `run`, `breakpoints`,
+`disassemble`.
 
 ```sh
 claude mcp add --transport http badline http://127.0.0.1:6464/mcp
@@ -142,7 +200,8 @@ and verifies them by SHA-256; you are responsible for having the right to use
 them. ROM directory lookup: `--roms`/`--dir`, `$BADLINE_ROMS`, `./roms`, then the
 platform data directory (e.g. `~/.local/share/badline/roms`). `badline roms
 status` shows what was found; custom images of the right size (e.g. alternative
-KERNALs) are accepted.
+KERNALs) are accepted. The desktop app shows a ROM dialog when images are
+missing: download them, or pick a folder that contains them.
 
 ## Clean-room policy
 

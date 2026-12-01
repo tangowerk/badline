@@ -821,9 +821,9 @@ impl Vic {
             return;
         }
         self.sp_dma |= start;
-        for n in 0..8 {
+        for (n, mb) in self.sp_mcbase.iter_mut().enumerate() {
             if start & (1 << n) != 0 {
-                self.sp_mcbase[n] = 0;
+                *mb = 0;
             }
         }
         self.sp_exp &= !(start & self.regs[0x17]);
