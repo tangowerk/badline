@@ -282,32 +282,50 @@ impl Voice {
 
     #[inline]
     fn noise_phase1_with(&mut self, out: u16) {
-        // Output lines pulled low by a combined waveform: they hold the tap bits low
-        // both as shift source and as latched destination.
+        self.noise_phase1_split(out, out);
+    }
+
+    /// Tap bits (register positions) whose output line is low in `out` – only with a
+    /// combined waveform (pure noise never pulls).
+    #[inline]
+    fn noise_pull(&self, out: u16) -> u32 {
+        const MAP: [(u32, u32); 8] = [
+            (11, 20),
+            (10, 18),
+            (9, 14),
+            (8, 11),
+            (7, 9),
+            (6, 5),
+            (5, 2),
+            (4, 0),
+        ];
         let mut pull = 0u32;
-        if self.noise_combo {
-            const MAP: [(u32, u32); 8] = [
-                (11, 20),
-                (10, 18),
-                (9, 14),
-                (8, 11),
-                (7, 9),
-                (6, 5),
-                (5, 2),
-                (4, 0),
-            ];
-            for (o, bit) in MAP {
-                if (out >> o) & 1 == 0 {
-                    pull |= 1 << bit;
-                }
+        for (o, bit) in MAP {
+            if (out >> o) & 1 == 0 {
+                pull |= 1 << bit;
             }
         }
-        let r = self.lfsr & !pull;
+        pull
+    }
+
+    /// Phase 1 with separate output lines for the shift source (`src_out`) and the
+    /// latched destination (`dst_out`). They differ only in the test-bit release cycle
+    /// (see `write_ctrl`).
+    #[inline]
+    fn noise_phase1_split(&mut self, src_out: u16, dst_out: u16) {
+        // Output lines pulled low by a combined waveform: they hold the tap bits low
+        // both as shift source and as latched destination.
+        let (src_pull, dst_pull) = if self.noise_combo {
+            (self.noise_pull(src_out), self.noise_pull(dst_out))
+        } else {
+            (0, 0)
+        };
+        let r = self.lfsr & !src_pull;
         // Test bit is ORed into the bit-22 feedback input (noise-reset diagram in VICE
         // testprogs: test + reset OR → EOR).
         let test = (self.ctrl & TEST != 0 || self.release_phase) as u32;
         let fb = (((r >> 22) | test) ^ (r >> 17)) & 1;
-        let l = (((r << 1) & 0x7F_FFFF) | fb) & !pull;
+        let l = (((r << 1) & 0x7F_FFFF) | fb) & !dst_pull;
         self.noise_latch = l;
     }
 
@@ -537,12 +555,33 @@ impl Voice {
         if v & TEST != 0 {
             self.acc = 0;
         } else if old & TEST != 0 {
-            // Release: phase 1 still runs in this cycle, already with the new
-            // waveform's output lines (VICE noise_writeback_test1 / wb_testsuite),
-            // then phase 2 follows (the latch becomes active).
-            let v = self.wave_value(0);
+            // Release: phase 1 still runs in this cycle, then phase 2 follows (the
+            // latch becomes active). The latched destination already sees the new
+            // waveform's output lines; the shift source does not (wb_testsuite real-HW
+            // references + samplings of two chips each: 8→9 shifts unpulled and pulls
+            // the result, 9→B pulls source and result).
+            // 6581: the source sees only the waveforms selected both before and after
+            // the write (9→A unpulled, 9→B pulled). 8580: a source line is pulled when
+            // both the old and the new output pull it (9→A and A→9 pulled, 9→8 not).
+            let dst = self.wave_value(0);
+            let src = if !self.noise_combo {
+                dst
+            } else if self.model == SidModel::Mos8580 {
+                self.out | dst
+            } else {
+                self.ctrl = (old & v & 0xF0) | (v & 0x0F);
+                self.update_sel();
+                let src = if self.noise_combo {
+                    self.wave_value(0)
+                } else {
+                    0xFFF
+                };
+                self.ctrl = v;
+                self.update_sel();
+                src
+            };
             self.release_phase = true;
-            self.noise_phase1_with(v);
+            self.noise_phase1_split(src, dst);
             self.release_phase = false;
             self.test_cycles = 0;
             self.noise_pipe = 2;
@@ -881,6 +920,49 @@ mod tests {
 
     fn sid() -> Sid {
         Sid::new()
+    }
+
+    /// wb_testsuite sequence on voice 3: register full of 1s, X with the test bit,
+    /// release into Y, then `n` single shifts with pure noise; OSC3 after each.
+    fn writeback_reads(model: SidModel, x: u8, y: u8, n: usize) -> Vec<u8> {
+        let mut s = sid();
+        s.set_model(model);
+        let v = &mut s.voices[2];
+        v.lfsr = 0x7F_FFFF;
+        v.noise_cache = v.noise_out();
+        let mut t = 10;
+        let mut w = |s: &mut Sid, val: u8, dt: u64| {
+            t += dt;
+            s.write(0x12, val, t);
+            t
+        };
+        w(&mut s, 0x88, 0);
+        w(&mut s, x, 20);
+        w(&mut s, y, 8);
+        let mut out = Vec::new();
+        for _ in 0..n {
+            w(&mut s, 0x88, 30);
+            let at = w(&mut s, 0x80, 6);
+            out.push(s.read(0x1B, at + 4));
+        }
+        out
+    }
+
+    #[test]
+    fn noise_writeback_at_test_release() {
+        let pulled_after = [0xFE, 0x6C, 0xD8, 0xB5, 0xD8, 0x6A, 0xB1, 0xF8];
+        let pulled_both = [0x6C, 0x48, 0x91, 0x91, 0x4A, 0x23, 0xB1, 0x07];
+        let none = [0xFE, 0xFC, 0xFC, 0xFC, 0xF8, 0xF8, 0xF8, 0xF8];
+        let m = SidModel::Mos6581;
+        assert_eq!(writeback_reads(m, 0x88, 0x90, 8), pulled_after);
+        assert_eq!(writeback_reads(m, 0x98, 0xA0, 8), pulled_after);
+        assert_eq!(writeback_reads(m, 0x98, 0xB0, 8), pulled_both);
+        assert_eq!(writeback_reads(m, 0x98, 0x80, 8), none);
+        let m = SidModel::Mos8580;
+        assert_eq!(writeback_reads(m, 0x88, 0x90, 8), pulled_after);
+        assert_eq!(writeback_reads(m, 0x98, 0xA0, 8), pulled_both);
+        assert_eq!(writeback_reads(m, 0xA8, 0x90, 8), pulled_both);
+        assert_eq!(writeback_reads(m, 0x98, 0x80, 8), none);
     }
 
     #[test]

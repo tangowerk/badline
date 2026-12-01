@@ -22,6 +22,23 @@ pub const AUDIO_RATE: u32 = 47_983;
 const AUDIO_PORT: u16 = 11001;
 const AUDIO_GROUP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(239, 0, 1, 65);
 
+/// Retry a request on transport errors (the U64's web server sometimes drops
+/// connections, e.g. right after power-on). HTTP status errors are returned at once.
+fn retry<T>(mut f: impl FnMut() -> Result<T, ureq::Error>) -> Result<T, ureq::Error> {
+    let mut wait = Duration::from_millis(500);
+    for _ in 0..5 {
+        match f() {
+            Err(e) if !matches!(e, ureq::Error::StatusCode(_)) => {
+                eprintln!("U64: {e}, retrying");
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            r => return r,
+        }
+    }
+    f()
+}
+
 pub struct Client {
     base: String,
     password: Option<String>,
@@ -51,19 +68,23 @@ impl Client {
     }
 
     fn put(&self, path: &str) -> Result<(), String> {
-        self.auth(ureq::put(format!("{}/{path}", self.base)))
-            .send_empty()
-            .map_err(|e| format!("U64 PUT {path}: {e}"))?;
-        Ok(())
+        retry(|| {
+            self.auth(ureq::put(format!("{}/{path}", self.base)))
+                .send_empty()
+                .map(|_| ())
+        })
+        .map_err(|e| format!("U64 PUT {path}: {e}"))
     }
 
     /// Reset, load and RUN a PRG (sent as the request body).
     pub fn run_prg(&self, prg: &[u8]) -> Result<(), String> {
-        self.auth(ureq::post(format!("{}/runners:run_prg", self.base)))
-            .header("Content-Type", "application/octet-stream")
-            .send(prg)
-            .map_err(|e| format!("U64 run_prg: {e}"))?;
-        Ok(())
+        retry(|| {
+            self.auth(ureq::post(format!("{}/runners:run_prg", self.base)))
+                .header("Content-Type", "application/octet-stream")
+                .send(prg)
+                .map(|_| ())
+        })
+        .map_err(|e| format!("U64 run_prg: {e}"))
     }
 
     /// DMA write of up to 128 bytes.
@@ -92,18 +113,33 @@ impl Client {
         if len == 0 || addr as usize + len > 0x10000 {
             return Err(format!("bad range ${addr:04X}+{len}"));
         }
-        let mut resp = self
-            .auth(ureq::get(format!(
-                "{}/machine:readmem?address={addr:04X}&length={len}",
-                self.base
-            )))
-            .call()
-            .map_err(|e| format!("U64 readmem: {e}"))?;
-        let mut out = Vec::with_capacity(len);
-        resp.body_mut()
-            .as_reader()
-            .read_to_end(&mut out)
-            .map_err(|e| e.to_string())?;
+        let mut tries = 0;
+        let out = loop {
+            let r = retry(|| {
+                self.auth(ureq::get(format!(
+                    "{}/machine:readmem?address={addr:04X}&length={len}",
+                    self.base
+                )))
+                .call()
+            })
+            .map_err(|e| format!("U64 readmem: {e}"))
+            .and_then(|mut resp| {
+                let mut out = Vec::with_capacity(len);
+                resp.body_mut()
+                    .as_reader()
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("U64 readmem body: {e}"))?;
+                Ok(out)
+            });
+            match r {
+                Err(e) if tries < 4 => {
+                    tries += 1;
+                    eprintln!("{e}, retrying");
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+                r => break r?,
+            }
+        };
         if out.len() != len {
             return Err(format!("U64 readmem: got {} of {len} bytes", out.len()));
         }
