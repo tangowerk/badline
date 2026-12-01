@@ -89,6 +89,8 @@ pub struct AudioConfig {
     pub mute: bool,
     /// Board output stage: "auto", "250407", "250469" or "off".
     pub board: String,
+    /// 8580 digi boost (mixer DC hardware mod).
+    pub digiboost: bool,
 }
 
 impl AudioConfig {
@@ -103,6 +105,7 @@ impl Default for AudioConfig {
             volume: 100,
             mute: false,
             board: "auto".into(),
+            digiboost: false,
         }
     }
 }

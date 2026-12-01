@@ -426,6 +426,13 @@ impl C64 {
         self.bus.sid.set_board(board);
     }
 
+    /// 8580 digi boost (mixer DC hardware mod) on or off.
+    pub fn set_sid_digiboost(&mut self, on: bool) {
+        let now = self.bus.now;
+        self.bus.sid.clock_to(now);
+        self.bus.sid.set_digiboost(on);
+    }
+
     /// Select the CIA revision of both chips (their register state is kept).
     pub fn set_cia_model(&mut self, model: CiaModel) {
         self.bus.cia1.model = model;

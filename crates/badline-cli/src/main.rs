@@ -96,6 +96,9 @@ enum Cmd {
         /// 250469 or off (chip output, AC coupled only).
         #[arg(long, default_value = "auto", value_parser = parse_board)]
         board: Board,
+        /// 8580 digi boost (mixer DC hardware mod: $D418 digis audible).
+        #[arg(long)]
+        digiboost: bool,
         /// Record the SID output of the final run (after load/typing) as a mono WAV.
         #[arg(long)]
         wav: Option<PathBuf>,
@@ -155,6 +158,9 @@ enum Cmd {
         /// 250469 or off (chip output, AC coupled only).
         #[arg(long, default_value = "auto", value_parser = parse_board)]
         board: Board,
+        /// 8580 digi boost (mixer DC hardware mod: $D418 digis audible).
+        #[arg(long)]
+        digiboost: bool,
         /// Output WAV (default: <file>.wav next to the tune).
         #[arg(long)]
         wav: Option<PathBuf>,
@@ -323,6 +329,7 @@ fn main() -> ExitCode {
             roms,
             sid,
             board,
+            digiboost,
             wav,
             rate,
             disk,
@@ -341,7 +348,7 @@ fn main() -> ExitCode {
             text.as_deref(),
             cycles,
             roms.as_deref(),
-            (sid, board),
+            (sid, board, digiboost),
             wav.as_deref().map(|p| (p, rate)),
             &DiskOpts {
                 disk,
@@ -376,6 +383,7 @@ fn main() -> ExitCode {
             seconds,
             sid: model,
             board,
+            digiboost,
             wav,
             rate,
             roms,
@@ -383,7 +391,7 @@ fn main() -> ExitCode {
             &file,
             song,
             seconds,
-            (model, board),
+            (model, board, digiboost),
             wav,
             rate,
             roms.as_deref(),
@@ -519,7 +527,7 @@ fn c64(
     text: Option<&str>,
     cycles: u64,
     roms_dir: Option<&std::path::Path>,
-    (model, board): (SidModel, Board),
+    (model, board, digiboost): (SidModel, Board, bool),
     wav: Option<(&std::path::Path, u32)>,
     disk: &DiskOpts,
 ) -> Result<Box<C64>, String> {
@@ -528,6 +536,7 @@ fn c64(
     let mut m = Box::new(C64::new(roms));
     m.set_sid_model(model);
     m.set_sid_board(board);
+    m.set_sid_digiboost(digiboost);
     let device = disk.drive.unwrap_or(8);
     if !(8..=9).contains(&device) {
         return Err("--drive must be 8 or 9".into());
@@ -646,7 +655,7 @@ fn sid(
     file: &std::path::Path,
     song: u16,
     seconds: f64,
-    (model, board): (SidModel, Board),
+    (model, board, digiboost): (SidModel, Board, bool),
     wav: Option<PathBuf>,
     rate: u32,
     roms_dir: Option<&std::path::Path>,
@@ -670,6 +679,7 @@ fn sid(
     let mut m = Box::new(C64::new(roms));
     m.set_sid_model(model);
     m.set_sid_board(board);
+    m.set_sid_digiboost(digiboost);
     if !m.run_until_ready(10_000_000) {
         return Err("no READY. after 10M cycles".into());
     }

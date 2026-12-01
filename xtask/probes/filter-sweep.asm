@@ -31,7 +31,11 @@ clr:    sta BASE,x
         bpl clr
         lda #$0f
         sta BASE+$18
-        lda #250           ; settle (the U64 stream starts late)
+        lda #250           ; settle 750 frames (the U64 stream sometimes starts
+        jsr frames         ; ~10-15 s after run_prg)
+        lda #250
+        jsr frames
+        lda #250
         jsr frames
         jsr marker
         ; voices 1..VOICES: noise, attack 0, sustain SUSTAIN, release 0 (same

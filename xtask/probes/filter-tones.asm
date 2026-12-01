@@ -27,8 +27,11 @@ clr:    sta $d400,x
         bpl clr
         lda #$0f
         sta $d418
-        lda #250            ; settle (the U64 stream starts late)
+        ldx #5              ; settle 5 × 250 frames (the U64 stream starts up to
+-       lda #250            ; ~18 s late)
         jsr frames
+        dex
+        bne -
         lda #$f0            ; sustain 15, release 0
         sta $d406
         lda #$00

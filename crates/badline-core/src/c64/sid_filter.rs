@@ -213,6 +213,43 @@ pub const FILTER_6581: FilterProfile = FilterProfile {
     },
 };
 
+/// Our 8580 (U64 socket 2, 22 nF, warm), fitted 2026-12-01 to the `f40` sweep (second run; M6d S1,
+/// SPEC "8580 filter model"): cutoff nearly linear in FC (~6.1 Hz per step, FC 2047 →
+/// 12.1 kHz), Q 0.74 … 2.09, outputs within ~±2 dB of the unfiltered path, small loss.
+/// Smooth corrections are fitted with their bump/step amplitudes regularized.
+pub const FILTER_8580: FilterProfile = FilterProfile {
+    base: -38.43,
+    span: 6.0957,
+    knee: -6.16,
+    width: 4.05,
+    sat: 420956.0,
+    bits: [-0.0077, -0.0065, 0.0101, 0.0146],
+    q: [
+        0.675, 0.728, 0.786, 0.850, 0.921, 1.000, 1.087, 1.183, 1.288, 1.403, 1.528, 1.662, 1.804,
+        1.951, 2.101, 2.248,
+    ],
+    f0_fc: Smooth([
+        0.046173, -0.092358, -0.053212, 0.10635, 1474.5, 1583.7, 0.0002352, 186277.7, -79510.3,
+    ]),
+    q_fc: Smooth([
+        0.0, 0.0, -0.05713, -0.1726, 2073.2, 1471.9, -0.052032, 61.243, -0.045268,
+    ]),
+    // No integrator loss: the fitted k (~3-5 %) let BP pass DC, the chip's BP does not
+    // (`dc1` mixed modes, routed $000/$FFF voice); the BP floor it modelled is ~30 dB
+    // below the peak.
+    loss_fc: Smooth([0.0, 0.0, 0.0, 0.0, 1000.0, 100.0, 0.0, 1000.0, 100.0]),
+    gl_fc: Smooth([
+        1.4069, 1.8102, -0.73085, -2.0296, 1234.6, 1509.1, -0.80193, 1771.2, 187.04,
+    ]),
+    gb_fc: Smooth([
+        0.43446, 0.078952, 0.29718, -0.39492, 681.87, 406.73, -0.171, 1721.9, 416.59,
+    ]),
+    gh_fc: Smooth([
+        -0.57409, 0.17273, 0.98913, -0.35346, 508.22, 488.65, 2.7232, 881.13, 317.92,
+    ]),
+    level: Level::NONE,
+};
+
 #[derive(Clone, Debug)]
 pub struct Filter {
     /// Boxed: keeps the hot state of `Filter`/`Sid` compact.

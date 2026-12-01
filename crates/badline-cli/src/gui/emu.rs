@@ -173,6 +173,7 @@ pub enum Cmd {
     Sid(SidModel),
     /// Board audio output stage (takes effect at once).
     Board(Board),
+    Digiboost(bool),
     /// Re-read the directory of a drive.
     List(u8),
     /// `LOAD"<name>",<dev>,1` + RUN at the BASIC prompt.
@@ -197,6 +198,7 @@ pub struct Setup {
     pub volume: f32,
     pub sid: SidModel,
     pub board: Board,
+    pub digiboost: bool,
 }
 
 /// What sits in a drive slot, carried across power cycles.
@@ -245,6 +247,7 @@ impl Emu {
                 let mut c = C64::new(setup.roms.clone());
                 c.set_sid_model(setup.sid);
                 c.set_sid_board(setup.board);
+                c.set_sid_digiboost(setup.digiboost);
                 c
             },
             setup,
@@ -519,6 +522,11 @@ impl Emu {
                 self.c64.set_sid_board(board);
                 Ok(())
             }
+            Cmd::Digiboost(on) => {
+                self.setup.digiboost = on;
+                self.c64.set_sid_digiboost(on);
+                Ok(())
+            }
             Cmd::Traps(on) => {
                 self.setup.traps = on;
                 for dev in 8..=9 {
@@ -595,6 +603,7 @@ impl Emu {
         self.c64 = C64::new(self.setup.roms.clone());
         self.c64.set_sid_model(self.setup.sid);
         self.c64.set_sid_board(self.setup.board);
+        self.c64.set_sid_digiboost(self.setup.digiboost);
         for (i, m) in media.into_iter().enumerate() {
             let dev = 8 + i as u8;
             self.attach_slot(dev);

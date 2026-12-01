@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """SID DC / level probe generator and analysis (M6c S2, own code).
 
-usage: sidlevels.py gen <spec> <out.asm>        write the probe + <out>.segs.txt
+usage: sidlevels.py gen <spec> <out.asm> [--base d420]   write the probe + <out>.segs.txt
        sidlevels.py fit <dir> [wav]             lock-in levels per segment
        sidlevels.py psd <dir> [wav]             static segments: octave bands vs ref
 
@@ -243,7 +243,7 @@ def delay(n):
     return out
 
 
-def gen(spec, path):
+def gen(spec, path, base=0xD400):
     segs = SPECS[spec]()
     lines = HEAD.splitlines()
     for i, (name, setup, (reg, a, b)) in enumerate(segs):
@@ -264,12 +264,17 @@ def gen(spec, path):
         lines += delay(489)
         lines += ['        dex', f'        bne t{i}']
     lines += TAIL.splitlines()
-    open(path, 'w').write('\n'.join(lines) + '\n')
+    text = '\n'.join(lines) + '\n'
+    if base != 0xD400:
+        # second SID socket (`--base d420`, M6d 8580): move every SID register access
+        import re
+        text = re.sub(r'\$d4([0-9a-f]{2})\b', lambda m: f'${base + int(m.group(1), 16):04x}', text)
+    open(path, 'w').write(text)
     with open(path.rsplit('.asm', 1)[0] + '.segs.txt', 'w') as f:
         f.write(f'# seg_frames {SEG_FRAMES} periods {PERIODS}\n')
         for i, (name, _, (reg, a, b)) in enumerate(segs):
             f.write(f'{i} {name} {reg:02x} {a:02x} {b:02x}\n')
-    frames = 500 + 35 + 2 + SEG_FRAMES * len(segs) + 10 + 35
+    frames = 1250 + 35 + 2 + SEG_FRAMES * len(segs) + 10 + 35
     print(f'{len(segs)} segments, {frames * 19656 / 985248 + 1:.0f} s')
 
 
@@ -293,7 +298,7 @@ clr:    sta $d400,x
         bpl clr
         lda #$0f
         sta $d418
-        ldx #2             ; settle 2 × 250 frames: the U64 stream starts late, and a
+        ldx #5             ; settle 5 × 250 frames: the U64 stream starts up to ~18 s late, and a
 -       lda #250           ; retried run_prg restarts the probe
         jsr frames
         dex
@@ -423,7 +428,10 @@ def psd(d, name):
 
 if __name__ == '__main__':
     if sys.argv[1] == 'gen':
-        gen(sys.argv[2], sys.argv[3])
+        b = 0xD400
+        if '--base' in sys.argv:
+            b = int(sys.argv[sys.argv.index('--base') + 1], 16)
+        gen(sys.argv[2], sys.argv[3], b)
     elif sys.argv[1] == 'psd':
         psd(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else 'sweep.wav')
     elif sys.argv[1] == 'fit':

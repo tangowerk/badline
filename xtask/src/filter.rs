@@ -182,8 +182,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .join(label);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("segments.txt"), list).map_err(|e| e.to_string())?;
-    // 250 settle frames, 2 markers (35 frames), segments, 10 frames before the end marker.
-    let total = (250 + 70 + 10) as f64 * FRAME + segs.len() as f64 * frames as f64 * FRAME;
+    // 750 settle frames, 2 markers (35 frames), segments, 10 frames before the end marker.
+    let total = (750 + 70 + 10) as f64 * FRAME + segs.len() as f64 * frames as f64 * FRAME;
     println!("{} segments, {:.0} s per run", segs.len(), total.ceil());
     record(&prg, chip, &dir, total, u64_side, badline_side)
 }
