@@ -3,6 +3,7 @@
 
 mod bench;
 mod fastloaders;
+mod filter;
 mod oracle;
 mod suite;
 mod u64;
@@ -248,10 +249,12 @@ fn main() -> ExitCode {
         Some("u64-sid") => u64::sid(&args[1..]),
         Some("u64-oracle") => u64::parse_args(&args[1..]).and_then(|o| u64::run(&o)),
         Some("u64-waves") => waves::run(&args[1..]),
+        Some("u64-filter") => filter::run(&args[1..]),
         Some("oracle") => oracle::parse_args(&args[1..]).and_then(|o| oracle::run(&o)),
         _ => Err(format!(
-            "usage: cargo xtask fetch | vice-suite [--all] [filter…] | fastloaders-vice [filter…] | bench-vs-x64sc [cycles] | {} | {} | {} | {}",
+            "usage: cargo xtask fetch | vice-suite [--all] [filter…] | fastloaders-vice [filter…] | bench-vs-x64sc [cycles] | {} | {} | {} | {} | {}",
             oracle::usage(),
+            filter::usage(),
             waves::usage(),
             u64::usage(),
             u64::sid_usage()

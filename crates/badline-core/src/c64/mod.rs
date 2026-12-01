@@ -1,6 +1,6 @@
 //! The C64 (PAL breadbin): 6510 + PLA memory map, color RAM and I/O dispatch.
 //!
-//! SID: digital part in [`sid`] (M6a; filter bypassed until M6c).
+//! SID: digital part in [`sid`] (M6a/M6b), 6581 filter in [`sid_filter`] (M6c).
 
 pub mod cia;
 pub mod input;
@@ -11,6 +11,7 @@ pub mod port;
 pub mod psid;
 pub mod roms;
 pub mod sid;
+pub mod sid_filter;
 mod traps;
 pub mod vic;
 

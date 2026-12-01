@@ -33,7 +33,7 @@ pub fn usage() -> &'static str {
      | u64-waves noise <6581|8580> <label> [--reset-frames N] [--offline]"
 }
 
-fn chip_base(chip: &str) -> Result<u16, String> {
+pub fn chip_base(chip: &str) -> Result<u16, String> {
     match chip {
         "6581" => Ok(0xD400),
         "8580" => Ok(0xD420),
@@ -558,7 +558,7 @@ fn parse_noise_log(path: &Path) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn assemble(src: &str, name: &str) -> Result<Vec<u8>, String> {
+pub fn assemble(src: &str, name: &str) -> Result<Vec<u8>, String> {
     let dir = crate::root().join("target/u64/build");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let asm = dir.join(format!("{name}.asm"));
