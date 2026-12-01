@@ -763,6 +763,8 @@ pub struct Sid {
     /// Unfiltered mixer input summed since the last `flush_mix`, and its cycle count.
     direct: i64,
     mix_n: u32,
+    /// `mix_n` up to which the direct-path DC is already in `direct`.
+    dc_mark: u32,
     /// Cycle the chip has been clocked up to (exclusive).
     pub time: u64,
     bus_value: u8,
@@ -808,6 +810,7 @@ impl Sid {
             routed_dc: 0,
             direct: 0,
             mix_n: 0,
+            dc_mark: 0,
             time: 0,
             bus_value: 0,
             bus_time: 0,
@@ -905,6 +908,7 @@ impl Sid {
         self.phase = 0;
         self.direct = 0;
         self.mix_n = 0;
+        self.dc_mark = 0;
         self.filter.take();
         self.sum = 0.0;
         self.n = 0;
@@ -943,10 +947,9 @@ impl Sid {
                 v.clock_env();
             }
         }
-        if !SAMPLE {
-            return;
+        if SAMPLE {
+            self.mix();
         }
-        self.sample();
     }
 
     /// One cycle of all voices in lockstep (hard sync, ring modulation).
@@ -982,12 +985,12 @@ impl Sid {
         }
     }
 
-    /// Accumulate this cycle's mixer input; emit a sample when one is due.
+    /// `k` cycles have been mixed; emit a sample if one is due.
     #[inline(always)]
-    fn sample(&mut self) {
-        self.mix();
-        self.n += 1;
-        self.phase += self.rate as u64;
+    fn sample(&mut self, k: u32) {
+        self.mix_n += k;
+        self.n += k;
+        self.phase += k as u64 * self.rate as u64;
         if self.phase >= CLOCK_HZ {
             self.phase -= CLOCK_HZ;
             self.flush_mix();
@@ -1009,8 +1012,9 @@ impl Sid {
     /// (affine) for a fixed register setting, so this runs once per sample and before
     /// every write that changes them.
     fn flush_mix(&mut self) {
-        let total = std::mem::take(&mut self.direct) + self.filter.take();
         let n = std::mem::take(&mut self.mix_n);
+        let dc = self.direct_dc as i64 * (n - std::mem::take(&mut self.dc_mark)) as i64;
+        let total = std::mem::take(&mut self.direct) + dc + self.filter.take();
         let p = &self.output.profile;
         let vol = (self.mode_vol & 0x0F) as usize;
         if n == 0 {
@@ -1024,7 +1028,7 @@ impl Sid {
         self.sum += (p.vol_gain[vol] * u + p.vol_offset[vol]) * nf;
     }
 
-    /// Add this cycle's mixer input: unfiltered voices (+ mixer DC) to `direct`, routed
+    /// Add this cycle's mixer input: unfiltered voices to `direct`, routed
     /// voices into the filter. Voice 3 off (unrouted voice 3 only) forces its waveform
     /// to zero – the envelope term and the voice DC stay (6581 level measurements).
     #[inline(always)]
@@ -1033,17 +1037,19 @@ impl Sid {
         let v = &self.voices;
         let x3 = v[2].out as usize & self.v3_keep;
         let o = [
-            out.env[v[0].env as usize] * out.wave[v[0].out as usize & 0xFFF],
-            out.env[v[1].env as usize] * out.wave[v[1].out as usize & 0xFFF],
-            out.env[v[2].env as usize] * out.wave[x3 & 0xFFF],
+            out.env[v[0].env as usize] as i32 * out.wave[v[0].out as usize & 0xFFF] as i32,
+            out.env[v[1].env as usize] as i32 * out.wave[v[1].out as usize & 0xFFF] as i32,
+            out.env[v[2].env as usize] as i32 * out.wave[x3 & 0xFFF] as i32,
         ];
+        // The direct-path DC and the cycle count are added per segment (`clock_to`,
+        // `flush_mix`).
         let [m0, m1, m2] = self.direct_mask;
-        self.direct += (self.direct_dc + (o[0] & m0) + (o[1] & m1) + (o[2] & m2)) as i64;
-        self.mix_n += 1;
+        self.direct += ((o[0] & m0) + (o[1] & m1) + (o[2] & m2)) as i64;
         if self.filter_on {
             let [f0, f1, f2] = self.filter_mask;
+            // Block count per segment (`clock_to`).
             self.filter
-                .clock(self.routed_dc + (o[0] & f0) + (o[1] & f1) + (o[2] & f2));
+                .clock_free(self.routed_dc + (o[0] & f0) + (o[1] & f1) + (o[2] & f2));
         } else if !self.filter.idle() {
             // Nothing routed: the states decay, then the filter is skipped.
             self.filter.clock(0);
@@ -1067,6 +1073,9 @@ impl Sid {
         }
         self.v3_keep = if self.v3_mute { 0 } else { usize::MAX };
         let n = routed.count_ones();
+        // Cycles mixed so far keep the old direct-path DC.
+        self.direct += self.direct_dc as i64 * (self.mix_n - self.dc_mark) as i64;
+        self.dc_mark = self.mix_n;
         self.direct_dc = self.output.direct_dc[3 - n as usize];
         self.routed_dc = n as i32 * self.output.filter_dc;
         self.filter_on = routed != 0;
@@ -1085,8 +1094,25 @@ impl Sid {
                 self.clock::<false>();
             }
         } else {
-            for _ in 0..n {
-                self.clock::<true>();
+            // Segments up to the next output sample: no sample bookkeeping per cycle.
+            let rate = self.rate as u64;
+            let mut left = n;
+            while left > 0 {
+                // phase < CLOCK_HZ, so at least one cycle is needed.
+                let mut k = (CLOCK_HZ - self.phase).div_ceil(rate).min(left);
+                // A routed filter counts its level blocks per segment.
+                let routed = self.filter_on;
+                if routed {
+                    k = k.min(self.filter.block_left() as u64);
+                }
+                for _ in 0..k {
+                    self.clock::<true>();
+                }
+                if routed {
+                    self.filter.advance(k as u32);
+                }
+                self.sample(k as u32);
+                left -= k;
             }
         }
         self.time = now;

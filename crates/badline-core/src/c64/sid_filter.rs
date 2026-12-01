@@ -433,6 +433,29 @@ impl Filter {
     /// One cycle with input `x` (voice-output units).
     #[inline(always)]
     pub fn clock(&mut self, x: i32) {
+        self.clock_free(x);
+        self.advance(1);
+    }
+
+    /// Cycles left until the next operating-point block.
+    #[inline(always)]
+    pub fn block_left(&self) -> u32 {
+        self.blk
+    }
+
+    /// Count `k` cycles clocked with `clock_free` (at most `block_left`).
+    #[inline(always)]
+    pub fn advance(&mut self, k: u32) {
+        self.blk -= k;
+        if self.blk == 0 {
+            self.block();
+        }
+    }
+
+    /// One cycle without the block count – the caller counts the cycles with
+    /// `advance`, so the block boundary is never crossed inside a run.
+    #[inline(always)]
+    pub fn clock_free(&mut self, x: i32) {
         let xi = x as i64;
         // Chamberlin form (lp from the old bp, hp from the new lp, bp from hp) with
         // hp = x − (lp + w·bp) − d·bp folded into one product: shorter dependency chain
@@ -446,10 +469,6 @@ impl Filter {
         self.acc[2] += hp;
         self.sx += xi;
         self.sxx += xi * xi;
-        self.blk -= 1;
-        if self.blk == 0 {
-            self.block();
-        }
     }
 
     /// Accumulated states mixed with the current coefficients (voice-output units).

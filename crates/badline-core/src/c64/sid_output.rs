@@ -163,10 +163,11 @@ fn dac(value: u32, weights: &[f64], curve: f64) -> f64 {
 #[derive(Clone, Debug)]
 pub struct Output {
     pub profile: OutputProfile,
-    /// Waveform DAC minus the zero level, 2^12 per U-span (`W[x]`).
-    pub wave: Box<[i32; 4096]>,
+    /// Waveform DAC minus the zero level, 2^12 per U-span (`W[x]`). `i16` keeps the
+    /// table at 8 KiB (per-cycle lookups, L1 pressure next to the waveform tables).
+    pub wave: Box<[i16; 4096]>,
     /// Envelope DAC, 2^8 at $FF.
-    pub env: [i32; 256],
+    pub env: [i16; 256],
     /// Direct-path DC by unrouted voice count and DC per routed voice (2^20 per U).
     pub direct_dc: [i32; 4],
     pub filter_dc: i32,
@@ -177,16 +178,16 @@ impl Output {
         let ww = ladder_weights(12, profile.wave_ladder);
         let lo = dac(0, &ww, profile.wave_curve);
         let span = dac(4095, &ww, profile.wave_curve) - lo;
-        let mut wave = Box::new([0i32; 4096]);
+        let mut wave = Box::new([0i16; 4096]);
         for (x, w) in wave.iter_mut().enumerate() {
             let v = (dac(x as u32, &ww, profile.wave_curve) - lo) / span - profile.zero;
-            *w = (v * 4096.0).round() as i32;
+            *w = i16::try_from((v * 4096.0).round() as i32).expect("wave DAC fits i16");
         }
         let we = ladder_weights(8, profile.env_ladder);
         let top = dac(255, &we, profile.env_curve);
-        let mut env = [0i32; 256];
+        let mut env = [0i16; 256];
         for (e, v) in env.iter_mut().enumerate() {
-            *v = (dac(e as u32, &we, profile.env_curve) / top * 256.0).round() as i32;
+            *v = (dac(e as u32, &we, profile.env_curve) / top * 256.0).round() as i16;
         }
         Output {
             profile,
@@ -253,7 +254,7 @@ mod tests {
         let o = Output::new(OUTPUT_LINEAR);
         for x in [0usize, 1, 0x7FF, 0x800, 4095] {
             let want = ((x as f64 / 4095.0 - OUTPUT_LINEAR.zero) * 4096.0).round() as i32;
-            assert!((o.wave[x] - want).abs() <= 1, "{x}");
+            assert!((o.wave[x] as i32 - want).abs() <= 1, "{x}");
         }
         assert!((o.env[128] - 128).abs() <= 1);
     }
