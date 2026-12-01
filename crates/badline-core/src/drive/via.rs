@@ -69,6 +69,13 @@ pub struct Via {
     /// Counts everything that is not a plain timer decrement (underflows, T2 flag, SR
     /// shifts, CA1/CB1 edges): an idle-loop iteration must not see any.
     events: u32,
+
+    /// Lazy ticking (M7c perf, backlog #139): ticks deferred as plain counter
+    /// decrements (`lazy`) and how many more may be deferred (`quiet`). Anything that
+    /// reads or changes the timers goes through `sync` first; outside changes that can
+    /// end a quiet stretch (writes, reads, CA1/CB1 edges) set `quiet` to 0.
+    lazy: u32,
+    quiet: u32,
 }
 
 impl Default for Via {
@@ -115,11 +122,14 @@ impl Via {
             ca2_pulse: false,
             cb2_pulse: false,
             events: 0,
+            lazy: 0,
+            quiet: 0,
         }
     }
 
     /// /RES: clears all registers except the timers, their latches and the SR.
     pub fn reset(&mut self) {
+        self.sync();
         let keep = *self;
         *self = Via::new();
         self.t1_counter = keep.t1_counter;
@@ -201,6 +211,7 @@ impl Via {
             return;
         }
         self.ca1 = level;
+        self.quiet = 0;
         self.events = self.events.wrapping_add(1);
         if level == (self.pcr & 1 != 0) {
             self.ifr |= IRQ_CA1;
@@ -218,6 +229,7 @@ impl Via {
             return;
         }
         self.cb1 = level;
+        self.quiet = 0;
         self.events = self.events.wrapping_add(1);
         if level == (self.pcr & 0x10 != 0) {
             self.ifr |= IRQ_CB1;
@@ -292,7 +304,9 @@ impl Via {
 
     /// Register read with side effects (flag clears, handshakes).
     pub fn read(&mut self, reg: u8) -> u8 {
-        let v = self.peek(reg);
+        self.sync();
+        self.quiet = 0;
+        let v = self.peek_now(reg);
         match reg & 0x0F {
             0x0 => self.port_b_access(false),
             0x1 => self.port_a_access(true),
@@ -307,6 +321,15 @@ impl Via {
 
     /// Side-effect-free register read.
     pub fn peek(&self, reg: u8) -> u8 {
+        if self.lazy != 0 {
+            let mut v = *self;
+            v.sync();
+            return v.peek_now(reg);
+        }
+        self.peek_now(reg)
+    }
+
+    fn peek_now(&self, reg: u8) -> u8 {
         match reg & 0x0F {
             0x0 => self.irb(),
             0x1 | 0xF => self.ira(),
@@ -330,6 +353,8 @@ impl Via {
     }
 
     pub fn write(&mut self, reg: u8, value: u8) {
+        self.sync();
+        self.quiet = 0;
         match reg & 0x0F {
             0x0 => {
                 self.orb = value;
@@ -417,7 +442,45 @@ impl Via {
         }
     }
 
+    /// Apply the deferred ticks; the next tick runs in full.
+    #[inline]
+    pub fn sync(&mut self) {
+        if self.lazy != 0 {
+            let n = std::mem::take(&mut self.lazy);
+            self.advance(n as u64);
+        }
+        self.quiet = 0;
+    }
+
+    /// One φ2 cycle, deferred while it is a plain counter decrement.
+    #[inline]
+    pub fn tick_lazy(&mut self) {
+        if self.quiet != 0 {
+            self.quiet -= 1;
+            self.lazy += 1;
+            return;
+        }
+        self.tick_full();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tick_full(&mut self) {
+        if self.lazy != 0 {
+            let n = std::mem::take(&mut self.lazy);
+            self.advance(n as u64);
+        }
+        self.tick();
+        // T2 counting PB6 pulses depends on the port pins: no deferring.
+        self.quiet = if self.acr & 0x20 != 0 || self.t2_pulse_mode {
+            0
+        } else {
+            self.quiet_ticks().min(u32::MAX as u64 / 2) as u32
+        };
+    }
+
     /// Same state as `other` except for the two timer counters (idle-loop detection).
+    /// Both must be synced.
     pub fn same_except_counters(&self, other: &Via) -> bool {
         let mut o = *other;
         o.t1_counter = self.t1_counter;
@@ -631,6 +694,58 @@ mod tests {
                 b.tick();
             }
             assert_eq!(a, b, "case {case}: n {n} from {v:?}");
+        }
+    }
+
+    /// Lazy ticking (`tick_lazy` + `sync` before every access) gives the same register
+    /// values, flags and outputs as ticking every cycle, under random register writes,
+    /// reads and CA1/CB1 edges.
+    #[test]
+    fn lazy_ticks_match_every_cycle() {
+        let mut seed = 0x0bad_1ece_5eed_1234u64;
+        let mut rnd = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        for case in 0..400 {
+            let mut a = Via::new();
+            let mut b = Via::new();
+            for _ in 0..300 {
+                let gap = rnd(40);
+                for _ in 0..gap {
+                    a.tick();
+                    b.tick_lazy();
+                }
+                assert_eq!(a.irq(), b.irq(), "case {case}");
+                assert_eq!(a.pb_out(), b.pb_out(), "case {case}");
+                match rnd(6) {
+                    0 => {
+                        let (r, v) = ([4, 5, 6, 7, 8, 9, 0xB, 0xD, 0xE][rnd(9) as usize], rnd(256));
+                        let v = if r == 0xB { v as u8 & 0xE0 } else { v as u8 };
+                        a.write(r, v);
+                        b.write(r, v);
+                    }
+                    1 => {
+                        let r = rnd(16) as u8;
+                        assert_eq!(a.read(r), b.read(r), "case {case} reg {r}");
+                    }
+                    2 => {
+                        let l = rnd(2) == 0;
+                        a.set_ca1(l);
+                        b.set_ca1(l);
+                    }
+                    3 => {
+                        let r = rnd(16) as u8;
+                        assert_eq!(a.peek(r), b.peek(r), "case {case} peek {r}");
+                    }
+                    _ => {}
+                }
+            }
+            b.sync();
+            a.quiet = b.quiet;
+            assert_eq!(a, b, "case {case}");
         }
     }
 
