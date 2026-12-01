@@ -70,6 +70,12 @@ const PHASE_SENSITIVE: &[&str] = &[
 /// emu-fuxxor tests that talk to a real drive (readme: "fails without true drive
 /// emulation") – a C64 with a 1541 attached, as in the original setting.
 const FUXXOR_DRIVE: &[&str] = &["ef2-inst1.prg", "test-fuxxored.prg"];
+/// TOD tests that depend on the beat between the 50 Hz mains and the 50.12 Hz frame
+/// rate (testlist: "not 100% stable - rerun on failure"); retried with the mains
+/// phase shifted by [`MAINS_SHIFTS`] cycles.
+const MAINS_SENSITIVE: &[&str] = &["hzsync6.prg"];
+/// Mains phase shifts in cycles (quarters of the 19 705-cycle mains period).
+const MAINS_SHIFTS: &[u64] = &[0, 4_926, 9_852, 14_778];
 /// Start-phase shifts (cycles before RUN) tried for [`PHASE_SENSITIVE`] tests.
 const PHASE_SHIFTS: &[u64] = &[0, 9_973, 19_391, 31_337];
 
@@ -152,6 +158,11 @@ impl Entry {
             || self.dir == "drive"
             || (self.dir == "general/fuxxortest" && FUXXOR_DRIVE.contains(&self.prg.as_str()))
             || (self.disk_image().is_some() && !self.needs_vdrive())
+    }
+
+    /// TOD entries whose outcome depends on the mains phase (see [`MAINS_SENSITIVE`]).
+    pub fn mains_sensitive(&self) -> bool {
+        self.dir == "CIA/tod" && MAINS_SENSITIVE.contains(&self.prg.as_str())
     }
 
     /// Entries outside `drive/`/`vdrive/` that mount an image load their PRG from it
@@ -530,7 +541,11 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
     let mut m = booted.clone();
     m.set_cia_model(e.cia_model());
     m.set_sid_model(e.sid_model());
-    m.run_cycles(shift);
+    if e.mains_sensitive() {
+        m.shift_mains_phase(shift as u32);
+    } else {
+        m.run_cycles(shift);
+    }
     let mut run = Run {
         outcome: Outcome::Pass,
         cycles: 0,
@@ -659,6 +674,8 @@ pub fn run_entry(booted: &Booted, root: &Path, e: &Entry) -> Run {
     };
     let shifts = if e.dir.contains("Lorenz") && PHASE_SENSITIVE.contains(&e.prg.as_str()) {
         PHASE_SHIFTS
+    } else if e.mains_sensitive() {
+        MAINS_SHIFTS
     } else {
         &[0]
     };
