@@ -2,8 +2,6 @@
 # <id> | fail | vice-fails | <reason>
 # fail = badline bug to fix; vice-fails = x64sc 3.10 fails it too.
 C64/autostart/defaults/test.prg | vice-fails | exit code $FF
-C64/raminitpattern/darkstarbbstest.prg | fail | exit code $FF
-C64/raminitpattern/typicaltest.prg | fail | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia1-sdr-icr-test2-0_7f.prg+cia-new | vice-fails | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia1-sdr-icr-test2-0_7f.prg+cia-old | vice-fails | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia2-sdr-icr-test2-0_7f.prg+cia-new | vice-fails | exit code $FF

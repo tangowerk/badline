@@ -75,10 +75,20 @@ pub struct C64Bus {
 const IEC_READ_OFFSET: u64 = drive::C64_CYCLE_UNITS / 2;
 const IEC_WRITE_OFFSET: u64 = drive::C64_CYCLE_UNITS / 4;
 
-/// Deterministic power-on RAM pattern: alternating blocks of 64 × $00 / 64 × $FF
-/// (real chips vary; verify against a typical breadbin).
+/// Deterministic power-on RAM pattern of a C64C (ASSY 250469 R4, OKI M41464 RAMs,
+/// measured by gpz – VICE `C64/raminitpattern` readme): repeating
+/// $00,$00,$FF,$FF,$FF,$FF,$00,$00, inverted in $4000-$7FFF and $C000-$FFFF. The
+/// readme lists it among the two real-machine patterns that pass all four of its
+/// tests; the non-inverted variant leaves $FF in the RAM under $D012, which Lorenz
+/// trap16/17 read as raster register (their wait loop runs with I/O banked out for
+/// opcodes $8B/$AB) and then never leave. Real machines vary (verify per board).
 pub fn power_on_ram(addr: u16) -> u8 {
-    if addr & 0x40 == 0 { 0x00 } else { 0xFF }
+    let v = if (addr.wrapping_add(2) >> 2) & 1 == 0 {
+        0x00
+    } else {
+        0xFF
+    };
+    if addr & 0x4000 != 0 { !v } else { v }
 }
 
 impl C64Bus {
