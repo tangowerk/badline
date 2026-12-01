@@ -367,8 +367,8 @@ impl Drive {
         self.update_disk();
         self.cpu.irq = self.bus.via1.irq() || self.bus.via2.irq();
         self.cpu.tick(&mut self.bus);
-        self.bus.via1.tick();
-        self.bus.via2.tick();
+        self.bus.via1.tick_lazy();
+        self.bus.via2.tick_lazy();
         if self.cpu.at_instruction_boundary() {
             let pc = self.cpu.pc;
             let back = pc < self.idle.prev_pc;
@@ -384,6 +384,8 @@ impl Drive {
     #[inline(never)]
     fn idle_probe(&mut self, pc: u16) {
         let now = self.cpu.cycles;
+        self.bus.via1.sync();
+        self.bus.via2.sync();
         if self.idle.active {
             if pc == self.idle.pc {
                 let i = &self.idle;
@@ -438,6 +440,8 @@ impl Drive {
         if l == 0 {
             return 0;
         }
+        self.bus.via1.sync();
+        self.bus.via2.sync();
         let quiet = self.bus.via1.quiet_ticks().min(self.bus.via2.quiet_ticks());
         let n = budget.min(quiet) / l * l;
         if n == 0 {

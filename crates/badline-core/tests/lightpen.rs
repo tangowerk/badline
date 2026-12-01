@@ -109,7 +109,11 @@ fn device_kinds_offsets_and_lines() {
         p.kind = kind;
         let (x, y, n) = measure(&mut m, p, 4);
         assert!(n >= 3, "{kind:?} latches");
-        assert_eq!((x as i16 - x0 as i16, y as i16 - y0 as i16), (dx, dy), "{kind:?}");
+        assert_eq!(
+            (x as i16 - x0 as i16, y as i16 - y0 as i16),
+            (dx, dy),
+            "{kind:?}"
+        );
     }
     // Stack: trigger on Left
     let mut p = base;
