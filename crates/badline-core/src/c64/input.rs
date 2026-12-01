@@ -285,10 +285,18 @@ pub enum PenKind {
     ButtonLeft,
     /// No button.
     NoButton,
-    /// Trigger on POTX of port 1 (POT-trigger guns, e.g. Magnum Light Phaser – verify).
+    /// Generic: button on POTX of port 1.
     ButtonPotX,
-    /// Trigger on POTY of port 1 (verify which guns).
+    /// Generic: button on POTY of port 1.
     ButtonPotY,
+    /// Datel light pen: button on Left, reports X+20 px / 5 lines up (x64sc 3.10).
+    Datel,
+    /// Magnum Light Phaser: trigger on POTY, reports X+30 px / 10 lines up (x64sc).
+    MagnumPhaser,
+    /// Stack Light Rifle: trigger on Left, reports X+20 px (x64sc).
+    StackRifle,
+    /// Inkwell light pen: button 1 on Left, button 2 on POTY, reports X+20 px (x64sc).
+    Inkwell,
 }
 
 impl PenKind {
@@ -297,15 +305,52 @@ impl PenKind {
         match self {
             PenKind::ButtonUp => JOY_UP,
             PenKind::ButtonLeft => JOY_LEFT,
-            PenKind::NoButton | PenKind::ButtonPotX | PenKind::ButtonPotY => 0,
+            PenKind::Datel | PenKind::StackRifle | PenKind::Inkwell => JOY_LEFT,
+            PenKind::NoButton
+            | PenKind::ButtonPotX
+            | PenKind::ButtonPotY
+            | PenKind::MagnumPhaser => 0,
         }
+    }
+
+    /// Latch offset (pixels, lines) the device reports against the pixel it sees.
+    pub fn offset(self) -> (i16, i16) {
+        match self {
+            PenKind::Datel => (20, -5),
+            PenKind::MagnumPhaser => (30, -10),
+            PenKind::StackRifle | PenKind::Inkwell => (20, 0),
+            _ => (0, 0),
+        }
+    }
+
+    /// POT line of the second button (Inkwell).
+    pub fn button2_pot(self) -> Option<usize> {
+        match self {
+            PenKind::Inkwell => Some(1),
+            _ => None,
+        }
+    }
+
+    pub fn by_name(name: &str) -> Option<PenKind> {
+        Some(match name {
+            "up" => PenKind::ButtonUp,
+            "left" => PenKind::ButtonLeft,
+            "none" => PenKind::NoButton,
+            "potx" => PenKind::ButtonPotX,
+            "poty" => PenKind::ButtonPotY,
+            "datel" => PenKind::Datel,
+            "magnum" => PenKind::MagnumPhaser,
+            "stack" => PenKind::StackRifle,
+            "inkwell" => PenKind::Inkwell,
+            _ => return None,
+        })
     }
 
     /// POT line (0 = POTX, 1 = POTY) the button pulls to a count of 0.
     pub fn button_pot(self) -> Option<usize> {
         match self {
             PenKind::ButtonPotX => Some(0),
-            PenKind::ButtonPotY => Some(1),
+            PenKind::ButtonPotY | PenKind::MagnumPhaser => Some(1),
             _ => None,
         }
     }
@@ -324,6 +369,8 @@ pub struct LightPen {
     pub y: u16,
     pub kind: PenKind,
     pub button: bool,
+    /// Second button (Inkwell: POTY).
+    pub button2: bool,
     pub min_luma: u8,
 }
 
@@ -334,6 +381,7 @@ impl LightPen {
             y,
             kind: PenKind::default(),
             button: false,
+            button2: false,
             min_luma: PEN_MIN_LUMA,
         }
     }
