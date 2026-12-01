@@ -36,6 +36,11 @@ pub struct OutputProfile {
     /// Volume stage: output = gain[vol] · u + offset[vol] (U).
     pub vol_gain: [f64; 16],
     pub vol_offset: [f64; 16],
+    /// Mixer compression (M6c S2b): above `comp_knee` (U, mixer input after the load)
+    /// the slope falls to `comp_slope`, over a hyperbolic knee of width `comp_width`.
+    pub comp_knee: f64,
+    pub comp_slope: f64,
+    pub comp_width: f64,
 }
 
 /// Our 6581 (U64 socket 1, warm), fitted 2026-12-01 (SPEC "6581 output stage, static
@@ -60,6 +65,11 @@ pub const OUTPUT_6581: OutputProfile = OutputProfile {
         0.0, -0.0064, -0.0021, 0.0011, 0.0032, 0.0042, 0.0040, 0.0035, 0.0033, 0.0018, 0.0006,
         -0.0005, -0.0010, -0.0014, -0.0009, 0.0,
     ],
+    // A voice step shrinks to ~0.76-0.84 with two other voices at $FFF (every volume),
+    // the three-voice level at volume 15 is ~5 % low (`dac1`; S2b).
+    comp_knee: 2.35,
+    comp_slope: 0.78,
+    comp_width: 0.2,
 };
 
 /// The placeholder linear model (8580 until M6d): ideal (binary) DACs, zero level at $B80, a
@@ -92,6 +102,9 @@ pub const OUTPUT_LINEAR: OutputProfile = OutputProfile {
         1.0,
     ],
     vol_offset: [0.0; 16],
+    comp_knee: 0.0,
+    comp_slope: 1.0,
+    comp_width: 0.0,
 };
 
 /// Bit weights of an n-bit R-2R ladder (LSB first, summing to 1) with leg ratio `r`
@@ -183,6 +196,17 @@ impl Output {
             .map(|i| self.profile.load[i])
             .sum();
         1.0 / (1.0 + l)
+    }
+
+    /// Mixer compression of a mixer input level `u` (U, after the load).
+    #[inline]
+    pub fn compress(&self, u: f64) -> f64 {
+        let p = &self.profile;
+        if p.comp_slope == 1.0 {
+            return u;
+        }
+        let d = u - p.comp_knee;
+        u - (1.0 - p.comp_slope) * 0.5 * (d + (d * d + p.comp_width * p.comp_width).sqrt())
     }
 
     /// Scale of filter output `i` in the mixer relative to its single-mode gain (the
