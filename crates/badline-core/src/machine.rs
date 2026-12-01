@@ -88,9 +88,16 @@ pub trait Machine {
     /// Run instruction by instruction until a stop condition or `max_cycles` is reached.
     /// Breakpoints are checked before executing the instruction at PC, except at the
     /// starting PC (so a run can resume from a breakpoint).
+    ///
+    /// A trap is a jump or branch to itself that is still there, unmodified, when the
+    /// CPU is back at it [`TRAP_CONFIRM_CYCLES`] later: an interrupt handler may patch
+    /// such a wait loop (self-modifying demos), and a fetch stalled by RDY also leaves
+    /// PC unchanged without being a self-jump.
     fn run(&mut self, max_cycles: u64) -> StopReason {
         let start = self.cpu().cycles;
         let mut first = true;
+        // Trap candidate: PC, its code bytes, cycle it was seen.
+        let mut cand: Option<(u16, [u8; 3], u64)> = None;
         loop {
             if self.cpu().is_jammed() {
                 return StopReason::Jammed;
@@ -104,12 +111,58 @@ pub trait Machine {
                 return StopReason::CycleLimit;
             }
             self.step();
-            if self.cpu().pc == pc && self.cpu().at_instruction_boundary() {
-                return StopReason::Trap(pc);
+            if !self.cpu().at_instruction_boundary() {
+                continue;
+            }
+            let now = self.cpu().pc;
+            let cycles = self.cpu().cycles;
+            match cand {
+                Some((cpc, code, since)) => {
+                    // Unchanged code can only be left through interrupts, which
+                    // return to it: confirm once the CPU is back after the window.
+                    if self.code_at(cpc) != code {
+                        cand = None;
+                    } else if cycles - since >= TRAP_CONFIRM_CYCLES && now == cpc {
+                        return StopReason::Trap(cpc);
+                    }
+                }
+                None if now == pc && self.self_jump(pc) => {
+                    cand = Some((pc, self.code_at(pc), cycles));
+                }
+                None => {}
             }
         }
     }
+
+    /// The three bytes at `pc`.
+    fn code_at(&self, pc: u16) -> [u8; 3] {
+        [
+            self.peek(pc),
+            self.peek(pc.wrapping_add(1)),
+            self.peek(pc.wrapping_add(2)),
+        ]
+    }
+
+    /// The instruction at `pc` jumps or branches to `pc` itself.
+    fn self_jump(&self, pc: u16) -> bool {
+        let [op, lo, hi] = self.code_at(pc);
+        let target = u16::from_le_bytes([lo, hi]);
+        match op {
+            0x4C => target == pc,
+            0x6C => {
+                // NMOS JMP ($xxFF) wraps within the page.
+                let hi_addr = (target & 0xFF00) | (target.wrapping_add(1) & 0x00FF);
+                u16::from_le_bytes([self.peek(target), self.peek(hi_addr)]) == pc
+            }
+            op if op & 0x1F == 0x10 => lo == 0xFE,
+            _ => false,
+        }
+    }
 }
+
+/// How long a jump/branch to itself must stay unmodified before [`Machine::run`]
+/// reports a trap (two PAL frames).
+pub const TRAP_CONFIRM_CYCLES: u64 = 40_000;
 
 /// CPU + flat RAM.
 pub struct BareMachine {
@@ -191,5 +244,30 @@ impl std::fmt::Display for StopReason {
             StopReason::Trap(pc) => write!(f, "trap (jump/branch to self) at ${pc:04X}"),
             StopReason::Jammed => write!(f, "CPU jammed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare(code: &[u8], at: u16) -> BareMachine {
+        let mut m = BareMachine::new();
+        m.load(at, code);
+        m.cpu.set_pc(at);
+        m
+    }
+
+    #[test]
+    fn jmp_to_self_is_a_trap() {
+        let mut m = bare(&[0xEA, 0x4C, 0x01, 0x02], 0x0200);
+        assert_eq!(m.run(1_000_000), StopReason::Trap(0x0201));
+    }
+
+    #[test]
+    fn stalled_fetch_is_no_trap() {
+        let mut m = bare(&[0xEA, 0xEA], 0x0200);
+        m.cpu.rdy = false;
+        assert_eq!(m.run(100_000), StopReason::CycleLimit);
     }
 }
