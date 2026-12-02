@@ -846,7 +846,11 @@ impl Vic {
             self.vmli = (self.vmli + 1) & 0x3F;
             (mem.read(addr), c)
         } else {
-            (mem.read(if ecm { 0x39FF } else { 0x3FFF }), 0)
+            // A bad line that starts in this cycle (DMA delay out of idle state): the
+            // idle fetch reads $38FF instead of $3FFF on the 6569 (vsp-tester, real
+            // hardware; VICE bug 1855 – the 8565 reads $3807).
+            let a = if self.bad_line { 0x38FF } else { 0x3FFF };
+            (mem.read(if ecm { a & 0x39FF } else { a }), 0)
         };
         self.gfetch = GData::new(data, c);
         data
