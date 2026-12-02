@@ -172,9 +172,9 @@ pub enum PotDevice {
     /// Two paddles: POTX = paddle A, POTY = paddle B; fire buttons on joystick Left (A)
     /// and Right (B).
     Paddles { pos: [u8; 2], fire: [bool; 2] },
-    /// Commodore 1351 in proportional mode: POTX/POTY carry the position modulo 64 in
-    /// bits 1-6 (bit 0 is noise on the real mouse – 0 here, bit 7 unused); left button =
-    /// fire, right button = Up.
+    /// Commodore 1351 in proportional mode: POTX/POTY = 64 + 2 × (position mod 64), i.e.
+    /// 64-190 (KC's 1351 on the U64 reads 64-191: bit 0 jitters by one count, mostly
+    /// set – 0 here, deterministic); left button = fire, right button = Up.
     Mouse1351 {
         x: u16,
         y: u16,
@@ -231,9 +231,10 @@ impl PotDevice {
         match *self {
             PotDevice::None => [None, None],
             PotDevice::Paddles { pos, .. } => [Some(pos[0]), Some(pos[1])],
-            PotDevice::Mouse1351 { x, y, .. } => {
-                [Some(((x & 63) as u8) << 1), Some(((y & 63) as u8) << 1)]
-            }
+            PotDevice::Mouse1351 { x, y, .. } => [
+                Some(64 + (((x & 63) as u8) << 1)),
+                Some(64 + (((y & 63) as u8) << 1)),
+            ],
             PotDevice::Koala { x, y, .. } => [Some(x), Some(y)],
         }
     }
@@ -252,13 +253,16 @@ impl PotDevice {
 
 /// Combined POT count of the control ports selected by CIA1 PA6 (port 1) and PA7 (port
 /// 2) through the 4066 switches: the selected lines are in parallel, so their
-/// resistances (∝ counts) combine like parallel resistors; open lines read 255.
+/// resistances (∝ counts) combine like parallel resistors; open lines read 255. A
+/// device at 255 counts as open: the count saturates, the real resistance is far above
+/// it (U64: paddle at 255 ∥ 1351 at 146 reads 146).
 pub fn pot_mux(pa: u8, lines: [[Option<u8>; 2]; 2], axis: usize) -> u8 {
     let mut g = 0.0f64;
     let mut any = false;
     for (port, sel) in [(0, 0x40), (1, 0x80)] {
         if pa & sel != 0
             && let Some(c) = lines[port][axis]
+            && c != 255
         {
             any = true;
             if c == 0 {
