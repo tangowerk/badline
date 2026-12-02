@@ -65,7 +65,10 @@ impl DriveMode {
 pub struct VideoConfig {
     /// visible (384×272), full (504×312) or window (320×200).
     pub crop: String,
-    pub blend: bool,
+    /// Anti-Micro-Stuttering: blend 50 Hz frames to the display rate (config key
+    /// `anti_stutter`; the old key `blend` is still read).
+    #[serde(alias = "blend")]
+    pub anti_stutter: bool,
     pub integer_scale: bool,
     pub status_line: bool,
 }
@@ -74,7 +77,7 @@ impl Default for VideoConfig {
     fn default() -> Self {
         VideoConfig {
             crop: "visible".into(),
-            blend: true,
+            anti_stutter: true,
             integer_scale: false,
             status_line: true,
         }
@@ -288,7 +291,7 @@ mod tests {
             "future_option = 3\n[video]\nblend = false\n[input]\nkeyboard = \"positional\"\n",
         )
         .unwrap();
-        assert!(!c.video.blend);
+        assert!(!c.video.anti_stutter);
         assert_eq!(c.video.crop, "visible");
         assert_eq!(c.input.keyboard, KeyboardMode::Positional);
         assert_eq!(c.drives, DrivesConfig::default());

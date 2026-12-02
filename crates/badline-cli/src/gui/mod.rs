@@ -46,7 +46,7 @@ pub struct Options {
     pub file: Option<PathBuf>,
     pub roms: Option<PathBuf>,
     pub crop: Option<String>,
-    pub no_blend: bool,
+    pub no_anti_stutter: bool,
     pub integer_scale: bool,
 }
 
@@ -62,8 +62,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         Crop::by_name(c)?;
         cfg.video.crop = c.clone();
     }
-    if opts.no_blend {
-        cfg.video.blend = false;
+    if opts.no_anti_stutter {
+        cfg.video.anti_stutter = false;
     }
     if opts.integer_scale {
         cfg.video.integer_scale = true;
@@ -118,14 +118,14 @@ pub fn run(opts: Options) -> Result<(), String> {
 #[derive(Default)]
 struct Overrides {
     crop: Option<String>,
-    blend: Option<bool>,
+    anti_stutter: Option<bool>,
     integer: Option<bool>,
 }
 
 fn session_overrides(o: &Options) -> Overrides {
     Overrides {
         crop: o.crop.clone(),
-        blend: o.no_blend.then_some(false),
+        anti_stutter: o.no_anti_stutter.then_some(false),
         integer: o.integer_scale.then_some(true),
     }
 }
@@ -232,8 +232,8 @@ impl App {
         if self.session.crop.as_ref() == Some(&c.video.crop) {
             c.video.crop = self.file_cfg.video.crop.clone();
         }
-        if self.session.blend == Some(c.video.blend) {
-            c.video.blend = self.file_cfg.video.blend;
+        if self.session.anti_stutter == Some(c.video.anti_stutter) {
+            c.video.anti_stutter = self.file_cfg.video.anti_stutter;
         }
         if self.session.integer == Some(c.video.integer_scale) {
             c.video.integer_scale = self.file_cfg.video.integer_scale;
@@ -502,7 +502,7 @@ impl App {
             self.shared.frames.lock().unwrap().iter().cloned().collect();
         let pick = if frames.is_empty() {
             None
-        } else if self.cfg.video.blend && !warp {
+        } else if self.cfg.video.anti_stutter && !warp {
             let times: Vec<Duration> = frames.iter().map(|f| f.at).collect();
             let t = self.shared.epoch.elapsed().saturating_sub(BLEND_DELAY);
             Some(pacing::blend_pair(&times, t).unwrap_or((0, 0, 0.0)))

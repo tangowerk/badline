@@ -1050,8 +1050,8 @@ impl Ui {
         });
         changed |= ui
             .checkbox(
-                &mut cfg.video.blend,
-                "Blend 50 Hz frames to the display rate",
+                &mut cfg.video.anti_stutter,
+                "Anti-Micro-Stuttering (blend 50 Hz frames to the display rate)",
             )
             .changed();
         changed |= ui
@@ -1140,10 +1140,10 @@ impl Ui {
                     ui.end_row();
                     kv(
                         ui,
-                        "Blending",
+                        "Anti-Micro-Stuttering",
                         if v.warp {
                             "warp"
-                        } else if cfg.video.blend {
+                        } else if cfg.video.anti_stutter {
                             "on"
                         } else {
                             "off"

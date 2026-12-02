@@ -43,9 +43,10 @@ struct GuiArgs {
     /// default from the config (visible).
     #[arg(long)]
     crop: Option<String>,
-    /// Show each frame as is instead of blending 50 Hz frames to the display rate.
-    #[arg(long)]
-    no_blend: bool,
+    /// Switch Anti-Micro-Stuttering off: show each frame as is instead of blending
+    /// 50 Hz frames to the display rate.
+    #[arg(long, alias = "no-blend")]
+    no_anti_stutter: bool,
     /// Scale by whole numbers only.
     #[arg(long)]
     integer_scale: bool,
@@ -339,7 +340,7 @@ fn gui(file: Option<PathBuf>, args: GuiArgs) -> Result<(), String> {
         file,
         roms: args.roms,
         crop: args.crop,
-        no_blend: args.no_blend,
+        no_anti_stutter: args.no_anti_stutter,
         integer_scale: args.integer_scale,
     })
 }
