@@ -4,6 +4,7 @@
 
 pub mod cart;
 pub mod cia;
+pub mod datasette;
 pub mod flash;
 pub mod input;
 pub mod kernal;
@@ -76,6 +77,10 @@ pub struct C64Bus {
     /// CIA1 PA6/PA7 as last applied to the POT mux (`update_pots`).
     pot_mux: u8,
     map: Map,
+    /// Datasette on the cassette port and the next cycle it needs service
+    /// (`u64::MAX` while nothing moves).
+    pub tape: Box<datasette::Datasette>,
+    tape_next: u64,
 }
 
 /// IEC sync offsets (common time base, see [`drive`]): a CIA2 port read samples the
@@ -134,9 +139,30 @@ impl C64Bus {
             now: 0,
             pot_mux: 3,
             map: pla::decode(Lines::from_mode(31)),
+            tape: Box::default(),
+            tape_next: u64::MAX,
         };
         bus.update_map();
         bus
+    }
+
+    /// Recompute the datasette's next event and sense line after a change.
+    pub(crate) fn tape_sync(&mut self) {
+        self.tape_next = self.tape.next_event();
+        self.port.cassette_sense = self.tape.sense();
+    }
+
+    /// Datasette event due in cycle `now` (before the CPU access): read pulses go
+    /// to CIA1 FLAG.
+    #[cold]
+    #[inline(never)]
+    fn tape_service(&mut self) {
+        let now = self.now;
+        if self.tape.service(now) > 0 {
+            self.cia1.sync(now);
+            self.cia1.flag();
+        }
+        self.tape_sync();
     }
 
     pub fn lines(&self) -> Lines {
@@ -581,6 +607,8 @@ impl C64Bus {
                     self.port.write_data(value, self.now);
                 }
                 self.update_map();
+                self.tape.port_pins(self.port.pins(), self.now);
+                self.tape_sync();
                 // The CPU does not drive the external data bus for its own port, so the
                 // RAM below sees whatever floats there (verify).
                 self.ram[addr as usize] = self.phi1_data;
@@ -720,6 +748,9 @@ impl C64 {
         self.cpu.reset();
         self.bus.port = CpuPort::new();
         self.bus.update_map();
+        let now = self.cpu.cycles;
+        self.bus.tape.port_pins(self.bus.port.pins(), now);
+        self.bus.tape_sync();
         // The VIC-II has no reset input: it keeps running and keeps its registers.
         self.bus.cia1 = Cia::new(self.bus.cia1.model);
         self.bus.cia2 = Cia::new(self.bus.cia2.model);
@@ -728,6 +759,62 @@ impl C64 {
         // The reset line is on the IEC bus too.
         self.sync_drives();
         self.bus.iec.reset();
+    }
+
+    /// Insert a tape into the datasette (at its start; `None` ejects).
+    pub fn insert_tape(&mut self, tap: Option<&crate::media::tap::Tap>) {
+        let now = self.cpu.cycles;
+        match tap {
+            Some(t) => self.bus.tape.insert(t, now),
+            None => self.bus.tape.eject(now),
+        }
+        self.bus.tape_sync();
+    }
+
+    /// Press a datasette key (PLAY, RECORD, F.FWD, REW, STOP).
+    pub fn tape_press(&mut self, b: datasette::Button) {
+        let now = self.cpu.cycles;
+        self.bus.tape.press(b, now);
+        self.bus.tape_sync();
+    }
+
+    /// Wind the tape back to its start at once (host shortcut).
+    pub fn tape_rewind_to_start(&mut self) {
+        let now = self.cpu.cycles;
+        self.bus.tape.rewind_to_start(now);
+        self.bus.tape_sync();
+    }
+
+    /// Unplug the datasette (with its tape and state) to move it to another machine.
+    pub fn take_tape(&mut self) -> Box<datasette::Datasette> {
+        let d = std::mem::take(&mut self.bus.tape);
+        self.bus.tape_sync();
+        d
+    }
+
+    /// Plug a datasette from [`C64::take_tape`] into this machine.
+    pub fn put_tape(&mut self, mut d: Box<datasette::Datasette>) {
+        let now = self.cpu.cycles;
+        d.rebase(now);
+        d.port_pins(self.bus.port.pins(), now);
+        self.bus.tape = d;
+        self.bus.tape_sync();
+    }
+
+    /// Mechanical parameters of the datasette (motor ramps, wow & flutter).
+    pub fn set_tape_config(&mut self, cfg: datasette::TapeConfig) {
+        self.bus.tape.cfg = cfg;
+    }
+
+    /// The tape contents including everything recorded so far (`None` = no tape).
+    pub fn tape_image(&mut self) -> Option<crate::media::tap::Tap> {
+        if !self.bus.tape.inserted() {
+            return None;
+        }
+        let now = self.cpu.cycles;
+        let t = self.bus.tape.to_tap(now);
+        self.bus.tape_sync();
+        Some(t)
     }
 
     /// Attach a 1541 with the given DOS ROM as `device` (8 or 9), or remove it (`None`).
@@ -822,6 +909,9 @@ impl C64 {
         }
         self.bus.now = self.cpu.cycles;
         self.bus.vic_phi1();
+        if self.bus.now >= self.bus.tape_next {
+            self.bus.tape_service();
+        }
         self.cpu.rdy = !self.bus.vic.ba_low;
         self.cpu.irq = self.bus.vic.irq() || self.bus.cia1.irq;
         self.cpu.nmi = self.bus.cia2.irq || self.bus.input.restore;

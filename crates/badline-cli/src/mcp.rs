@@ -173,8 +173,8 @@ impl State {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "badline M7b: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
-                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581/8580 digital part + 6581 filter (8580 filter bypassed) – tools audio, sid_state; true-drive 1541 with D64/G64/SCP read+write, motor/head inertia, seeded RPM wobble and read noise – tool disk, load_file .d64) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                    "instructions": "badline M8: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
+                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581/8580 digital part + 6581 filter (8580 filter bypassed) – tools audio, sid_state; true-drive 1541 with D64/G64/SCP read+write, motor/head inertia, seeded RPM wobble and read noise – tool disk, load_file .d64; cartridges – load_file .crt, tool cart; datasette with TAP playback/recording – load_file .tap, tool tape) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
                 C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick/lightpen for direct input; load_file(tune.sid, song) -> audio(seconds, path) records the SID as WAV. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
@@ -611,6 +611,26 @@ impl State {
                     ));
                 }
                 let lower = path.to_ascii_lowercase();
+                if lower.ends_with(".tap") {
+                    let m = self.m.c64()?;
+                    let data = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+                    let tap = badline_core::media::tap::Tap::parse(&data)?;
+                    m.insert_tape(Some(&tap));
+                    let mut out = format!(
+                        "tape inserted: TAP v{}, {} pulses, {:.0} s\n",
+                        tap.version,
+                        tap.pulses.len(),
+                        tap.cycles() as f64 / tap.clock_hz() as f64
+                    );
+                    if flag("run") {
+                        m.autoload_tape(MAX_RUN_CYCLES)?;
+                        out.push_str(
+                            "typed LOAD, pressed PLAY; the loader runs (use `run`, `screenshot`)\n",
+                        );
+                    }
+                    out.push_str(&tape_state(m));
+                    return Ok(out);
+                }
                 if lower.ends_with(".crt") {
                     let m = self.m.c64()?;
                     let cart = util::load_cartridge(std::path::Path::new(&path))?;
@@ -718,6 +738,67 @@ impl State {
                     ),
                     None => "no cartridge\n".into(),
                 });
+                return Ok(out);
+            }
+            "tape" => {
+                use badline_core::c64::datasette::{Button, TapeConfig};
+                let m = self.m.c64()?;
+                let mut out = String::new();
+                if flag("eject") {
+                    m.insert_tape(None);
+                    out.push_str("tape ejected\n");
+                }
+                if flag("blank") {
+                    m.insert_tape(Some(&badline_core::media::tap::Tap::blank()));
+                    out.push_str("blank tape inserted\n");
+                }
+                if let Some(v) = a.get("ideal").and_then(Value::as_bool) {
+                    m.set_tape_config(if v {
+                        TapeConfig::ideal()
+                    } else {
+                        TapeConfig::default()
+                    });
+                }
+                if flag("rewind_start") {
+                    m.tape_rewind_to_start();
+                }
+                if let Some(b) = a.get("press").and_then(Value::as_str) {
+                    let b = match b {
+                        "play" => Button::Play,
+                        "record" => Button::Record,
+                        "stop" => Button::Stop,
+                        "ffwd" => Button::FastForward,
+                        "rewind" => Button::Rewind,
+                        o => {
+                            return Err(format!(
+                                "unknown key {o} (play, record, stop, ffwd, rewind)"
+                            ));
+                        }
+                    };
+                    if b != Button::Stop && !m.bus.tape.inserted() {
+                        return Err("no tape inserted (load_file .tap or blank=true)".into());
+                    }
+                    m.tape_press(b);
+                }
+                if let Some(path) = a.get("save").and_then(Value::as_str) {
+                    let path = std::path::Path::new(path);
+                    if path.exists() && !flag("overwrite") {
+                        return Err(format!(
+                            "{} exists – pick a new file or pass overwrite=true",
+                            path.display()
+                        ));
+                    }
+                    let tap = m.tape_image().ok_or("no tape inserted")?;
+                    std::fs::write(path, tap.to_bytes())
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    m.bus.tape.modified = false;
+                    out.push_str(&format!(
+                        "saved {} ({} pulses)\n",
+                        path.display(),
+                        tap.pulses.len()
+                    ));
+                }
+                out.push_str(&tape_state(m));
                 return Ok(out);
             }
             "keys" => {
@@ -1303,16 +1384,44 @@ fn str_arg(a: &Value, k: &str) -> Result<String, String> {
         .ok_or_else(|| format!("missing argument: {k}"))
 }
 
+/// One-line datasette state.
+fn tape_state(m: &C64) -> String {
+    let t = &m.bus.tape;
+    if !t.inserted() {
+        return "datasette: no tape\n".into();
+    }
+    format!(
+        "datasette: key {}, motor line {}, motor {}, position {:.1}/{:.1} s, counter {:03}{}\n",
+        t.button().name(),
+        if t.motor_line() { "on" } else { "off" },
+        if t.motor_running() {
+            "turning"
+        } else {
+            "stopped"
+        },
+        t.seconds(),
+        t.length_seconds(),
+        t.counter(),
+        if t.modified {
+            ", recorded (unsaved)"
+        } else {
+            ""
+        }
+    )
+}
+
 fn tool_list() -> Value {
     let addr =
         json!({"type": ["string", "integer"], "description": "Address: $C000, 0xC000 or decimal"});
     json!([
         {"name":"machine_reset","description":"Reset or switch the machine (breakpoints are kept). machine: 'c64' (default if ROMs present) or 'bare'. C64: reset button (RAM kept), power_on=true for a cold start, boot=true runs to READY. and returns the screen. Bare: CPU registers cleared, PC=$0000; clear_memory; hardware_reset runs the 7-cycle reset sequence via $FFFC.",
          "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"sid":{"type":"string","enum":["6581","8580"],"description":"SID chip revision: 6581 (default at power-on) or 8580"},"board":{"type":"string","enum":["auto","250407","250469","off"],"description":"Board audio output stage: auto (default; 6581 → 250407, 8580 → 250469) or off (chip output, AC coupled only)"},"digiboost":{"type":"boolean","description":"8580 digi boost (mixer DC hardware mod: $D418 sample playback audible); default off"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
-        {"name":"load_file","description":"Load a binary, .prg, .t64, .crt, .sid, .d64, .g64, .scp or .p64 from the local filesystem. A .crt cartridge is plugged in and the machine reset (it stays in across machine_reset power_on; tool cart shows/ejects it). A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
+        {"name":"load_file","description":"Load a binary, .prg, .t64, .tap, .crt, .sid, .d64, .g64, .scp or .p64 from the local filesystem. A .tap goes into the datasette at its start; run=true types LOAD, presses PLAY and returns once the load runs (turbo loaders included; plain KERNAL tapes get RUN typed) – tool tape for keys/state. A .crt cartridge is plugged in and the machine reset (it stays in across machine_reset power_on; tool cart shows/ejects it). A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"entry":{"type":"integer"},"device":{"type":"integer","enum":[8,9]}},"required":["path"]}},
         {"name":"cart","description":"C64 expansion-port cartridge: shows the plugged cartridge (type, banks, current bank, GAME/EXROM lines, unsaved flash changes); save=path writes EasyFlash/Retro Replay flash contents as a CRT (overwrite=true to replace an existing file, e.g. the loaded image); eject=true pulls it out and resets. Plug one in with load_file(.crt).",
          "inputSchema":{"type":"object","properties":{"eject":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"}}}},
+        {"name":"tape","description":"C64 datasette (C2N): press = play | record | stop | ffwd | rewind (keys are interlocked, stop releases); blank=true inserts an empty tape (for SAVE with record), eject=true removes the tape, rewind_start=true winds back to the start at once; save=path writes the tape incl. recordings as TAP v1 (overwrite=true for an existing file); ideal=true/false switches the motor ramps and wow & flutter off/on (default on). Always returns key, motor, position/length and counter. Insert an image with load_file(.tap).",
+         "inputSchema":{"type":"object","properties":{"press":{"type":"string","enum":["play","record","stop","ffwd","rewind"]},"blank":{"type":"boolean"},"eject":{"type":"boolean"},"rewind_start":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"},"ideal":{"type":"boolean"}}}},
         {"name":"audio","description":"C64: run `seconds` (default 5) and record the SID output as a mono 16-bit WAV at `rate` Hz (default 48000) to `path` (default /tmp/badline-audio.wav); returns peak/RMS level.",
          "inputSchema":{"type":"object","properties":{"seconds":{"type":"number"},"rate":{"type":"integer"},"path":{"type":"string"}}}},
         {"name":"sid_state","description":"C64: SID registers and internals per voice (accumulator, noise LFSR, waveform output, envelope value/state) plus filter registers.",

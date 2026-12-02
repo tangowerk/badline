@@ -47,6 +47,11 @@ const INTERACTIVE_FILES: &[&str] = &[
     "drive/writeprotect/writer.prg",
     "drive/writeprotect/writer.d64",
     "drive/interrupts/watchdog.prg",
+    // Tape recording (not in the test list; `badline-core/tests/tape.rs`).
+    "tape/tap204060/tap204060.prg",
+    "tape/tap204060/tap204060inv.prg",
+    "tape/tap204060/tap204060once.prg",
+    "tape/tap204060/tap204060invonce.prg",
 ];
 
 fn root() -> PathBuf {

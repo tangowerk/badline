@@ -121,6 +121,22 @@ pub struct Status {
     pub cart_path: Option<PathBuf>,
     /// Last opened T64 archive and its entry names (pick another entry from it).
     pub t64: Option<(PathBuf, Vec<String>)>,
+    /// Datasette (`None` = no tape).
+    pub tape: Option<TapeStatus>,
+}
+
+/// Snapshot of the datasette.
+#[derive(Clone, Debug, Default)]
+pub struct TapeStatus {
+    /// File the tape came from or will be saved to.
+    pub path: Option<PathBuf>,
+    pub button: badline_core::c64::datasette::Button,
+    pub motor: bool,
+    pub seconds: f64,
+    pub length: f64,
+    pub counter: u32,
+    /// Recorded since insert or the last save.
+    pub modified: bool,
 }
 
 /// State shared between the emulation and render threads.
@@ -178,6 +194,17 @@ pub enum Cmd {
     DiscardCart,
     /// Autostart entry `n` of a T64 archive.
     OpenT64(PathBuf, usize),
+    /// Put a TAP image into the datasette (no reset).
+    InsertTape(PathBuf),
+    /// Insert an empty tape that will be saved as this file.
+    BlankTape(PathBuf),
+    EjectTape,
+    /// Press a datasette key.
+    TapeKey(badline_core::c64::datasette::Button),
+    /// Wind the tape back to its start at once.
+    TapeRewindStart,
+    /// Write the tape (with recordings) to its file as TAP v1.
+    SaveTape,
     /// Write the drive's disk back to its file (D64 only if clean, else G64 beside it).
     Save(u8),
     /// Forget the drive's changes (no prompt any more).
@@ -250,6 +277,8 @@ pub struct Emu {
     media: [Option<PathBuf>; 2],
     /// CRT file of the plugged cartridge.
     cart_path: Option<PathBuf>,
+    /// TAP file of the tape in the datasette.
+    tape_path: Option<PathBuf>,
     /// LED-on drive cycles and drive cycles at the last status snapshot.
     led_mark: [(u64, u64); 2],
     listings: [Option<Listing>; 2],
@@ -292,6 +321,7 @@ impl Emu {
             joy: [0; 2],
             media: [None, None],
             cart_path: None,
+            tape_path: None,
             led_mark: [(0, 0); 2],
             listings: [None, None],
             status_t: Instant::now(),
@@ -452,6 +482,18 @@ impl Emu {
             cart_modified: self.c64.bus.cart.as_ref().is_some_and(|c| c.dirty()),
             cart_path: self.cart_path.clone(),
             t64: self.t64.clone(),
+            tape: self.c64.bus.tape.inserted().then(|| {
+                let t = &self.c64.bus.tape;
+                TapeStatus {
+                    path: self.tape_path.clone(),
+                    button: t.button(),
+                    motor: t.motor_running(),
+                    seconds: t.seconds(),
+                    length: t.length_seconds(),
+                    counter: t.counter(),
+                    modified: t.modified,
+                }
+            }),
             ..Status::default()
         };
         for i in 0..2 {
@@ -555,6 +597,34 @@ impl Emu {
             Cmd::OpenT64(path, n) => self
                 .open_t64(&path, n)
                 .map_err(|e| format!("{}: {e}", path.display())),
+            Cmd::InsertTape(path) => std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|d| badline_core::media::tap::Tap::parse(&d))
+                .map(|tap| {
+                    self.c64.insert_tape(Some(&tap));
+                    self.tape_path = Some(path.clone());
+                })
+                .map_err(|e| format!("{}: {e}", path.display())),
+            Cmd::BlankTape(path) => {
+                self.c64
+                    .insert_tape(Some(&badline_core::media::tap::Tap::blank()));
+                self.tape_path = Some(path);
+                Ok(())
+            }
+            Cmd::EjectTape => {
+                self.c64.insert_tape(None);
+                self.tape_path = None;
+                Ok(())
+            }
+            Cmd::TapeKey(b) => {
+                self.c64.tape_press(b);
+                Ok(())
+            }
+            Cmd::TapeRewindStart => {
+                self.c64.tape_rewind_to_start();
+                Ok(())
+            }
+            Cmd::SaveTape => self.save_tape(),
             Cmd::Save(dev) => self.save(dev),
             Cmd::Discard(dev) => {
                 self.discard(dev);
@@ -665,7 +735,10 @@ impl Emu {
         let media = [self.take_media(8), self.take_media(9)];
         // The cartridge stays plugged in (with its state, e.g. flash contents).
         let cart = self.c64.bus.cart.take();
+        // So does the datasette with its tape and keys.
+        let tape = self.c64.take_tape();
         self.c64 = C64::new(self.setup.roms.clone());
+        self.c64.put_tape(tape);
         if let Some(mut c) = cart {
             c.reset(0);
             self.c64.bus.set_cartridge(Some(*c));
@@ -920,6 +993,7 @@ impl Emu {
             load_cmd: Some(cmd),
             typing,
             deadline: self.c64.cpu.cycles + LOAD_MAX_CYCLES,
+            tape: TapeStage::None,
         });
         self.c64.bus.input.release_all();
         self.c64.bus.input.restore = false;
@@ -970,6 +1044,11 @@ impl Emu {
                 }
             }
             "sid" => AutoFile::Sid(badline_core::c64::psid::SidTune::parse(&data)?),
+            "tap" => {
+                let tap = badline_core::media::tap::Tap::parse(&data)?;
+                self.tape_path = Some(path.to_path_buf());
+                AutoFile::Tape(tap)
+            }
             e => return Err(format!("unknown file type .{e}")),
         };
         if matches!(file, AutoFile::Disk(_) | AutoFile::Storage(_)) {
@@ -982,6 +1061,7 @@ impl Emu {
             load_cmd: None,
             typing: Vec::new(),
             deadline: AUTOSTART_MAX_CYCLES,
+            tape: TapeStage::None,
         });
         self.power_cycle();
         self.c64.bus.input.release_all();
@@ -1008,11 +1088,23 @@ impl Emu {
             load_cmd: None,
             typing: Vec::new(),
             deadline: AUTOSTART_MAX_CYCLES,
+            tape: TapeStage::None,
         });
         self.power_cycle();
         self.c64.bus.input.release_all();
         self.c64.bus.input.restore = false;
         self.update_warp();
+        Ok(())
+    }
+
+    /// Write the tape to its file (TAP v1).
+    fn save_tape(&mut self) -> Result<(), String> {
+        let path = self.tape_path.clone().ok_or("tape has no file")?;
+        let tap = self.c64.tape_image().ok_or("no tape")?;
+        std::fs::write(&path, tap.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.c64.bus.tape.modified = false;
+        self.shared
+            .notice(format!("tape saved: {}", path.display()));
         Ok(())
     }
 
@@ -1031,6 +1123,51 @@ impl Emu {
         let result: Result<bool, String> = (|| {
             if m.cpu.cycles > a.deadline {
                 return Err("autostart timed out".into());
+            }
+            // Tape: PLAY at the KERNAL prompt, then warp until the program runs (turbo
+            // loaders never show READY.): the motor stands for 1 s at the end of the
+            // tape, or for 20 s with the CPU in RAM (a multi-load game waiting at its
+            // title; the KERNAL's FOUND wait alone stops the motor for ~13 s).
+            match a.tape {
+                TapeStage::WaitPrompt => {
+                    if m.screen_contains("PRESS PLAY ON TAPE") {
+                        m.tape_press(badline_core::c64::datasette::Button::Play);
+                        a.tape = TapeStage::Loading(None);
+                    }
+                    return Ok(false);
+                }
+                TapeStage::Loading(since) => {
+                    if m.bus.tape.motor_running() {
+                        a.tape = TapeStage::Loading(None);
+                        return Ok(false);
+                    }
+                    let t0 = since.unwrap_or(m.cpu.cycles);
+                    a.tape = TapeStage::Loading(Some(t0));
+                    let off = (m.cpu.cycles - t0) as f64 / PAL_CPU_HZ;
+                    // A plain KERNAL tape ends at READY. below the LOAD line: RUN.
+                    if basic_idle(m) && m.bus.ram[0xC6] == 0 && off > 0.5 {
+                        let screen = m.screen_text();
+                        if let Some(i) = screen.iter().rposition(|l| l.trim_end() == "LOAD") {
+                            let after = &screen[i + 1..];
+                            if after.iter().any(|l| l.starts_with("READY.")) {
+                                if let Some(err) = after.iter().find(|l| l.starts_with('?')) {
+                                    return Err(err.trim().to_string());
+                                }
+                                a.load_cmd = None;
+                                a.typing = ascii_to_petscii("RUN\r");
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    let pc = m.cpu.pc;
+                    let in_ram = pc < 0xA000 || (0xC000..0xD000).contains(&pc);
+                    if (m.bus.tape.at_end() && off > 1.0) || (in_ram && off > 20.0) {
+                        a.load_cmd = None;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                TapeStage::None => {}
             }
             // Only look at the screen once BASIC idles (keyboard buffer empty).
             if m.bus.ram[0xC6] != 0 || !m.screen_contains("READY.") {
@@ -1085,6 +1222,12 @@ impl Emu {
                 Some(AutoFile::Sid(tune)) => {
                     m.start_sid_tune(&tune, 0)?;
                     Ok(true)
+                }
+                Some(AutoFile::Tape(tap)) => {
+                    m.insert_tape(Some(&tap));
+                    a.typing = ascii_to_petscii("LOAD\r");
+                    a.tape = TapeStage::WaitPrompt;
+                    Ok(false)
                 }
                 None => Ok(true),
             }
@@ -1180,6 +1323,17 @@ enum AutoFile {
     Disk(Disk),
     Storage(Storage),
     Sid(badline_core::c64::psid::SidTune),
+    Tape(badline_core::media::tap::Tap),
+}
+
+/// Tape autostart progress.
+#[derive(Clone, Copy, PartialEq)]
+enum TapeStage {
+    None,
+    /// `LOAD` typed, waiting for PRESS PLAY ON TAPE.
+    WaitPrompt,
+    /// PLAY pressed; cycle since which the motor stands.
+    Loading(Option<u64>),
 }
 
 struct Autostart {
@@ -1190,6 +1344,7 @@ struct Autostart {
     typing: Vec<u8>,
     /// Give up at this cycle count.
     deadline: u64,
+    tape: TapeStage,
 }
 
 fn latency_samples(rate: u32) -> usize {
