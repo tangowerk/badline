@@ -46,9 +46,9 @@ badline game.d64           # autostart a disk (.d64/.g64/.scp/.p64/.nib/.nbz), a
 ```
 
 Files can also be dropped onto the window. The picture is scaled sharply at the PAL
-pixel aspect, and 50 Hz frames are blended to the display rate (`--no-blend`,
-`--integer-scale`, `--crop visible|full|window`). Audio drives the pacing, so there
-is no stutter and no crackling.
+pixel aspect, and Anti-Micro-Stuttering blends the 50 Hz frames to the display rate
+(`--no-anti-stutter`, `--integer-scale`, `--crop visible|full|window`). Audio drives
+the pacing, so there is no stutter and no crackling.
 
 | Key | Action |
 |---|---|
