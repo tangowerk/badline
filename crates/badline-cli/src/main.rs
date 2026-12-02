@@ -28,7 +28,7 @@ struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
     /// Without a subcommand: open the emulator window and autostart this file
-    /// (.prg, .d64/.g64/.scp/.p64, .sid).
+    /// (.prg, .d64/.g64/.scp/.p64/.nib/.nbz, .sid).
     file: Option<PathBuf>,
     #[command(flatten)]
     gui: GuiArgs,
@@ -122,7 +122,7 @@ enum Cmd {
         /// Sample rate for --wav.
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
-        /// Disk image (.d64/.g64/.scp/.p64) to insert; attaches a true-drive 1541. A
+        /// Disk image (.d64/.g64/.scp/.p64/.nib/.nbz) to insert; attaches a true-drive 1541. A
         /// directory attaches a virtual drive on it (PRG/SEQ/USR files, writes go back).
         #[arg(long)]
         disk: Option<PathBuf>,
@@ -147,7 +147,7 @@ enum Cmd {
         write_protect: bool,
         /// After the run, save the disk (with everything written to it) to this new
         /// file; .d64 if every sector decodes cleanly, .g64 always works, .scp/.p64 keep
-        /// the exact flux.
+        /// the exact flux, .nib/.nbz store raw track reads.
         #[arg(long)]
         save_disk: Option<PathBuf>,
         /// After the run, save the cartridge (EasyFlash / Retro Replay flash contents)

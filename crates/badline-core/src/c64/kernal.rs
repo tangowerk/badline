@@ -147,7 +147,8 @@ impl C64 {
     }
 
     /// Type `LOAD"*",<device>,1`, wait for the load to finish (a `READY.` below the
-    /// LOAD line) and type `RUN`. Returns the KERNAL status line on failure.
+    /// LOAD line) and type `RUN`, or return once a self-starting boot file has taken
+    /// over (CPU in RAM for a second). Returns the KERNAL status line on failure.
     pub fn autoload(&mut self, device: u8, max_cycles: u64) -> Result<(), String> {
         self.autoload_file(device, "*", max_cycles)
     }
@@ -159,6 +160,7 @@ impl C64 {
             return Err("keyboard buffer not consumed (LOAD)".into());
         }
         let start = self.cpu.cycles;
+        let mut in_ram = 0;
         loop {
             let screen = self.screen_text();
             if let Some(i) = screen.iter().rposition(|l| l.starts_with(&cmd)) {
@@ -169,6 +171,18 @@ impl C64 {
                     }
                     break;
                 }
+            }
+            // A boot file that starts itself during the load (loaded over the stack
+            // or a vector) and runs its own loader never returns to READY: once the
+            // CPU has run from RAM for a second, the program has taken over.
+            let pc = self.cpu.pc;
+            if pc < 0xA000 || (0xC000..0xD000).contains(&pc) {
+                in_ram += 1;
+                if in_ram >= 10 {
+                    return Ok(());
+                }
+            } else {
+                in_ram = 0;
             }
             if self.cpu.cycles - start > max_cycles {
                 return Err("load did not finish".into());
