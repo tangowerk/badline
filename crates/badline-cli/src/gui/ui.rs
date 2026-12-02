@@ -122,6 +122,8 @@ enum Pending {
 #[derive(Debug)]
 struct Prompt {
     devs: Vec<(u8, Option<PathBuf>)>,
+    /// The cartridge's flash changed: its file (if any).
+    cart: Option<Option<PathBuf>>,
     then: Pending,
 }
 
@@ -178,18 +180,24 @@ impl Ui {
         self.prompt.is_some()
     }
 
-    /// Send `cmd`, or first ask about unsaved disks in `devs`.
-    fn guarded(&mut self, st: &Status, devs: &[u8], then: Pending) {
+    /// Send `cmd`, or first ask about unsaved disks in `devs` (and the cartridge's
+    /// flash if `cart`).
+    fn guarded(&mut self, st: &Status, devs: &[u8], cart: bool, then: Pending) {
         let dirty: Vec<(u8, Option<PathBuf>)> = devs
             .iter()
             .filter(|&&d| st.drives[(d - 8) as usize].modified)
             .map(|&d| (d, st.drives[(d - 8) as usize].media.clone()))
             .collect();
-        if dirty.is_empty() {
+        let cart = (cart && st.cart_modified).then(|| st.cart_path.clone());
+        if dirty.is_empty() && cart.is_none() {
             self.release(then);
         } else {
             self.open = true;
-            self.prompt = Some(Prompt { devs: dirty, then });
+            self.prompt = Some(Prompt {
+                devs: dirty,
+                cart,
+                then,
+            });
         }
     }
 
@@ -206,13 +214,14 @@ impl Ui {
 
     /// Ask before quitting when disks have unsaved changes.
     pub fn request_quit(&mut self, st: &Status) {
-        self.guarded(st, &[8, 9], Pending::Quit);
+        self.guarded(st, &[8, 9], true, Pending::Quit);
     }
 
     /// Autostart `path` (asks first if it replaces a changed disk in #8).
     pub fn request_open(&mut self, st: &Status, path: PathBuf) {
         let devs: &[u8] = if has_ext(&path, &DISK_EXT) { &[8] } else { &[] };
-        self.guarded(st, devs, Pending::Emu(Cmd::Open(path)));
+        let cart = has_ext(&path, &["crt"]);
+        self.guarded(st, devs, cart, Pending::Emu(Cmd::Open(path)));
     }
 
     /// Draw everything for one frame; returns the actions taken.
@@ -254,26 +263,31 @@ impl Ui {
         let mut cancel = false;
         egui::Modal::new(egui::Id::unique("writeback")).show(ctx, |ui| {
             ui.set_max_width(460.0);
-            ui.label(px("Unsaved disk changes", 18.0));
+            ui.label(px("Unsaved changes", 18.0));
             ui.add_space(4.0);
-            for (dev, path) in &p.devs {
-                let name = path
-                    .as_deref()
+            let name = |path: &Option<PathBuf>| {
+                path.as_deref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "(no file)".into());
-                ui.label(format!("Drive {dev}: {name}"));
+                    .unwrap_or_else(|| "(no file)".into())
+            };
+            for (dev, path) in &p.devs {
+                ui.label(format!("Drive {dev}: {}", name(path)));
+            }
+            if let Some(path) = &p.cart {
+                ui.label(format!("Cartridge flash: {}", name(path)));
             }
             ui.label(
                 RichText::new(
-                    "Save writes the image back (a D64 that is no longer clean becomes a G64 \
-                     next to it).",
+                    "Save writes the files back (a D64 that is no longer clean becomes a G64 \
+                     next to it; the cartridge's flash goes into its CRT).",
                 )
                 .color(MUTED)
                 .small(),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let can_save = p.devs.iter().all(|(_, p)| p.is_some());
+                let can_save = p.devs.iter().all(|(_, p)| p.is_some())
+                    && p.cart.as_ref().is_none_or(|c| c.is_some());
                 if ui
                     .add_enabled(can_save, egui::Button::new(px("Save", 15.0)).fill(LBLUE))
                     .clicked()
@@ -299,6 +313,13 @@ impl Ui {
                     Cmd::Save(*dev)
                 } else {
                     Cmd::Discard(*dev)
+                });
+            }
+            if p.cart.is_some() {
+                self.emu(if save {
+                    Cmd::SaveCart
+                } else {
+                    Cmd::DiscardCart
                 });
             }
             self.release(p.then);
@@ -535,8 +556,14 @@ impl Ui {
             heading(ui, "Cartridge", kind);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(name).monospace());
+                if st.cart_modified {
+                    ui.label(RichText::new("flash modified").color(MUTED));
+                    if st.cart_path.is_some() && ui.button(px("Save", 14.0)).clicked() {
+                        self.emu(Cmd::SaveCart);
+                    }
+                }
                 if ui.button(px("Eject (power cycle)", 14.0)).clicked() {
-                    self.emu(Cmd::EjectCart);
+                    self.guarded(st, &[], true, Pending::Emu(Cmd::EjectCart));
                 }
             });
         }
@@ -564,7 +591,7 @@ impl Ui {
             });
             if let Some(i) = pick {
                 let p = path.clone();
-                self.guarded(st, &[8, 9], Pending::Emu(Cmd::OpenT64(p, i)));
+                self.guarded(st, &[8, 9], false, Pending::Emu(Cmd::OpenT64(p, i)));
             }
         }
     }
@@ -584,7 +611,7 @@ impl Ui {
         self.pick_for = None;
         self.page = Page::Drives;
         self.list_dev = dev;
-        self.guarded(st, &[dev], Pending::Emu(Cmd::Insert(dev, p)));
+        self.guarded(st, &[dev], false, Pending::Emu(Cmd::Insert(dev, p)));
     }
 
     fn drives_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
@@ -696,7 +723,7 @@ impl Ui {
                         if r.clicked() && d.mode != mode {
                             cfg.drives.set_mode(dev, mode);
                             self.actions.push(Action::Config);
-                            self.guarded(st, &[dev], Pending::Emu(Cmd::SetDrive(dev, mode)));
+                            self.guarded(st, &[dev], false, Pending::Emu(Cmd::SetDrive(dev, mode)));
                         }
                     }
                 });
@@ -763,7 +790,7 @@ impl Ui {
                         .add_enabled(d.has_disk, egui::Button::new(px("Eject", 14.0)))
                         .clicked()
                     {
-                        self.guarded(st, &[dev], Pending::Emu(Cmd::Eject(dev)));
+                        self.guarded(st, &[dev], false, Pending::Emu(Cmd::Eject(dev)));
                     }
                     let can_protect = d.has_disk && d.media.as_ref().is_none_or(|p| p.is_file());
                     if ui

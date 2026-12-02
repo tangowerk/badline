@@ -180,3 +180,93 @@ fn t64_entry_injected_and_run() {
     m.run_cycles(300_000);
     assert!(m.screen_text().iter().any(|l| l == "HI 42"));
 }
+
+#[test]
+fn easyflash_programs_flash_in_ultimax_and_saves_it() {
+    use badline_core::cpu::Bus;
+    let Some(roms) = load_roms() else { return };
+    let mut m = C64::new(roms);
+    let mut c = crt(32, true, false, vec![(0, 0xA000, vec![0xEA; 0x2000])]);
+    c.chips[0].kind = ChipKind::Flash;
+    plug(&mut m, &c);
+    let b = &mut m.bus;
+    // 16K mode: flash ignores writes (they go to RAM); bank 3.
+    b.write(0xDE00, 3);
+    b.write(0xDE02, 0x07);
+    for (a, v) in [
+        (0x8555, 0xAA),
+        (0x82AA, 0x55),
+        (0x8555, 0xA0),
+        (0x8123, 0x42),
+    ] {
+        b.write(a, v);
+    }
+    assert!(!b.cart.as_ref().unwrap().dirty());
+    assert_eq!(b.ram[0x8123], 0x42);
+    // Ultimax (EAPI's mode for programming): the byte lands in the ROML chip.
+    b.write(0xDE02, 0x05);
+    for (a, v) in [
+        (0x8555, 0xAA),
+        (0x82AA, 0x55),
+        (0x8555, 0xA0),
+        (0x8123, 0x5A),
+    ] {
+        b.write(a, v);
+    }
+    let cart = b.cart.as_ref().unwrap();
+    assert!(cart.dirty());
+    let out = cart.to_crt().unwrap();
+    let chip = out
+        .chips
+        .iter()
+        .find(|c| c.bank == 3 && c.load == 0x8000)
+        .expect("programmed bank saved");
+    assert_eq!(chip.data[0x123], 0x5A);
+    assert!(out.chips.iter().any(|c| c.bank == 0 && c.load == 0xA000));
+    // Round trip through the CRT bytes.
+    let back = Cartridge::from_crt(&Crt::parse(&out.to_bytes()).unwrap()).unwrap();
+    assert_eq!(
+        back.peek_roml(0x8123, 0),
+        Some(0xFF),
+        "bank 0 is selected after reset"
+    );
+    // $DF00 RAM.
+    b.write(0xDF10, 0x77);
+    assert_eq!(b.peek(0xDF10), 0x77);
+}
+
+#[test]
+fn retro_replay_ram_banks_and_io_window() {
+    use badline_core::cpu::Bus;
+    let Some(roms) = load_roms() else { return };
+    let mut m = C64::new(roms);
+    let chips = (0..8).map(|b| (b, 0x8000, rom8k(&MARK, b as u8))).collect();
+    plug(&mut m, &crt(36, false, true, chips));
+    let b = &mut m.bus;
+    // Ultimax + RAM, bank 2: RAM at $8000 and (bank 0 without AllowBank) at $DF00.
+    b.write(0xDE00, 0x23 | 0x10);
+    b.write(0x9F05, 0x99);
+    assert_eq!(b.peek(0x9F05), 0x99);
+    assert_ne!(b.peek(0xDF05), 0x99, "I/O window shows RAM bank 0");
+    // AllowBank (write once); bits 3/4/7 mirror the bank bits, so keep bank 2.
+    b.write(0xDE01, 0x02 | 0x10);
+    assert_eq!(b.peek(0xDF05), 0x99);
+    assert_eq!(
+        b.peek(0xDE00) & 0x1A,
+        0x12,
+        "status: bank bit 14 + AllowBank"
+    );
+    b.write(0xDE01, 0x10); // locked: AllowBank stays
+    assert_eq!(b.peek(0xDE01) & 0x02, 0x02);
+    // 8K mode ROM, bank 5: the ROM bank's byte, writes to $8000 reach only C64 RAM.
+    b.write(0xDE00, 0b1000_1000); // bank = A13 + A15 = 5, ROM, 8K
+    assert_eq!(b.peek(0x9000), 5);
+    b.write(0x9000, 0x11);
+    assert_eq!(b.ram[0x9000], 0x11);
+    assert_eq!(b.peek(0x9000), 5);
+    // Disable: lines high, registers gone until reset.
+    b.write(0xDE00, 0x04);
+    assert_eq!(b.peek(0x9000), 0x11);
+    b.write(0xDE00, 0x00);
+    assert_eq!(b.peek(0x9000), 0x11);
+}

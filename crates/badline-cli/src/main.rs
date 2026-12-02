@@ -148,6 +148,10 @@ enum Cmd {
         /// the exact flux.
         #[arg(long)]
         save_disk: Option<PathBuf>,
+        /// After the run, save the cartridge (EasyFlash / Retro Replay flash contents)
+        /// as a CRT to this file; it may be the inserted image to write changes back.
+        #[arg(long)]
+        save_cart: Option<PathBuf>,
         /// Drive spindle speed in RPM (real drives: 297-303).
         #[arg(long, default_value_t = 300.0)]
         rpm: f64,
@@ -363,6 +367,7 @@ fn main() -> ExitCode {
             dos,
             write_protect,
             save_disk,
+            save_cart,
             rpm,
             ideal_drive,
             drive_seed,
@@ -382,6 +387,7 @@ fn main() -> ExitCode {
                 dos,
                 write_protect,
                 save_disk,
+                save_cart,
                 rpm,
                 ideal_drive,
                 drive_seed,
@@ -541,6 +547,7 @@ struct DiskOpts {
     dos: String,
     write_protect: bool,
     save_disk: Option<PathBuf>,
+    save_cart: Option<PathBuf>,
     rpm: f64,
     ideal_drive: bool,
     drive_seed: u64,
@@ -687,6 +694,9 @@ fn c64(
         } else {
             eprint!("{}", util::save_disk(&mut m, device, path)?);
         }
+    }
+    if let Some(path) = &disk.save_cart {
+        eprint!("{}", util::save_cart(&mut m, path)?);
     }
     if let Some(dir) = disk.disk.as_ref().filter(|p| virtual_drive && p.is_dir()) {
         eprint!("{}", util::apply_host_changes(&mut m, device, dir)?);

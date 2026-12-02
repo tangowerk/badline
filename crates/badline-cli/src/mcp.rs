@@ -689,19 +689,36 @@ impl State {
                     m.reset();
                     return Ok("cartridge pulled out, machine reset\n".into());
                 }
+                let mut out = String::new();
+                if let Some(path) = a.get("save").and_then(Value::as_str) {
+                    let path = std::path::Path::new(path);
+                    if path.exists() && !flag("overwrite") {
+                        return Err(format!(
+                            "{} exists – pick a new file or pass overwrite=true",
+                            path.display()
+                        ));
+                    }
+                    out.push_str(&util::save_cart(m, path)?);
+                }
                 m.bus.settle_cart();
-                return Ok(match &m.bus.cart {
+                out.push_str(&match &m.bus.cart {
                     Some(c) => format!(
-                        "{} cartridge \"{}\": {} banks, bank {}, GAME {} EXROM {}\n",
+                        "{} cartridge \"{}\": {} banks, bank {}, GAME {} EXROM {}{}\n",
                         c.kind.name(),
                         c.name,
                         c.banks(),
                         c.bank,
                         if c.game { "high" } else { "low" },
-                        if c.exrom { "high" } else { "low" }
+                        if c.exrom { "high" } else { "low" },
+                        if c.dirty() {
+                            ", flash modified (unsaved)"
+                        } else {
+                            ""
+                        }
                     ),
                     None => "no cartridge\n".into(),
                 });
+                return Ok(out);
             }
             "keys" => {
                 let m = self.m.c64()?;
@@ -1294,8 +1311,8 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"sid":{"type":"string","enum":["6581","8580"],"description":"SID chip revision: 6581 (default at power-on) or 8580"},"board":{"type":"string","enum":["auto","250407","250469","off"],"description":"Board audio output stage: auto (default; 6581 → 250407, 8580 → 250469) or off (chip output, AC coupled only)"},"digiboost":{"type":"boolean","description":"8580 digi boost (mixer DC hardware mod: $D418 sample playback audible); default off"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
         {"name":"load_file","description":"Load a binary, .prg, .t64, .crt, .sid, .d64, .g64, .scp or .p64 from the local filesystem. A .crt cartridge is plugged in and the machine reset (it stays in across machine_reset power_on; tool cart shows/ejects it). A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"entry":{"type":"integer"},"device":{"type":"integer","enum":[8,9]}},"required":["path"]}},
-        {"name":"cart","description":"C64 expansion-port cartridge: shows the plugged cartridge (type, banks, current bank, GAME/EXROM lines); eject=true pulls it out and resets. Plug one in with load_file(.crt).",
-         "inputSchema":{"type":"object","properties":{"eject":{"type":"boolean"}}}},
+        {"name":"cart","description":"C64 expansion-port cartridge: shows the plugged cartridge (type, banks, current bank, GAME/EXROM lines, unsaved flash changes); save=path writes EasyFlash/Retro Replay flash contents as a CRT (overwrite=true to replace an existing file, e.g. the loaded image); eject=true pulls it out and resets. Plug one in with load_file(.crt).",
+         "inputSchema":{"type":"object","properties":{"eject":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"}}}},
         {"name":"audio","description":"C64: run `seconds` (default 5) and record the SID output as a mono 16-bit WAV at `rate` Hz (default 48000) to `path` (default /tmp/badline-audio.wav); returns peak/RMS level.",
          "inputSchema":{"type":"object","properties":{"seconds":{"type":"number"},"rate":{"type":"integer"},"path":{"type":"string"}}}},
         {"name":"sid_state","description":"C64: SID registers and internals per voice (accumulator, noise LFSR, waveform output, envelope value/state) plus filter registers.",

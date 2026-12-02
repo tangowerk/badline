@@ -32,6 +32,17 @@ const SCOPE: &[&str] = &[
     "SID/",
     "drive/",
     "vdrive/",
+    "testbench/selftest/",
+];
+
+/// Cartridge images of types badline does not emulate yet, by file-name prefix
+/// (freezers and Pagefox, backlog #135).
+const CART_UNSUPPORTED: &[(&str, &str)] = &[
+    ("ar", "Action Replay (freezer, #135)"),
+    ("np", "Nordic/Atomic Power (freezer, #135)"),
+    ("writeram-", "Pagefox (#135)"),
+    ("godot", "Pagefox (#135)"),
+    ("mmcr", "MMC Replay (#135)"),
 ];
 
 /// Pepto's PAL palette as used by VICE for the reference screenshots (`pepto-pal.vpl`).
@@ -132,8 +143,12 @@ impl Entry {
         {
             return Some("out of scope".into());
         }
-        if self.dir.starts_with("C64/carts") || self.prg.is_empty() {
-            return Some("cartridge".into());
+        if let Some(crt) = self.cart_image() {
+            if let Some((_, why)) = CART_UNSUPPORTED.iter().find(|(p, _)| crt.starts_with(p)) {
+                return Some(why.to_string());
+            }
+        } else if self.prg.is_empty() {
+            return Some("no program".into());
         }
         for o in &self.options {
             let (key, _) = o.split_once(':').unwrap_or((o, ""));
@@ -143,7 +158,7 @@ impl Entry {
                 "vicii-ntsc" | "vicii-ntscold" | "vicii-drean" => return Some("NTSC".into()),
                 "vicii-new" => return Some("VIC-II 8565".into()),
                 // Entries with an image get a true drive (vdrive under `vdrive/`).
-                "mountd64" | "mountg64" | "mountp64" => {}
+                "mountd64" | "mountg64" | "mountp64" | "mountcrt" => {}
                 k if k.starts_with("mount") => return Some("disk/cartridge image".into()),
                 k => return Some(format!("option {k}")),
             }
@@ -179,6 +194,13 @@ impl Entry {
         self.dir.starts_with("vdrive/") || self.dir == "vdrive"
     }
 
+    /// Cartridge image (`mountcrt:`), relative to the dir.
+    pub fn cart_image(&self) -> Option<&str> {
+        self.options
+            .iter()
+            .find_map(|o| o.strip_prefix("mountcrt:"))
+    }
+
     /// Disk image to insert into drive 8 (`mountd64:`/`mountg64:`/`mountp64:`),
     /// relative to the dir.
     pub fn disk_image(&self) -> Option<&str> {
@@ -206,10 +228,16 @@ impl Entry {
         root.join(&self.dir).join(&self.prg)
     }
 
+    /// Reference screenshot: named after the program, or after the cartridge image
+    /// for entries that boot from it.
     pub fn reference_path(&self, root: &Path) -> PathBuf {
+        let name = match self.cart_image() {
+            Some(crt) if self.prg.is_empty() => crt,
+            _ => &self.prg,
+        };
         root.join(&self.dir)
             .join("references")
-            .join(format!("{}.png", self.prg))
+            .join(format!("{name}.png"))
     }
 }
 
@@ -232,11 +260,14 @@ pub fn parse_list(text: &str) -> Vec<Entry> {
         if f.len() < 4 {
             continue;
         }
-        let dir = f[0]
-            .trim_start_matches("../")
-            .trim_start_matches("./")
-            .trim_end_matches('/')
-            .to_string();
+        // `./x/` is relative to `testbench/`, `../x/` to the testprogs root.
+        let dir = match f[0].strip_prefix("./") {
+            Some(r) => format!("testbench/{}", r.trim_end_matches('/')),
+            None => f[0]
+                .trim_start_matches("../")
+                .trim_end_matches('/')
+                .to_string(),
+        };
         let kind = match f[2] {
             "exitcode" => Kind::Exitcode,
             "screenshot" => Kind::Screenshot,
@@ -259,8 +290,8 @@ pub fn parse_list(text: &str) -> Vec<Entry> {
                 id.push('+');
                 id.push_str(o);
             }
-            // Same PRG with different disk images (d64/g64 variants).
-            if let Some(img) = mount_image(o) {
+            // Same PRG with different disk images (d64/g64 variants) or cartridges.
+            if let Some(img) = mount_image(o).or_else(|| o.strip_prefix("mountcrt:")) {
                 id.push('@');
                 id.push_str(img);
             }
@@ -492,6 +523,20 @@ pub struct Run {
     pub ram: Vec<u8>,
 }
 
+impl Run {
+    fn empty() -> Run {
+        Run {
+            outcome: Outcome::Pass,
+            cycles: 0,
+            exit_code: None,
+            shift: 0,
+            screen: Vec::new(),
+            frames: None,
+            ram: Vec::new(),
+        }
+    }
+}
+
 /// Start states every test is cloned from: a C64 at READY, and (if a DOS ROM is
 /// available) the same with a 1541 as device 8.
 pub struct Booted {
@@ -538,7 +583,33 @@ pub fn boot(
 }
 
 fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run {
-    let mut m = booted.clone();
+    let mut m = match e.cart_image() {
+        // Cartridge entries power on with the cartridge plugged in.
+        Some(crt) => {
+            let cart = std::fs::read(root.join(&e.dir).join(crt))
+                .map_err(|err| format!("{crt}: {err}"))
+                .and_then(|d| badline_core::media::crt::Crt::parse(&d))
+                .and_then(|c| badline_core::c64::cart::Cartridge::from_crt(&c));
+            let mut m = C64::new(booted.bus.roms.clone());
+            match cart {
+                Ok(c) => m.bus.set_cartridge(Some(c)),
+                Err(err) => {
+                    return Run {
+                        outcome: Outcome::Error(format!("cartridge: {err}")),
+                        ..Run::empty()
+                    };
+                }
+            }
+            if !prg.is_empty() && !m.run_until_ready(10_000_000) {
+                return Run {
+                    outcome: Outcome::Error("cartridge did not reach READY".into()),
+                    ..Run::empty()
+                };
+            }
+            m
+        }
+        None => booted.clone(),
+    };
     m.set_cia_model(e.cia_model());
     m.set_sid_model(e.sid_model());
     if e.mains_sensitive() {
@@ -595,7 +666,7 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
             run.outcome = Outcome::Error(format!("load from disk: {err}"));
             return run;
         }
-    } else {
+    } else if !prg.is_empty() {
         if let Err(err) = m.load_prg(prg) {
             run.outcome = Outcome::Error(format!("load: {err}"));
             return run;
@@ -653,10 +724,12 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
 /// Run one entry (with start-phase retries for phase-sensitive tests).
 pub fn run_entry(booted: &Booted, root: &Path, e: &Entry) -> Run {
     let prg = booted.for_entry(e).and_then(|m| {
-        Ok((
-            m,
-            std::fs::read(e.prg_path(root)).map_err(|err| err.to_string())?,
-        ))
+        let prg = if e.prg.is_empty() {
+            Vec::new()
+        } else {
+            std::fs::read(e.prg_path(root)).map_err(|err| err.to_string())?
+        };
+        Ok((m, prg))
     });
     let (booted, prg) = match prg {
         Ok(p) => p,
