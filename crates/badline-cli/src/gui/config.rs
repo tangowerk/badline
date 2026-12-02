@@ -191,9 +191,23 @@ impl MachineConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Show the hotkey card for a few seconds after start.
+    pub start_hints: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        UiConfig { start_hints: true }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub ui: UiConfig,
     pub machine: MachineConfig,
     pub input: InputConfig,
     pub video: VideoConfig,
