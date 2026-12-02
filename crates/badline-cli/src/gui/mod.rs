@@ -92,6 +92,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         egui: None,
         keyboard: Keyboard::default(),
         mods: ModifiersState::empty(),
+        dirty: true,
         pads: pads::Pads::new(),
         pad_names: Vec::new(),
         joy: [0; 2],
@@ -148,6 +149,8 @@ struct App {
     ui: Ui,
     keyboard: Keyboard,
     mods: ModifiersState,
+    /// A window event arrived since the last redraw request (paused redraws).
+    dirty: bool,
     pads: pads::Pads,
     pad_names: Vec<String>,
     joy: [u8; 2],
@@ -312,6 +315,7 @@ impl App {
                 self.send(Cmd::Warp(self.warp));
             }
             KeyCode::F11 => self.fullscreen(),
+            KeyCode::Pause => self.toggle_pause(),
             KeyCode::F12 if self.mods.control_key() => {
                 self.send(if self.mods.shift_key() {
                     Cmd::HardReset
@@ -323,6 +327,17 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    fn toggle_pause(&mut self) {
+        let on = !self.shared.paused.load(Ordering::Relaxed);
+        // Keys held now would be stuck while paused.
+        self.keyboard.clear();
+        self.send_keys();
+        self.send(Cmd::Pause(on));
+        if let Some(r) = &self.renderer {
+            r.window.request_redraw();
+        }
     }
 
     fn fullscreen(&self) {
@@ -340,7 +355,7 @@ impl App {
         let down = ev.state == ElementState::Pressed;
         if matches!(
             code,
-            KeyCode::F9 | KeyCode::F10 | KeyCode::F11 | KeyCode::F12
+            KeyCode::F9 | KeyCode::F10 | KeyCode::F11 | KeyCode::F12 | KeyCode::Pause
         ) {
             if down && !ev.repeat {
                 self.hotkey(code);
@@ -355,6 +370,12 @@ impl App {
         }
         // The C64 KERNAL repeats keys itself: ignore host auto-repeat.
         if ev.repeat {
+            return;
+        }
+        // Ctrl+P pauses (for keyboards without a Pause key; CTRL+P does nothing on
+        // the C64).
+        if down && code == KeyCode::KeyP && self.mods.control_key() {
+            self.toggle_pause();
             return;
         }
         // Ctrl+V types the clipboard text (CTRL+V does nothing on the C64).
@@ -475,12 +496,14 @@ impl App {
             .filter(|(t, _)| t.elapsed() < MESSAGE_TIME)
             .map(|(_, m)| m.clone());
         let warp = self.shared.warp.load(Ordering::Relaxed);
+        let paused = self.shared.paused.load(Ordering::Relaxed);
         let speed = self.shared.speed.load(Ordering::Relaxed) as f32 / 10.0;
         let view = View {
             status: &status,
             speed,
             fps: self.fps,
             warp,
+            paused,
             pads: &self.pad_names,
             message: message.as_deref(),
             fullscreen: r.window.fullscreen().is_some(),
@@ -502,6 +525,15 @@ impl App {
             }
         });
         state.handle_platform_output(&r.window, out.platform_output);
+        // egui wants another pass (layout settling, a click's result): keep drawing
+        // while paused too.
+        if out
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|v| v.repaint_delay.is_zero())
+        {
+            self.dirty = true;
+        }
         let paint = video::UiPaint {
             prims: self.egui_ctx.tessellate(out.shapes, out.pixels_per_point),
             delta: out.textures_delta,
@@ -527,7 +559,9 @@ impl App {
         if dt >= Duration::from_millis(500) {
             self.fps = self.presents as f32 / dt.as_secs_f32();
             let mut title = "badline".to_string();
-            if warp {
+            if paused {
+                title.push_str(" – paused");
+            } else if warp {
                 title.push_str(" – warp");
             }
             if let Some(m) = &message {
@@ -588,6 +622,9 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.dirty = true;
+        }
         // egui sees the mouse always, the keyboard only while it shows something
         // to type into.
         let ui_keys = self.ui.open || self.rom_dialog.is_some();
@@ -632,7 +669,13 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        // Render continuously; presentation blocks on VSync.
+        // Render continuously; presentation blocks on VSync. While paused the picture
+        // stands still: redraw only after window events (input for the overlay,
+        // resize, expose), so a paused emulator costs next to no CPU.
+        if self.shared.paused.load(Ordering::Relaxed) && !self.dirty {
+            return;
+        }
+        self.dirty = false;
         if let Some(r) = &self.renderer {
             r.window.request_redraw();
         }
