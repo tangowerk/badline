@@ -2,7 +2,6 @@
 # <id> | fail | vice-fails | <reason>
 # fail = badline bug to fix; vice-fails = x64sc 3.10 fails it too.
 C64/autostart/defaults/test.prg | vice-fails | exit code $FF
-C64/carts/ef-eapi/@test-eapi.crt | fail | image has only the "eapi" signature at bank 0 $B800 - needs EAPI injection like EasyProg/VICE (SPEC M8 S1b)
 CIA/shiftregister/cia-sdr-icr/cia1-sdr-icr-test2-0_7f.prg+cia-new | vice-fails | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia1-sdr-icr-test2-0_7f.prg+cia-old | vice-fails | exit code $FF
 CIA/shiftregister/cia-sdr-icr/cia2-sdr-icr-test2-0_7f.prg+cia-new | vice-fails | exit code $FF

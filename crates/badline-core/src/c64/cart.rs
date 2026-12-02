@@ -204,6 +204,28 @@ fn put(v: &mut Vec<Option<Bank>>, bank: usize, data: &[u8]) {
     v[bank] = Some(b);
 }
 
+/// Our clean-room EasyAPI driver for 2 × Am29F040 (`eapi/eapi.asm`, built with acme).
+pub const EAPI_DRIVER: &[u8] = include_bytes!("eapi/eapi.bin");
+/// Offset of the EasyAPI area in the ROMH image (bank 0, $B800) and its size.
+const EAPI_OFFSET: usize = 0x1800;
+const EAPI_SIZE: usize = 0x300;
+
+/// Insert the EasyAPI driver into a ROMH image whose EasyAPI area has only the
+/// "EAPI" signature and is blank otherwise – what EasyProg (and other emulators)
+/// do with such images. Images with a driver of their own stay untouched.
+fn inject_eapi(romh: &mut [u8]) -> bool {
+    let Some(area) = romh.get_mut(EAPI_OFFSET..EAPI_OFFSET + EAPI_SIZE) else {
+        return false;
+    };
+    let blank = area[4..].iter().all(|&b| b == 0xFF) || area[4..].iter().all(|&b| b == 0);
+    if area[..4] != EAPI_DRIVER[..4] || !blank {
+        return false;
+    }
+    area.fill(0xFF);
+    area[..EAPI_DRIVER.len()].copy_from_slice(EAPI_DRIVER);
+    true
+}
+
 impl Cartridge {
     pub fn from_crt(crt: &Crt) -> Result<Cartridge, String> {
         let kind = CartKind::from_hw_type(crt.hw_type).ok_or_else(|| {
@@ -285,7 +307,11 @@ impl Cartridge {
         let board = match kind {
             CartKind::EasyFlash => Board::EasyFlash(Box::new(EasyFlash {
                 lo: Flash::new(FlashType::Am29F040, &image(&mut roml, 64)),
-                hi: Flash::new(FlashType::Am29F040, &image(&mut romh, 64)),
+                hi: Flash::new(FlashType::Am29F040, &{
+                    let mut d = image(&mut romh, 64);
+                    inject_eapi(&mut d);
+                    d
+                }),
                 ram: [0; 256],
                 control: 0,
             })),
