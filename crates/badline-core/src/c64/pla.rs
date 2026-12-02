@@ -134,6 +134,20 @@ pub fn decode(l: Lines) -> Map {
     Map { read, write }
 }
 
+crate::unit_enum!(Target {
+    Ram,
+    Basic,
+    Kernal,
+    Char,
+    Io,
+    RomL,
+    RomH,
+    Open,
+    RamRomL,
+    RamRomH
+});
+crate::fields!(Map { read, write });
+
 #[cfg(test)]
 mod tests {
     use super::*;

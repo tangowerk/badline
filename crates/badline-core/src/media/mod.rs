@@ -225,3 +225,27 @@ pub fn speed_zone(track: u8) -> u8 {
 pub fn track_bytes(zone: u8) -> usize {
     [6250, 6666, 7142, 7692][zone as usize & 3]
 }
+
+crate::fields!(FluxTrack { flux, cells });
+
+impl crate::state::Blank for FluxTrack {
+    fn blank() -> Self {
+        FluxTrack::default()
+    }
+}
+
+crate::fields!(Disk {
+    tracks,
+    write_protect,
+    dirty
+});
+
+impl crate::state::Blank for Disk {
+    fn blank() -> Self {
+        Disk {
+            tracks: Vec::new(),
+            write_protect: false,
+            dirty: false,
+        }
+    }
+}

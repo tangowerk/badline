@@ -1069,3 +1069,52 @@ impl Cpu {
         }
     }
 }
+
+crate::unit_enum!(Seq {
+    None,
+    Interrupt,
+    Reset
+});
+
+crate::fields!(Cpu {
+    a,
+    x,
+    y,
+    s,
+    p,
+    pc,
+    irq,
+    nmi,
+    rdy,
+    so,
+    ane_magic,
+    lxa_magic,
+    cycles,
+    op,
+    step,
+    seq,
+    addr,
+    base,
+    data,
+    ptr,
+    crossed,
+    jammed,
+    nmi_prev,
+    so_prev,
+    so_d,
+    nmi_pending,
+    int_sample,
+    int_take,
+    step_stalled,
+    stall_addr,
+    prev_step_stalled,
+    stalled,
+    done,
+    skip_poll,
+});
+
+impl crate::state::Blank for Cpu {
+    fn blank() -> Self {
+        Cpu::new()
+    }
+}

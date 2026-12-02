@@ -246,6 +246,37 @@ impl Flash {
     }
 }
 
+crate::unit_enum!(FlashType { Am29F040, Am29F010 });
+crate::unit_enum!(State {
+    Read,
+    Unlock1,
+    Unlock2,
+    Autoselect,
+    ProgramArm,
+    EraseUnlock0,
+    EraseUnlock1,
+    EraseUnlock2,
+    Programming,
+    SectorWindow,
+    Erasing,
+});
+crate::fields!(Flash {
+    kind,
+    data,
+    state,
+    busy_until,
+    prog_bit7,
+    toggle,
+    sectors,
+    dirty
+});
+
+impl crate::state::Blank for Flash {
+    fn blank() -> Self {
+        Flash::new(FlashType::Am29F010, &[])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

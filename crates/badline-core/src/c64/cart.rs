@@ -710,6 +710,113 @@ impl Cartridge {
     }
 }
 
+crate::unit_enum!(CartKind {
+    Normal,
+    SimonsBasic,
+    Ocean,
+    FunPlay,
+    SuperGames,
+    EpyxFastload,
+    C64gs,
+    Dinamic,
+    MagicDesk,
+    EasyFlash,
+    RetroReplay,
+});
+
+crate::fields!(Cartridge {
+    kind,
+    name,
+    roml,
+    romh,
+    init_game,
+    init_exrom,
+    game,
+    exrom,
+    bank,
+    locked,
+    due,
+    board,
+    crt_version,
+    crt_subtype,
+    crt_lines,
+});
+
+impl crate::state::Blank for Cartridge {
+    fn blank() -> Self {
+        Cartridge {
+            kind: CartKind::Normal,
+            name: String::new(),
+            roml: Vec::new(),
+            romh: Vec::new(),
+            init_game: true,
+            init_exrom: true,
+            game: true,
+            exrom: true,
+            bank: 0,
+            locked: false,
+            due: 0,
+            board: Board::Rom,
+            crt_version: 0,
+            crt_subtype: 0,
+            crt_lines: (true, true),
+        }
+    }
+}
+
+impl crate::state::Field for Board {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        use crate::state::Blank;
+        let tag = match self {
+            Board::Rom => 0,
+            Board::EasyFlash(_) => 1,
+            Board::RetroReplay(_) => 2,
+        };
+        let t = s.tag(tag, 3);
+        if s.loading() && t != tag {
+            *self = match t {
+                0 => Board::Rom,
+                1 => Board::EasyFlash(Box::new(EasyFlash {
+                    lo: Flash::blank(),
+                    hi: Flash::blank(),
+                    ram: [0; 256],
+                    control: 0,
+                })),
+                _ => Board::RetroReplay(Box::new(RetroReplay {
+                    rom: Flash::blank(),
+                    ram: Box::new([0; 0x8000]),
+                    ctrl: 0,
+                    ext: 0,
+                    ext_locked: false,
+                    disabled: false,
+                    nordic: false,
+                })),
+            };
+        }
+        match self {
+            Board::Rom => {}
+            Board::EasyFlash(b) => b.field(s),
+            Board::RetroReplay(b) => b.field(s),
+        }
+    }
+}
+
+crate::fields!(EasyFlash {
+    lo,
+    hi,
+    ram,
+    control
+});
+crate::fields!(RetroReplay {
+    rom,
+    ram,
+    ctrl,
+    ext,
+    ext_locked,
+    disabled,
+    nordic
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

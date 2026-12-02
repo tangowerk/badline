@@ -7,6 +7,7 @@ pub mod cpu;
 pub mod drive;
 pub mod machine;
 pub mod media;
+pub mod state;
 pub mod vdrive;
 
 /// PAL C64 CPU clock in Hz (6569 VIC-II, 17.734475 MHz / 18).

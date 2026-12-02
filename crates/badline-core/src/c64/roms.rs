@@ -35,3 +35,19 @@ impl Roms {
         Roms::new(&[0xBA; BASIC_SIZE], &kernal, &[0xC4; CHAR_SIZE]).unwrap()
     }
 }
+
+crate::fields!(Roms {
+    basic,
+    kernal,
+    chargen
+});
+
+impl crate::state::Blank for Roms {
+    fn blank() -> Self {
+        Roms {
+            basic: Box::new([0; BASIC_SIZE]),
+            kernal: Box::new([0; KERNAL_SIZE]),
+            chargen: Box::new([0; CHAR_SIZE]),
+        }
+    }
+}

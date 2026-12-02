@@ -951,6 +951,73 @@ impl Mechanics {
     }
 }
 
+crate::fields!(MechConfig {
+    rpm_centi,
+    inertia,
+    wobble,
+    noise,
+    seed
+});
+crate::unit_enum!(Change {
+    Idle,
+    Eject,
+    Empty,
+    Insert
+});
+
+crate::fields!(Mechanics {
+    disk,
+    half_track,
+    phase,
+    angle,
+    frac,
+    speed,
+    speed_target,
+    wobble,
+    target,
+    step_left,
+    noise_at,
+    rng,
+    base,
+    cfg,
+    next,
+    next_flux,
+    ue7,
+    uf4,
+    shift,
+    bitcnt,
+    wsr,
+    writing,
+    wstart,
+    wflux,
+    wperiod,
+    sync,
+    byte_ready,
+    incoming,
+    change,
+    change_left,
+});
+
+crate::fields!(ReadState {
+    angle,
+    frac,
+    speed,
+    speed_target,
+    wobble,
+    noise_at,
+    rng,
+    next,
+    next_flux,
+    ue7,
+    uf4,
+    shift,
+    bitcnt,
+    sync,
+    byte_ready,
+    wperiod,
+    wstart,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

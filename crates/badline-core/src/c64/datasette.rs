@@ -527,6 +527,54 @@ fn rand(s: &mut u64) -> u64 {
     s.wrapping_mul(0x2545_F491_4F6C_DD1D)
 }
 
+crate::fields!(TapeConfig { inertia, wow, seed });
+crate::unit_enum!(Button {
+    Stop,
+    Play,
+    Record,
+    FastForward,
+    Rewind
+});
+crate::fields!(Recording {
+    first_idx,
+    carry,
+    prev,
+    pulses
+});
+
+impl crate::state::Blank for Recording {
+    fn blank() -> Self {
+        Recording {
+            first_idx: 0,
+            carry: 0,
+            prev: 0,
+            pulses: Vec::new(),
+        }
+    }
+}
+
+crate::fields!(Datasette {
+    pulses,
+    inserted,
+    machine,
+    idx,
+    start,
+    pos,
+    last,
+    button,
+    motor_line,
+    speed,
+    wow,
+    wow_target,
+    wow_count,
+    rng,
+    next_step,
+    write_line,
+    rec,
+    modified,
+    cfg,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

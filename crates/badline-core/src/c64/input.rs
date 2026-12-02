@@ -502,6 +502,119 @@ impl Typer {
     }
 }
 
+crate::fields!(Key { col, row });
+
+impl crate::state::Blank for Key {
+    fn blank() -> Self {
+        Key { col: 0, row: 0 }
+    }
+}
+
+crate::fields!(Input {
+    matrix,
+    joy1,
+    joy2,
+    pen_joy,
+    dev_joy,
+    pot_dev,
+    pen_pot,
+    restore
+});
+
+impl crate::state::Field for PotDevice {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        let tag = match self {
+            PotDevice::None => 0,
+            PotDevice::Paddles { .. } => 1,
+            PotDevice::Mouse1351 { .. } => 2,
+            PotDevice::Koala { .. } => 3,
+        };
+        let t = s.tag(tag, 4);
+        if s.loading() && t != tag {
+            *self = match t {
+                0 => PotDevice::None,
+                1 => PotDevice::Paddles {
+                    pos: [0; 2],
+                    fire: [false; 2],
+                },
+                2 => PotDevice::Mouse1351 {
+                    x: 0,
+                    y: 0,
+                    left: false,
+                    right: false,
+                },
+                _ => PotDevice::Koala {
+                    x: 0,
+                    y: 0,
+                    left: false,
+                    right: false,
+                },
+            };
+        }
+        use crate::state::Field as F;
+        match self {
+            PotDevice::None => {}
+            PotDevice::Paddles { pos, fire } => {
+                pos.field(s);
+                fire.field(s);
+            }
+            PotDevice::Mouse1351 { x, y, left, right } => {
+                F::field(x, s);
+                F::field(y, s);
+                left.field(s);
+                right.field(s);
+            }
+            PotDevice::Koala { x, y, left, right } => {
+                F::field(x, s);
+                F::field(y, s);
+                left.field(s);
+                right.field(s);
+            }
+        }
+    }
+}
+
+crate::unit_enum!(PenKind {
+    ButtonUp,
+    ButtonLeft,
+    NoButton,
+    ButtonPotX,
+    ButtonPotY,
+    Datel,
+    MagnumPhaser,
+    StackRifle,
+    Inkwell,
+});
+
+crate::fields!(LightPen {
+    x,
+    y,
+    kind,
+    button,
+    button2,
+    min_luma
+});
+
+impl crate::state::Blank for LightPen {
+    fn blank() -> Self {
+        LightPen::new(0, 0)
+    }
+}
+
+crate::fields!(Typer {
+    queue,
+    current,
+    wait,
+    hold,
+    gap
+});
+
+impl crate::state::Blank for Typer {
+    fn blank() -> Self {
+        Typer::new(Vec::new())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -247,6 +247,34 @@ impl std::fmt::Display for StopReason {
     }
 }
 
+impl BareMachine {
+    /// Save the machine (see [`crate::state`]); breakpoints are not part of the state.
+    pub fn save_state(&mut self) -> Vec<u8> {
+        crate::state::save(crate::state::MachineKind::Bare, |s| self.snap(s))
+    }
+
+    /// A machine from a state written by [`BareMachine::save_state`].
+    pub fn from_state(data: &[u8]) -> Result<BareMachine, crate::state::StateError> {
+        let mut m = BareMachine::new();
+        crate::state::load(data, crate::state::MachineKind::Bare, |s| m.snap(s))?;
+        Ok(m)
+    }
+
+    fn snap(&mut self, s: &mut crate::state::Snap) {
+        use crate::state::Field;
+        let BareMachine {
+            cpu,
+            bus: FlatRam { mem, log },
+            breakpoints: _,
+        } = self;
+        s.chunk(*b"CPU ", |s| cpu.field(s));
+        s.chunk(*b"RAM ", |s| {
+            mem.field(s);
+            log.field(s);
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
