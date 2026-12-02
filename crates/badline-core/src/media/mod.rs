@@ -1,4 +1,4 @@
-//! Disk images (no file I/O): D64, G64, SCP and P64 parsing into a flux-level [`Disk`].
+//! Disk images (no file I/O): D64, G64, SCP, P64 and NIB/NBZ parsing into a flux-level [`Disk`].
 //!
 //! A [`Disk`] holds one [`FluxTrack`] per half-track position (index 0 = track 1,
 //! index 1 = track 1.5, …, index 83 = track 42.5): the flux transitions of one
@@ -10,6 +10,7 @@ pub mod crt;
 pub mod d64;
 pub mod g64;
 pub mod gcr;
+pub mod nib;
 pub mod p64;
 pub mod scp;
 pub mod t64;
@@ -184,19 +185,24 @@ impl Disk {
         }
     }
 
-    /// Serialize as G64, SCP/P64 (lossless flux) or D64 by extension (D64 fails unless every
-    /// sector decodes cleanly).
+    /// Serialize as G64, SCP/P64 (lossless flux), NIB/NBZ (raw track reads) or D64 by
+    /// extension (D64 fails unless every sector decodes cleanly).
     pub fn to_image(&self, ext: &str) -> Result<Vec<u8>, String> {
         match ext.to_ascii_lowercase().as_str() {
             "d64" => d64::write(self),
             "g64" => Ok(g64::write(self)),
             "scp" => Ok(scp::write(self)),
             "p64" => Ok(p64::write(self)),
-            e => Err(format!("cannot save disks as .{e} (d64, g64, scp, p64)")),
+            "nib" => Ok(nib::write(self)),
+            "nbz" => Ok(nib::write_nbz(self)),
+            e => Err(format!(
+                "cannot save disks as .{e} (d64, g64, scp, p64, nib, nbz)"
+            )),
         }
     }
 
-    /// Parse a D64, G64, SCP or P64 image (detected by signature, else D64 by size).
+    /// Parse a D64, G64, SCP, P64, NIB or NBZ image (detected by signature or by an NBZ
+    /// that decompresses to a NIB, else D64 by size).
     pub fn from_image(data: &[u8]) -> Result<Self, String> {
         if data.starts_with(g64::SIGNATURE) {
             g64::parse(data)
@@ -204,6 +210,10 @@ impl Disk {
             scp::parse(data)
         } else if data.starts_with(p64::SIGNATURE) {
             p64::parse(data)
+        } else if data.starts_with(nib::SIGNATURE) {
+            nib::parse(data)
+        } else if nib::is_nbz(data) {
+            nib::parse_nbz(data)
         } else {
             d64::parse(data)
         }

@@ -25,10 +25,10 @@ const WARN: Color32 = Color32::from_rgb(0xFF, 0xCF, 0x7A);
 pub const STATUS_H: f32 = 24.0;
 
 /// File types the browser offers.
-pub const MEDIA_EXT: [&str; 9] = [
-    "prg", "t64", "tap", "crt", "d64", "g64", "scp", "p64", "sid",
+pub const MEDIA_EXT: [&str; 11] = [
+    "prg", "t64", "tap", "crt", "d64", "g64", "scp", "p64", "nib", "nbz", "sid",
 ];
-const DISK_EXT: [&str; 4] = ["d64", "g64", "scp", "p64"];
+const DISK_EXT: [&str; 6] = ["d64", "g64", "scp", "p64", "nib", "nbz"];
 
 fn pixel() -> FontFamily {
     FontFamily::Name("pixel".into())

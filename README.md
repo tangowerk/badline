@@ -42,7 +42,7 @@ a 1541 floppy drive.
 
 ```sh
 badline                    # open the window (empty C64 at the BASIC prompt)
-badline game.d64           # autostart a disk (.d64/.g64/.scp/.p64), a .prg or a .sid tune
+badline game.d64           # autostart a disk (.d64/.g64/.scp/.p64/.nib/.nbz), a .prg or a .sid tune
 ```
 
 Files can also be dropped onto the window. The picture is scaled sharply at the PAL
@@ -111,7 +111,9 @@ is no stutter and no crackling.
   disk with all changes to a new file (the original is never touched),
   `--write-protect` covers the notch. Swapping disks runs a timed light-barrier
   sequence the DOS sees as a disk change. Motor ramps, head inertia, seeded RPM
-  wobble, SCP and P64 flux images are in. All runnable VICE `drive/` tests pass,
+  wobble, SCP and P64 flux images are in. NIB/NBZ raw track dumps (nibtools) load
+  too and can be written back as NIB/NBZ; protected originals such as V-Max,
+  Cyan, Radwar or weak-bit titles boot from them. All runnable VICE `drive/` tests pass,
   with the 1541-II and the original 1541 DOS; fast loaders (Krill, Spindle,
   Bitfire, Sparkle, …) load demos as on x64sc. An idle drive is fast-forwarded
   exactly (bit-identical), so an attached 1541 costs almost nothing.

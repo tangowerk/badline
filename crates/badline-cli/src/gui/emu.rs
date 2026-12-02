@@ -1025,7 +1025,7 @@ impl Emu {
                 self.update_warp();
                 return Ok(());
             }
-            "d64" | "g64" | "scp" | "p64" => {
+            "d64" | "g64" | "scp" | "p64" | "nib" | "nbz" => {
                 let disk = Disk::from_image(&data)?;
                 if self.c64.drive(8).is_none() && self.c64.vdrive(8).is_none() {
                     // Autostart needs a drive #8: a true 1541 if possible.
