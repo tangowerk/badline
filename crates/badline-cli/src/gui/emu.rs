@@ -716,6 +716,7 @@ impl Emu {
             }
             Cmd::Reset => {
                 self.c64.reset();
+                self.shared.notice("reset".into());
                 Ok(())
             }
             Cmd::HardReset => {
@@ -723,6 +724,7 @@ impl Emu {
                 self.power_cycle();
                 self.update_warp();
                 self.rebase();
+                self.shared.notice("power cycle".into());
                 Ok(())
             }
             Cmd::Warp(on) => {

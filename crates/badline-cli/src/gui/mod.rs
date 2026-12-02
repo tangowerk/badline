@@ -518,7 +518,7 @@ impl App {
             .unwrap()
             .as_ref()
             .filter(|(t, _)| t.elapsed() < MESSAGE_TIME)
-            .map(|(_, m)| m.clone());
+            .map(|(t, m)| (m.clone(), t.elapsed().as_secs_f32()));
         let warp = self.shared.warp.load(Ordering::Relaxed);
         let paused = self.shared.paused.load(Ordering::Relaxed);
         let speed = self.shared.speed.load(Ordering::Relaxed) as f32 / 10.0;
@@ -529,7 +529,10 @@ impl App {
             warp,
             paused,
             pads: &self.pad_names,
-            message: message.as_deref(),
+            message: message.as_ref().map(|(m, _)| m.as_str()),
+            message_left: message
+                .as_ref()
+                .map_or(0.0, |(_, age)| MESSAGE_TIME.as_secs_f32() - age),
             fullscreen: r.window.fullscreen().is_some(),
         };
         let raw = state.take_egui_input(&r.window);
@@ -588,7 +591,7 @@ impl App {
             } else if warp {
                 title.push_str(" – warp");
             }
-            if let Some(m) = &message {
+            if let Some((m, _)) = &message {
                 title.push_str(" – ");
                 title.push_str(m);
             }

@@ -71,6 +71,8 @@ pub struct VideoConfig {
     pub anti_stutter: bool,
     pub integer_scale: bool,
     pub status_line: bool,
+    /// On-screen display: messages and warp/pause badges in the picture.
+    pub osd: bool,
     /// Folder for screenshots (Ctrl+F11); none = [`default_screenshot_dir`].
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -82,6 +84,7 @@ impl Default for VideoConfig {
             anti_stutter: true,
             integer_scale: false,
             status_line: true,
+            osd: true,
             screenshot_dir: None,
         }
     }
