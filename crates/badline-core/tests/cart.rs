@@ -270,3 +270,148 @@ fn retro_replay_ram_banks_and_io_window() {
     b.write(0xDE00, 0x00);
     assert_eq!(b.peek(0x9000), 0x11);
 }
+
+/// Our EasyAPI driver on the whole machine: init, single writes, write errors, the
+/// three pointer wrap modes, ReadFlashInc with EOF and a sector erase. The image
+/// only carries the "EAPI" signature, so loading it injects the driver; the test
+/// copies it from $B800 to $C800 like a cartridge would.
+#[test]
+fn easyflash_eapi_driver() {
+    use badline_core::c64::cart::EAPI_DRIVER;
+    let Some(roms) = load_roms() else { return };
+    let mut m = C64::new(roms);
+    // ROMH bank 0: reset → JMP $0800 (RAM is visible in Ultimax below $1000), the
+    // EAPI signature at $B800; ROML bank 0 marked so the erase can be seen.
+    let mut romh = vec![0xFF; 0x2000];
+    romh[..3].copy_from_slice(&[0x4C, 0x00, 0x08]);
+    romh[0x1800..0x1804].copy_from_slice(b"eapi");
+    romh[0x1FFC] = 0x00;
+    romh[0x1FFD] = 0xE0;
+    let mut c = crt(
+        32,
+        true,
+        false,
+        vec![(0, 0x8000, vec![0x11; 0x2000]), (0, 0xA000, romh)],
+    );
+    for ch in &mut c.chips {
+        ch.kind = ChipKind::Flash;
+    }
+    plug(&mut m, &c);
+
+    // Stub: setup, copy $B800-$BAFF to $C800, then the calls. Each call stores
+    // A/X/Y/P after it returns at $0F00 + 4·n.
+    let mut p: Vec<u8> = vec![
+        0x78, 0xA2, 0xFF, 0x9A, // SEI; LDX #$FF; TXS
+        0xA9, 0x37, 0x85, 0x01, 0xA9, 0x2F, 0x85, 0x00, // $01 = $37, $00 = $2F
+        0xA9, 0x00, 0x8D, 0x00, 0xDE, 0xA9, 0x07, 0x8D, 0x02, 0xDE, // bank 0, 16K
+        0xA2, 0x00, // LDX #0
+        0xBD, 0x00, 0xB8, 0x9D, 0x00, 0xC8, // copy loop
+        0xBD, 0x00, 0xB9, 0x9D, 0x00, 0xC9, //
+        0xBD, 0x00, 0xBA, 0x9D, 0x00, 0xCA, //
+        0xE8, 0xD0, 0xEB, // INX; BNE loop
+    ];
+    let mut slot = 0u16;
+    let mut call = |p: &mut Vec<u8>, addr: u16, a: u8, x: u8, y: u8| {
+        let s = 0x0F00 + slot * 4;
+        slot += 1;
+        p.extend_from_slice(&[0xA9, a, 0xA2, x, 0xA0, y, 0x18]); // LDA/LDX/LDY, CLC
+        p.extend_from_slice(&[0x20, addr as u8, (addr >> 8) as u8]);
+        for (op, off) in [(0x8D, 0), (0x8E, 1), (0x8C, 2)] {
+            p.extend_from_slice(&[op, (s + off) as u8, ((s + off) >> 8) as u8]);
+        }
+        p.extend_from_slice(&[0x08, 0x68, 0x8D, (s + 3) as u8, ((s + 3) >> 8) as u8]);
+    };
+    const INIT: u16 = 0xC814;
+    let jt = |n: u16| 0xDF80 + 3 * n;
+    let (write, erase, setbank, getbank, setptr, setlen, readinc, writeinc) =
+        (jt(0), jt(1), jt(2), jt(3), jt(4), jt(5), jt(6), jt(7));
+    call(&mut p, INIT, 0, 0, 0); // 0
+    call(&mut p, setbank, 1, 0, 0); // 1
+    call(&mut p, write, 0x12, 0x00, 0x80); // 2: bank 1 ROML $0000
+    call(&mut p, write, 0x34, 0x05, 0xA0); // 3: bank 1 ROMH $0005 ($A000 accepted)
+    call(&mut p, write, 0xFF, 0x00, 0x80); // 4: 0 → 1 bits: error
+    call(&mut p, setbank, 2, 0, 0); // 5
+    call(&mut p, setptr, 0xB0, 0xFF, 0x9F); // 6: llll
+    call(&mut p, writeinc, 0x56, 0, 0); // 7: bank 2 ROML $1FFF
+    call(&mut p, writeinc, 0x78, 0, 0); // 8: bank 3 ROML $0000
+    call(&mut p, getbank, 0, 0, 0); // 9: A = 3
+    call(&mut p, setbank, 4, 0, 0); // 10
+    call(&mut p, setptr, 0xD0, 0xFF, 0x9F); // 11: lhlh
+    call(&mut p, writeinc, 0x01, 0, 0); // 12: bank 4 ROML $1FFF
+    call(&mut p, writeinc, 0x02, 0, 0); // 13: bank 4 ROMH $0000
+    call(&mut p, setptr, 0xD0, 0xFF, 0xBF); // 14
+    call(&mut p, writeinc, 0x03, 0, 0); // 15: bank 4 ROMH $1FFF
+    call(&mut p, writeinc, 0x04, 0, 0); // 16: bank 5 ROML $0000
+    call(&mut p, setptr, 0xD4, 0xFF, 0xBF); // 17: hhhh
+    call(&mut p, writeinc, 0x05, 0, 0); // 18: bank 5 ROMH $1FFF
+    call(&mut p, writeinc, 0x06, 0, 0); // 19: bank 6 ROMH $0000
+    call(&mut p, setbank, 2, 0, 0); // 20
+    call(&mut p, setptr, 0xB0, 0xFF, 0x9F); // 21
+    call(&mut p, setlen, 0x00, 0x01, 0x00); // 22: one byte
+    call(&mut p, readinc, 0, 0, 0); // 23: $56, no EOF
+    call(&mut p, readinc, 0, 0, 0); // 24: $78 from bank 3, EOF
+    call(&mut p, erase, 0, 0x55, 0x80); // 25: ROML banks 0-7
+    p.extend_from_slice(&[0x4C, 0, 0]);
+    let end = 0x0800 + p.len() as u16 - 3;
+    let n = p.len();
+    p[n - 2] = end as u8;
+    p[n - 1] = (end >> 8) as u8;
+    m.bus.ram[0x0800..0x0800 + p.len()].copy_from_slice(&p);
+
+    m.run_cycles(1_500_000); // the sector erase takes 1 s
+    assert!((end..=end + 2).contains(&m.cpu.pc), "stub finished");
+    let r = |n: usize| {
+        let a = 0x0F00 + 4 * n;
+        let v = &m.bus.ram[a..a + 4];
+        (v[0], v[1], v[2], v[3])
+    };
+    const C: u8 = 0x01;
+    // Init: A device, X manufacturer, Y banks, C clear.
+    assert_eq!((r(0).0, r(0).1, r(0).2, r(0).3 & C), (0xA4, 0x01, 0x40, 0));
+    // Writes: registers kept, C = error.
+    assert_eq!(r(2), (0x12, 0x00, 0x80, r(2).3 & !C), "{:02X?}", r(2));
+    assert_eq!(r(3).3 & C, 0);
+    assert_eq!((r(4).0, r(4).3 & C), (0xFF, C), "0 → 1 must fail");
+    assert_eq!(r(9).0, 3, "llll wrapped into bank 3");
+    assert_eq!((r(23).0, r(23).3 & C), (0x56, 0));
+    assert_eq!((r(24).0, r(24).3 & C), (0x78, C), "EOF after the length");
+    assert_eq!((r(25).0, r(25).2, r(25).3 & C), (0, 0x80, 0), "erase ok");
+
+    let out = m.bus.cart.as_ref().unwrap().to_crt().unwrap();
+    let chip = |bank: u16, load: u16| {
+        out.chips
+            .iter()
+            .find(|c| c.bank == bank && c.load == load)
+            .map(|c| c.data.clone())
+            .unwrap_or_else(|| vec![0xFF; 0x2000])
+    };
+    // The erase cleared ROML banks 0-7.
+    for b in 0..8 {
+        assert!(chip(b, 0x8000).iter().all(|&v| v == 0xFF), "bank {b}");
+    }
+    assert_eq!(chip(1, 0xA000)[5], 0x34);
+    assert_eq!(chip(4, 0xA000)[0], 0x02);
+    assert_eq!(chip(4, 0xA000)[0x1FFF], 0x03);
+    assert_eq!(chip(5, 0xA000)[0x1FFF], 0x05);
+    assert_eq!(chip(6, 0xA000)[0], 0x06);
+    // The injected driver is in the image at $B800.
+    assert_eq!(
+        &chip(0, 0xA000)[0x1800..0x1800 + EAPI_DRIVER.len()],
+        EAPI_DRIVER
+    );
+}
+
+/// The driver is only injected into a blank EasyAPI area.
+#[test]
+fn easyflash_eapi_injection_only_when_blank() {
+    let mut romh = vec![0xFF; 0x2000];
+    romh[0x1800..0x1804].copy_from_slice(b"eapi");
+    romh[0x1810] = 0x42; // someone else's driver
+    let mut c = crt(32, true, false, vec![(0, 0xA000, romh)]);
+    c.chips[0].kind = ChipKind::Flash;
+    let cart = Cartridge::from_crt(&c).unwrap();
+    let out = cart.to_crt().unwrap();
+    let d = &out.chips.iter().find(|c| c.load == 0xA000).unwrap().data;
+    assert_eq!(d[0x1810], 0x42);
+    assert_eq!(d[0x1804], 0xFF);
+}
