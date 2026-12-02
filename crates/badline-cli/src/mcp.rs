@@ -954,7 +954,7 @@ impl State {
                     .any(|k| a.get(*k).is_some())
                 {
                     let m = self.m.c64()?;
-                    let Some(mut cfg) = m.drive(device).map(|d| d.mech.config()) else {
+                    let Some(mut cfg) = m.drive(device).map(|d| d.bus.mech.config()) else {
                         return Err(format!("no drive {device} attached"));
                     };
                     if let Some(rpm) = a.get("rpm").and_then(Value::as_f64) {
@@ -1013,18 +1013,18 @@ impl State {
                         None => out.push_str(&format!("drive {dev}: not attached\n")),
                         Some(d) => out.push_str(&format!(
                             "drive {dev}: {}, head track {}{}, motor {} ({:.2} RPM; set {:.2}, wobble {}, noise {}), LED {}, PC ${:04X}\n",
-                            match d.mech.disk.as_deref() {
+                            match d.bus.mech.disk.as_deref() {
                                 None => "no disk",
                                 Some(k) if k.write_protect => "disk inserted (write-protected)",
                                 Some(_) => "disk inserted",
                             },
-                            d.mech.half_track / 2 + 1,
-                            if d.mech.half_track % 2 == 1 { ".5" } else { "" },
+                            d.bus.mech.half_track / 2 + 1,
+                            if d.bus.mech.half_track % 2 == 1 { ".5" } else { "" },
                             if d.motor() { "on" } else { "off" },
-                            d.mech.rpm(),
-                            d.mech.config().rpm_centi as f64 / 100.0,
-                            if d.mech.config().wobble { "on" } else { "off" },
-                            if d.mech.config().noise { "on" } else { "off" },
+                            d.bus.mech.rpm(),
+                            d.bus.mech.config().rpm_centi as f64 / 100.0,
+                            if d.bus.mech.config().wobble { "on" } else { "off" },
+                            if d.bus.mech.config().noise { "on" } else { "off" },
                             if d.led() { "on" } else { "off" },
                             d.cpu.pc
                         )),

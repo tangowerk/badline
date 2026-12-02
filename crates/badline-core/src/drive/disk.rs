@@ -338,6 +338,14 @@ impl Mechanics {
             && !self.writing
     }
 
+    /// The disk speed is settled for the motor bit of VIA2 port B `pb` (running at the
+    /// set speed, or standing still with the motor off): [`Self::frozen`] and
+    /// [`Self::spinning`] can't change while the mechanics run on under that `pb`.
+    #[inline]
+    pub fn steady(&self, pb: u8) -> bool {
+        self.speed == self.speed_target && (self.speed_target != 0) == (pb & 0x04 != 0)
+    }
+
     /// The disk moves (or the head, or a disk change runs) while only reading: with
     /// constant VIA2 outputs the mechanics evolve on their own, an idle loop that
     /// doesn't look at VIA2 can be skipped while they run on (backlog #139).

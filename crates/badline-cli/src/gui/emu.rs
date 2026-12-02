@@ -431,7 +431,7 @@ impl Emu {
             d.media = self.media[i].clone();
             d.listing = self.listings[i].clone();
             if let Some(drv) = self.c64.drive(dev) {
-                let (led, cyc) = (drv.led_cycles, drv.cpu.cycles);
+                let (led, cyc) = (drv.bus.led_cycles, drv.cpu.cycles);
                 let (led0, cyc0) = self.led_mark[i];
                 if cyc > cyc0 && led >= led0 {
                     d.led = ((led - led0) as f64 / (cyc - cyc0) as f64).min(1.0) as f32;
@@ -439,12 +439,12 @@ impl Emu {
                     d.led = drv.led() as u8 as f32;
                 }
                 self.led_mark[i] = (led, cyc);
-                d.has_disk = drv.mech.disk.is_some();
-                d.half_track = drv.mech.half_track;
+                d.has_disk = drv.bus.mech.disk.is_some();
+                d.half_track = drv.bus.mech.half_track;
                 d.motor = drv.motor();
-                d.rpm = drv.mech.rpm();
-                d.modified = drv.mech.modified();
-                d.write_protect = drv.mech.disk.as_ref().is_some_and(|d| d.write_protect);
+                d.rpm = drv.bus.mech.rpm();
+                d.modified = drv.bus.mech.modified();
+                d.write_protect = drv.bus.mech.disk.as_ref().is_some_and(|d| d.write_protect);
             } else if let Some(v) = self.c64.vdrive(dev) {
                 d.vdrive = Some((v.dos.storage.describe(), v.dos.status_text()));
                 d.traps = v.traps;
