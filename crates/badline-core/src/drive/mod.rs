@@ -997,6 +997,107 @@ impl Iec {
     }
 }
 
+impl crate::state::Field for DosRom {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        self.0.field(s);
+    }
+}
+
+impl crate::state::Blank for DosRom {
+    fn blank() -> Self {
+        DosRom(Box::new([0; DOS_ROM_SIZE]))
+    }
+}
+
+crate::fields!(DriveBus {
+    ram,
+    rom,
+    via1,
+    via2,
+    data,
+    logging,
+    impure,
+    via2_used,
+    log_len,
+    log,
+    mech,
+    led_cycles,
+    lazy,
+    due,
+    mdone,
+    horizon,
+    snap,
+    snap_pos,
+    ahead_out,
+    q,
+    qh,
+    ready,
+    soe,
+    led,
+    batched,
+    rollbacks,
+});
+
+crate::fields!(DiskEvent {
+    step,
+    pa,
+    pb,
+    ready
+});
+
+impl crate::state::Blank for DiskEvent {
+    fn blank() -> Self {
+        DiskEvent {
+            step: 0,
+            pa: 0,
+            pb: 0,
+            ready: false,
+        }
+    }
+}
+
+crate::fields!(IdleProbe {
+    active,
+    pc,
+    cpu,
+    via1,
+    via2,
+    data,
+    mech,
+    spin,
+    v_used,
+    since,
+    period,
+    failed_pc,
+    good_pc,
+    prev_pc,
+});
+
+crate::fields!(Drive {
+    cpu,
+    bus,
+    device,
+    lazy_disk,
+    lines_in,
+    idle
+});
+
+impl crate::state::Blank for Drive {
+    fn blank() -> Self {
+        Drive::new(DosRom::blank(), 8)
+    }
+}
+
+crate::fields!(Iec {
+    drives,
+    vdrives,
+    ticks,
+    lines,
+    idle_skipped,
+    idle_skipped_spin,
+    no_idle_skip,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -93,6 +93,14 @@ impl CpuPort {
     }
 }
 
+crate::fields!(CpuPort {
+    ddr,
+    data,
+    cassette_sense,
+    float_level,
+    float_since
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -783,6 +783,25 @@ pub fn matches(pattern: &[u8], name: &[u8]) -> bool {
     }
 }
 
+crate::fields!(Image {
+    data,
+    tracks,
+    errors
+});
+crate::fields!(Rel {
+    reclen,
+    data,
+    slot,
+    blocks,
+    sides
+});
+
+impl crate::state::Blank for Rel {
+    fn blank() -> Self {
+        Rel::empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

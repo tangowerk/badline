@@ -1314,6 +1314,160 @@ impl Dos {
     }
 }
 
+impl crate::state::Field for Storage {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        let tag = match self {
+            Storage::Empty => 0,
+            Storage::Image { .. } => 1,
+            Storage::Host(_) => 2,
+        };
+        let t = s.tag(tag, 3);
+        if s.loading() && t != tag {
+            *self = match t {
+                0 => Storage::Empty,
+                1 => Storage::Image {
+                    img: Image::blank(),
+                    write_protect: false,
+                    dirty: false,
+                },
+                _ => Storage::Host(HostDir::default()),
+            };
+        }
+        match self {
+            Storage::Empty => {}
+            Storage::Image {
+                img,
+                write_protect,
+                dirty,
+            } => {
+                img.field(s);
+                write_protect.field(s);
+                dirty.field(s);
+            }
+            Storage::Host(h) => h.field(s),
+        }
+    }
+}
+
+impl crate::state::Field for Chan {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        use crate::state::{Blank, Field as F};
+        let tag = match self {
+            Chan::Closed => 0,
+            Chan::Read { .. } => 1,
+            Chan::Write { .. } => 2,
+            Chan::Direct { .. } => 3,
+            Chan::Rel { .. } => 4,
+        };
+        let t = s.tag(tag, 5);
+        if s.loading() && t != tag {
+            *self = match t {
+                0 => Chan::Closed,
+                1 => Chan::Read {
+                    data: Vec::new(),
+                    pos: 0,
+                },
+                2 => Chan::Write {
+                    name: Vec::new(),
+                    ftype: 0,
+                    data: Vec::new(),
+                    replace: false,
+                },
+                3 => Chan::Direct {
+                    buf: 0,
+                    ptr: 0,
+                    lim: 0,
+                    first: None,
+                },
+                _ => Chan::Rel {
+                    rel: Box::new(Rel::blank()),
+                    rec: 0,
+                    pos: 0,
+                    wbuf: Vec::new(),
+                },
+            };
+        }
+        match self {
+            Chan::Closed => {}
+            Chan::Read { data, pos } => {
+                data.field(s);
+                F::field(pos, s);
+            }
+            Chan::Write {
+                name,
+                ftype,
+                data,
+                replace,
+            } => {
+                name.field(s);
+                F::field(ftype, s);
+                data.field(s);
+                replace.field(s);
+            }
+            Chan::Direct {
+                buf,
+                ptr,
+                lim,
+                first,
+            } => {
+                F::field(buf, s);
+                F::field(ptr, s);
+                F::field(lim, s);
+                first.field(s);
+            }
+            Chan::Rel {
+                rel,
+                rec,
+                pos,
+                wbuf,
+            } => {
+                rel.field(s);
+                F::field(rec, s);
+                F::field(pos, s);
+                wbuf.field(s);
+            }
+        }
+    }
+}
+
+impl crate::state::Blank for Chan {
+    fn blank() -> Self {
+        Chan::Closed
+    }
+}
+
+impl crate::state::Field for Listen {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        let (tag, mut v) = match *self {
+            Listen::None => (0, 0u8),
+            Listen::Name(x) => (1, x),
+            Listen::Data(x) => (2, x),
+        };
+        let t = s.tag(tag, 3);
+        v.field(s);
+        *self = match t {
+            0 => Listen::None,
+            1 => Listen::Name(v),
+            _ => Listen::Data(v),
+        };
+    }
+}
+
+crate::fields!(Dos {
+    storage,
+    chans,
+    cmd,
+    status,
+    status_pos,
+    listen,
+    name,
+    rom,
+    ram,
+    mem_reply,
+    device,
+    fresh,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

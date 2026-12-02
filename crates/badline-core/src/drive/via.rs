@@ -673,6 +673,45 @@ impl Via {
     }
 }
 
+crate::fields!(Via {
+    ora,
+    orb,
+    ddra,
+    ddrb,
+    pa_in,
+    pb_in,
+    ira_latch,
+    irb_latch,
+    t1_counter,
+    t1_latch,
+    t2_counter,
+    t2_latch_lo,
+    sr,
+    acr,
+    pcr,
+    ifr,
+    ier,
+    t1_load,
+    t1_reload,
+    t1_armed,
+    t1_pb7,
+    t2_load,
+    t2_armed,
+    pb6_prev,
+    t2_pulse_mode,
+    sr_count,
+    sr_phase,
+    ca1,
+    cb1,
+    ca2_hs,
+    cb2_hs,
+    ca2_pulse,
+    cb2_pulse,
+    events,
+    lazy,
+    quiet,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

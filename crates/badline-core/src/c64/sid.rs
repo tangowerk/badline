@@ -1293,6 +1293,107 @@ impl Sid {
     }
 }
 
+crate::fields!(BoardLp {
+    on,
+    b0,
+    b1,
+    a1,
+    x1,
+    y1
+});
+crate::unit_enum!(Board {
+    Auto,
+    B250407,
+    B250469,
+    Off
+});
+crate::unit_enum!(SidModel { Mos6581, Mos8580 });
+crate::unit_enum!(EnvState {
+    Attack,
+    Decay,
+    Release
+});
+
+crate::fields!(Voice {
+    freq,
+    pw,
+    ctrl,
+    ad,
+    sr,
+    acc,
+    lfsr,
+    noise_latch,
+    noise_pipe,
+    test_cycles,
+    wave0_cycles,
+    msb_rising,
+    out,
+    env,
+    state,
+    rate_cnt,
+    exp_cnt,
+    exp_period,
+    hold_zero,
+    gate_hist,
+    gate_seen,
+    env_prev,
+    att_hist,
+    rel_hist,
+    m_tri,
+    m_saw,
+    m_pulse,
+    m_noise,
+    ring,
+    table,
+    saw_pulldown,
+    noise_combo,
+    model,
+    noise_cache,
+    release_phase,
+    period,
+    period_dirty,
+    busy,
+    pulse_prev,
+});
+
+crate::fields!(Sid {
+    voices,
+    osc3_prev,
+    fc,
+    res_filt,
+    mode_vol,
+    v3_mute,
+    digiboost,
+    pot_in,
+    pot_old,
+    pot_at,
+    v3_keep,
+    lockstep,
+    output,
+    filter,
+    direct_mask,
+    filter_mask,
+    filter_on,
+    direct_dc,
+    routed_dc,
+    direct,
+    mix_n,
+    dc_mark,
+    time,
+    bus_value,
+    bus_time,
+    rate,
+    phase,
+    sum,
+    n,
+    hp_a,
+    hp_x,
+    hp_y,
+    board,
+    lp,
+    samples,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

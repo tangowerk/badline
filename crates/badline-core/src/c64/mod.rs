@@ -994,6 +994,100 @@ impl Machine for C64 {
     }
 }
 
+impl C64 {
+    /// Save the whole machine (see [`crate::state`]). Debugger breakpoints are not part of
+    /// the state; nothing is synced, so saving never changes the run.
+    pub fn save_state(&mut self) -> Vec<u8> {
+        crate::state::save(crate::state::MachineKind::C64, |s| self.snap(s))
+    }
+
+    /// A machine from a state written by [`C64::save_state`] (breakpoints empty).
+    pub fn from_state(data: &[u8]) -> Result<C64, crate::state::StateError> {
+        use crate::state::Blank;
+        let mut c = C64::new(Roms::blank());
+        crate::state::load(data, crate::state::MachineKind::C64, |s| c.snap(s))?;
+        Ok(c)
+    }
+
+    fn snap(&mut self, s: &mut crate::state::Snap) {
+        use crate::state::Field;
+        let C64 {
+            cpu,
+            bus,
+            breakpoints: _,
+            typer,
+            tod_phase,
+            lightpen,
+            trap_check,
+        } = self;
+        let C64Bus {
+            ram,
+            color,
+            roms,
+            port,
+            game,
+            exrom,
+            cart,
+            vic_rom_sel,
+            vic_rom_banks,
+            vic2_rom_sel,
+            vic2_rom_banks,
+            vic2_open,
+            vic,
+            sid,
+            cia1,
+            cia2,
+            input,
+            iec,
+            exit_code,
+            phi1_data,
+            cpu_data,
+            now,
+            pot_mux,
+            map,
+            tape,
+            tape_next,
+        } = bus;
+        s.chunk(*b"ROMS", |s| roms.field(s));
+        s.chunk(*b"CPU ", |s| cpu.field(s));
+        s.chunk(*b"RAM ", |s| {
+            ram.field(s);
+            color.field(s);
+        });
+        s.chunk(*b"BUS ", |s| {
+            port.field(s);
+            game.field(s);
+            exrom.field(s);
+            vic_rom_sel.field(s);
+            vic_rom_banks.field(s);
+            vic2_rom_sel.field(s);
+            vic2_rom_banks.field(s);
+            vic2_open.field(s);
+            exit_code.field(s);
+            phi1_data.field(s);
+            cpu_data.field(s);
+            now.field(s);
+            pot_mux.field(s);
+            map.field(s);
+            tape_next.field(s);
+            tod_phase.field(s);
+            trap_check.field(s);
+        });
+        s.chunk(*b"VIC ", |s| vic.field(s));
+        s.chunk(*b"SID ", |s| sid.field(s));
+        s.chunk(*b"CIA1", |s| cia1.field(s));
+        s.chunk(*b"CIA2", |s| cia2.field(s));
+        s.chunk(*b"INPT", |s| {
+            input.field(s);
+            typer.field(s);
+            lightpen.field(s);
+        });
+        s.chunk(*b"IEC ", |s| iec.field(s));
+        s.chunk(*b"CART", |s| cart.field(s));
+        s.chunk(*b"TAPE", |s| tape.field(s));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

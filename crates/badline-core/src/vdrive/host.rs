@@ -142,6 +142,75 @@ impl HostDir {
     }
 }
 
+crate::fields!(HostFile {
+    host_name,
+    name,
+    ftype,
+    data
+});
+
+impl crate::state::Blank for HostFile {
+    fn blank() -> Self {
+        HostFile {
+            host_name: String::new(),
+            name: Vec::new(),
+            ftype: 0,
+            data: Vec::new(),
+        }
+    }
+}
+
+impl crate::state::Field for HostChange {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        let tag = match self {
+            HostChange::Write { .. } => 0,
+            HostChange::Delete { .. } => 1,
+            HostChange::Rename { .. } => 2,
+        };
+        let t = s.tag(tag, 3);
+        if s.loading() && t != tag {
+            *self = match t {
+                0 => HostChange::Write {
+                    host_name: String::new(),
+                    data: Vec::new(),
+                },
+                1 => HostChange::Delete {
+                    host_name: String::new(),
+                },
+                _ => HostChange::Rename {
+                    from: String::new(),
+                    to: String::new(),
+                },
+            };
+        }
+        match self {
+            HostChange::Write { host_name, data } => {
+                host_name.field(s);
+                data.field(s);
+            }
+            HostChange::Delete { host_name } => host_name.field(s),
+            HostChange::Rename { from, to } => {
+                from.field(s);
+                to.field(s);
+            }
+        }
+    }
+}
+
+impl crate::state::Blank for HostChange {
+    fn blank() -> Self {
+        HostChange::Delete {
+            host_name: String::new(),
+        }
+    }
+}
+
+crate::fields!(HostDir {
+    title,
+    files,
+    changes
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

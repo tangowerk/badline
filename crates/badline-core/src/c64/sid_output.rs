@@ -272,6 +272,32 @@ impl Output {
     }
 }
 
+crate::fields!(OutputProfile {
+    wave_ladder,
+    wave_curve,
+    env_ladder,
+    env_curve,
+    zero,
+    direct_dc,
+    filter_dc,
+    load,
+    vol_gain,
+    vol_offset,
+    comp_knee,
+    comp_slope,
+    comp_width,
+    poly,
+    out_gain,
+});
+
+crate::fields!(Output {
+    profile,
+    wave,
+    env,
+    direct_dc,
+    filter_dc
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

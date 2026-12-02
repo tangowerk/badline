@@ -528,6 +528,76 @@ impl Filter {
     }
 }
 
+crate::fields!(FilterProfile {
+    base,
+    span,
+    knee,
+    width,
+    sat,
+    bits,
+    f0_fc,
+    q,
+    q_fc,
+    loss_fc,
+    gl_fc,
+    gb_fc,
+    gh_fc,
+    level,
+});
+
+crate::fields!(Level {
+    mu_ref,
+    sigma_ref,
+    route_dc,
+    knee_shift,
+    knee_widen,
+    width_floor,
+    q_dc,
+    q_at,
+    q_width,
+    gl_dc,
+    gl_sigma,
+    gh_dc,
+    gh_sigma,
+});
+
+impl crate::state::Field for Smooth {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        self.0.field(s);
+    }
+}
+
+crate::fields!(Filter {
+    profile,
+    lp,
+    bp,
+    w,
+    d,
+    wd,
+    c,
+    out_scale,
+    acc,
+    pending,
+    fc,
+    res,
+    mode,
+    set_dac,
+    set_f0_corr,
+    set_q,
+    set_k,
+    set_gains,
+    sx,
+    sxx,
+    blk,
+    mu,
+    m2,
+    routed,
+    op,
+    dc_corr,
+    lp_dc,
+    mark,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -827,6 +827,73 @@ impl Cia {
     }
 }
 
+crate::unit_enum!(CiaModel { Old, New });
+
+crate::fields!(Timer {
+    counter,
+    latch,
+    cr,
+    pipe,
+    load_next,
+    load_now,
+    swallow,
+    oneshot_prev,
+    toggle,
+    underflow,
+});
+
+crate::fields!(Tod {
+    time,
+    alarm,
+    latch,
+    stopped,
+    alarm_eq,
+    div
+});
+
+crate::fields!(Serial {
+    sdr,
+    shift,
+    busy,
+    edges,
+    pending,
+    started_now,
+    flag_pipe,
+    arm_set,
+    arm_clr,
+    armed,
+    active,
+    capture_in,
+    resid,
+});
+
+crate::fields!(Cia {
+    model,
+    pra,
+    prb,
+    ddra,
+    ddrb,
+    ta,
+    tb,
+    tod,
+    icr,
+    imr,
+    irq,
+    irq_next,
+    ir,
+    clr_read,
+    clr_due,
+    ir_next,
+    imr_trigger,
+    icr_read,
+    imr_clear_write,
+    pend,
+    cnt,
+    serial,
+    time,
+    quiet_end,
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;

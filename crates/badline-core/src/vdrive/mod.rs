@@ -408,3 +408,78 @@ impl VDrive {
         }
     }
 }
+
+impl crate::state::Field for State {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        use State::*;
+        // Every variant as (tag, byte payload, cycle payload).
+        let (tag, mut b, mut t) = match *self {
+            Idle => (0, 0u8, 0u64),
+            RxClkLow => (1, 0, 0),
+            RxClkHigh => (2, 0, 0),
+            RxReadyAt(t) => (3, 0, t),
+            RxReady(t) => (4, 0, t),
+            RxEoiAck(t) => (5, 0, t),
+            RxEoiWait => (6, 0, 0),
+            RxBitLow(b) => (7, b, 0),
+            RxBitHigh(b) => (8, b, 0),
+            RxAck(t) => (9, 0, t),
+            TxTurn(t) => (10, 0, t),
+            TxReadyAt(t) => (11, 0, t),
+            TxReady => (12, 0, 0),
+            TxEoiLow => (13, 0, 0),
+            TxEoiHigh => (14, 0, 0),
+            TxStart(t) => (15, 0, t),
+            TxSetup(b, t) => (16, b, t),
+            TxValid(b, t) => (17, b, t),
+            TxAck(t) => (18, 0, t),
+            TxNoData => (19, 0, 0),
+        };
+        let tag = s.tag(tag, 20);
+        b.field(s);
+        t.field(s);
+        *self = match tag {
+            0 => Idle,
+            1 => RxClkLow,
+            2 => RxClkHigh,
+            3 => RxReadyAt(t),
+            4 => RxReady(t),
+            5 => RxEoiAck(t),
+            6 => RxEoiWait,
+            7 => RxBitLow(b),
+            8 => RxBitHigh(b),
+            9 => RxAck(t),
+            10 => TxTurn(t),
+            11 => TxReadyAt(t),
+            12 => TxReady,
+            13 => TxEoiLow,
+            14 => TxEoiHigh,
+            15 => TxStart(t),
+            16 => TxSetup(b, t),
+            17 => TxValid(b, t),
+            18 => TxAck(t),
+            _ => TxNoData,
+        };
+    }
+}
+
+crate::fields!(VDrive {
+    device,
+    dos,
+    traps,
+    state,
+    clk_out,
+    data_out,
+    atn,
+    listening,
+    talking,
+    talk_sa,
+    byte,
+    eoi,
+});
+
+impl crate::state::Blank for VDrive {
+    fn blank() -> Self {
+        VDrive::new(8)
+    }
+}
