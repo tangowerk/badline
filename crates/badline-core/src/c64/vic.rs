@@ -186,7 +186,14 @@ pub const VISIBLE_H: usize = 272;
 /// at $1000-$1FFF in banks 0 and 2, and the 4-bit color RAM on its own bus.
 pub struct VicMem<'a> {
     pub ram: &'a [u8; 0x10000],
+    /// ROM the VIC sees instead of RAM: the character ROM at $1000-$1FFF of banks
+    /// 0 and 2, or in Ultimax mode the upper 4K of the cartridge's ROMH at
+    /// $3000-$3FFF of every bank.
     pub chargen: &'a [u8; 0x1000],
+    /// Address bits 12-13 that select `chargen` ($1000, Ultimax $3000).
+    pub rom_sel: u16,
+    /// Bank bits that must be clear for `chargen` to show ($4000, Ultimax 0).
+    pub rom_banks: u16,
     pub color: &'a [u8; 0x400],
     /// Bank base ($0000, $4000, $8000, $C000).
     pub bank: u16,
@@ -198,7 +205,7 @@ impl VicMem<'_> {
     #[inline]
     pub fn read(&self, addr: u16) -> u8 {
         let a = addr & 0x3FFF;
-        if a & 0x3000 == 0x1000 && self.bank & 0x4000 == 0 {
+        if a & 0x3000 == self.rom_sel && self.bank & self.rom_banks == 0 {
             self.chargen[(a & 0x0FFF) as usize]
         } else {
             self.ram[(self.bank | a) as usize]
@@ -1793,6 +1800,8 @@ mod tests {
             VicMem {
                 ram: &self.ram,
                 chargen: &self.chargen,
+                rom_sel: 0x1000,
+                rom_banks: 0x4000,
                 color: &self.color,
                 bank: 0,
                 cpu_data: 0xFF,

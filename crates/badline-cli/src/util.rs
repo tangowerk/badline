@@ -201,3 +201,35 @@ pub fn save_vdrive_disk(
         path.display()
     ))
 }
+
+/// Read a .crt file into a pluggable cartridge.
+pub fn load_cartridge(
+    path: &std::path::Path,
+) -> Result<badline_core::c64::cart::Cartridge, String> {
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let crt = badline_core::media::crt::Crt::parse(&data)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    badline_core::c64::cart::Cartridge::from_crt(&crt)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Entry `n` of a T64 archive as PRG, plus a listing of all entries.
+pub fn t64_entry(path: &std::path::Path, n: usize) -> Result<(Vec<u8>, String), String> {
+    let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let t = badline_core::media::t64::T64::parse(&data)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut list = format!("T64 \"{}\":\n", t.name);
+    for (i, e) in t.entries.iter().enumerate() {
+        list.push_str(&format!(
+            "  {i}: \"{}\" ${:04X}-${:04X}\n",
+            e.display_name(),
+            e.start,
+            (e.start as usize + e.data.len()).saturating_sub(1)
+        ));
+    }
+    let e = t
+        .entries
+        .get(n)
+        .ok_or(format!("{}: no entry {n}", path.display()))?;
+    Ok((e.to_prg(), list))
+}

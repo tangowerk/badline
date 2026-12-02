@@ -24,7 +24,7 @@ const WARN: Color32 = Color32::from_rgb(0xFF, 0xCF, 0x7A);
 pub const STATUS_H: f32 = 24.0;
 
 /// File types the browser offers.
-pub const MEDIA_EXT: [&str; 6] = ["prg", "d64", "g64", "scp", "p64", "sid"];
+pub const MEDIA_EXT: [&str; 8] = ["prg", "t64", "crt", "d64", "g64", "scp", "p64", "sid"];
 const DISK_EXT: [&str; 4] = ["d64", "g64", "scp", "p64"];
 
 fn pixel() -> FontFamily {
@@ -492,6 +492,9 @@ impl Ui {
                 None => self.autostart(st, cfg, p),
             }
         }
+        if self.pick_for.is_none() {
+            self.cart_and_t64(ui, st);
+        }
         if self.pick_for.is_none() && !cfg.recent.is_empty() {
             ui.add_space(10.0);
             heading(ui, "Recent", "click autostarts");
@@ -521,6 +524,47 @@ impl Ui {
             });
             if let Some(p) = open {
                 self.autostart(st, cfg, p);
+            }
+        }
+    }
+
+    /// Plugged cartridge (eject) and the entries of the last T64 (pick one).
+    fn cart_and_t64(&mut self, ui: &mut egui::Ui, st: &Status) {
+        if let Some((name, kind)) = &st.cart {
+            ui.add_space(10.0);
+            heading(ui, "Cartridge", kind);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(name).monospace());
+                if ui.button(px("Eject (power cycle)", 14.0)).clicked() {
+                    self.emu(Cmd::EjectCart);
+                }
+            });
+        }
+        if let Some((path, names)) = &st.t64
+            && names.len() > 1
+        {
+            ui.add_space(10.0);
+            let file = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            heading(ui, "T64 entries", &format!("{file} · click autostarts"));
+            let mut pick = None;
+            egui::Grid::new("t64").striped(true).show(ui, |ui| {
+                for (i, n) in names.iter().enumerate() {
+                    ui.label(RichText::new(format!("{}", i + 1)).monospace().color(MUTED));
+                    if ui
+                        .add(egui::Button::new(RichText::new(n).monospace()).frame(false))
+                        .clicked()
+                    {
+                        pick = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+            if let Some(i) = pick {
+                let p = path.clone();
+                self.guarded(st, &[8, 9], Pending::Emu(Cmd::OpenT64(p, i)));
             }
         }
     }

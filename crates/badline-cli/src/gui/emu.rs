@@ -113,6 +113,10 @@ pub struct Status {
     pub underruns: u64,
     pub autostart: bool,
     pub joy: [u8; 2],
+    /// Plugged cartridge: (name, hardware type).
+    pub cart: Option<(String, String)>,
+    /// Last opened T64 archive and its entry names (pick another entry from it).
+    pub t64: Option<(PathBuf, Vec<String>)>,
 }
 
 /// State shared between the emulation and render threads.
@@ -162,6 +166,10 @@ pub enum Cmd {
     /// Put an image (or, for a virtual drive, a folder) into a drive, no reset.
     Insert(u8, PathBuf),
     Eject(u8),
+    /// Pull the cartridge out (power cycle without it).
+    EjectCart,
+    /// Autostart entry `n` of a T64 archive.
+    OpenT64(PathBuf, usize),
     /// Write the drive's disk back to its file (D64 only if clean, else G64 beside it).
     Save(u8),
     /// Forget the drive's changes (no prompt any more).
@@ -236,6 +244,7 @@ pub struct Emu {
     led_mark: [(u64, u64); 2],
     listings: [Option<Listing>; 2],
     status_t: Instant,
+    t64: Option<(PathBuf, Vec<String>)>,
 }
 
 impl Emu {
@@ -275,6 +284,7 @@ impl Emu {
             led_mark: [(0, 0); 2],
             listings: [None, None],
             status_t: Instant::now(),
+            t64: None,
         };
         emu.power_cycle();
         emu.rebase();
@@ -422,6 +432,13 @@ impl Emu {
             underruns: self.audio.underruns(),
             autostart: self.autostart.is_some(),
             joy: self.joy,
+            cart: self
+                .c64
+                .bus
+                .cart
+                .as_ref()
+                .map(|c| (c.name.clone(), c.kind.name().to_string())),
+            t64: self.t64.clone(),
             ..Status::default()
         };
         for i in 0..2 {
@@ -502,6 +519,16 @@ impl Emu {
                 self.eject(dev);
                 Ok(())
             }
+            Cmd::EjectCart => {
+                self.c64.bus.set_cartridge(None);
+                self.autostart = None;
+                self.power_cycle();
+                self.update_warp();
+                Ok(())
+            }
+            Cmd::OpenT64(path, n) => self
+                .open_t64(&path, n)
+                .map_err(|e| format!("{}: {e}", path.display())),
             Cmd::Save(dev) => self.save(dev),
             Cmd::Discard(dev) => {
                 self.discard(dev);
@@ -610,7 +637,13 @@ impl Emu {
     /// Fresh machine with the configured drives; disks stay where they were.
     fn power_cycle(&mut self) {
         let media = [self.take_media(8), self.take_media(9)];
+        // The cartridge stays plugged in (with its state, e.g. flash contents).
+        let cart = self.c64.bus.cart.take();
         self.c64 = C64::new(self.setup.roms.clone());
+        if let Some(mut c) = cart {
+            c.reset(0);
+            self.c64.bus.set_cartridge(Some(*c));
+        }
         self.c64.set_sid_model(self.setup.sid);
         self.c64.set_sid_board(self.setup.board);
         self.c64.set_sid_digiboost(self.setup.digiboost);
@@ -878,6 +911,19 @@ impl Emu {
             .unwrap_or_default();
         let file = match ext.as_str() {
             "prg" => AutoFile::Prg(data),
+            "t64" => return self.open_t64(path, 0),
+            "crt" => {
+                let crt = badline_core::media::crt::Crt::parse(&data)?;
+                let cart = badline_core::c64::cart::Cartridge::from_crt(&crt)?;
+                self.c64.bus.set_cartridge(Some(cart));
+                self.shared.message.lock().unwrap().take();
+                self.autostart = None;
+                self.power_cycle();
+                self.c64.bus.input.release_all();
+                self.c64.bus.input.restore = false;
+                self.update_warp();
+                return Ok(());
+            }
             "d64" | "g64" | "scp" | "p64" => {
                 let disk = Disk::from_image(&data)?;
                 if self.c64.drive(8).is_none() && self.c64.vdrive(8).is_none() {
@@ -906,6 +952,32 @@ impl Emu {
         self.shared.message.lock().unwrap().take();
         self.autostart = Some(Autostart {
             file: Some(file),
+            load_cmd: None,
+            typing: Vec::new(),
+            deadline: AUTOSTART_MAX_CYCLES,
+        });
+        self.power_cycle();
+        self.c64.bus.input.release_all();
+        self.c64.bus.input.restore = false;
+        self.update_warp();
+        Ok(())
+    }
+
+    /// Autostart entry `n` of a T64 archive (injected like a PRG).
+    fn open_t64(&mut self, path: &Path, n: usize) -> Result<(), String> {
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        let t = badline_core::media::t64::T64::parse(&data)?;
+        let e = t
+            .entries
+            .get(n)
+            .ok_or(format!("T64 has no entry {}", n + 1))?;
+        self.t64 = Some((
+            path.to_path_buf(),
+            t.entries.iter().map(|e| e.display_name()).collect(),
+        ));
+        self.shared.message.lock().unwrap().take();
+        self.autostart = Some(Autostart {
+            file: Some(AutoFile::Prg(e.to_prg())),
             load_cmd: None,
             typing: Vec::new(),
             deadline: AUTOSTART_MAX_CYCLES,

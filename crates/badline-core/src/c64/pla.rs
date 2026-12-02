@@ -107,15 +107,15 @@ pub fn decode(l: Lines) -> Map {
         read[0xA] = RomH;
         read[0xB] = RomH;
     }
-    // $D000-$DFFF: I/O or character ROM.
-    let d_visible = if l.game { lo || hi } else { hi };
-    if d_visible {
-        if l.charen {
-            read[0xD] = Io;
-            write[0xD] = Io;
-        } else {
-            read[0xD] = Char;
-        }
+    // $D000-$DFFF: I/O when CHAREN and (LORAM or HIRAM) – also with a 16K cartridge
+    // (mode 5: LORAM, CHAREN, no HIRAM = I/O, the PLA's I/O terms don't depend on
+    // GAME there); character ROM when not CHAREN and (LORAM or HIRAM), but with a 16K
+    // cartridge only with HIRAM (PLA equations, Giesel).
+    if l.charen && (lo || hi) {
+        read[0xD] = Io;
+        write[0xD] = Io;
+    } else if !l.charen && (hi || (lo && l.game)) {
+        read[0xD] = Char;
     }
     // $E000-$FFFF: KERNAL.
     if hi {
@@ -163,7 +163,11 @@ mod tests {
         // 16K cartridge (EXROM=0 GAME=0).
         assert_eq!(row(7), [Ram, RomL, RomH, Ram, Io, Kernal]);
         assert_eq!(row(6), [Ram, Ram, RomH, Ram, Io, Kernal]);
-        assert_eq!(row(5), [Ram, Ram, Ram, Ram, Ram, Ram]);
+        // LORAM + CHAREN without HIRAM: I/O stays visible (Super Bread Box relies on it,
+        // runs on x64sc); without CHAREN no character ROM.
+        assert_eq!(row(5), [Ram, Ram, Ram, Ram, Io, Ram]);
+        assert_eq!(row(1), [Ram, Ram, Ram, Ram, Ram, Ram]);
+        assert_eq!(row(4), [Ram, Ram, Ram, Ram, Ram, Ram]);
         assert_eq!(row(3), [Ram, RomL, RomH, Ram, Char, Kernal]);
         // Ultimax (EXROM=1 GAME=0), independent of the port lines.
         for mode in 16..24 {
