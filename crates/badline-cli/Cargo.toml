@@ -31,7 +31,13 @@ bytemuck = { version = "1", features = ["derive"], optional = true }
 gilrs = { version = "0.11", optional = true }
 serde = { workspace = true, optional = true }
 toml = { version = "1", optional = true }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+sevenz-rust2 = { version = "0.27", default-features = false }
 
 [features]
 default = ["gui"]
 gui = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:cpal", "dep:pollster", "dep:bytemuck", "dep:gilrs", "dep:serde", "dep:toml"]
+
+[dev-dependencies]
+# Tests build 7z archives.
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["compress", "util"] }

@@ -2,6 +2,7 @@
 //! runner (shared by the `badline` binary and its integration tests) and the desktop
 //! frontend (feature `gui`).
 
+pub mod archive;
 pub mod audio;
 pub mod fastloaders;
 #[cfg(feature = "gui")]
