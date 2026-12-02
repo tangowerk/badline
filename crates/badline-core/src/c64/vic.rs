@@ -809,8 +809,7 @@ impl Vic {
         let ctrl1 = self.ctrl1();
         let ecm = ctrl1 & 0x40 != 0;
         let bmm = ctrl1 & 0x20 != 0;
-        // BMM cleared by the previous cycle's write (ECM has no such effect here:
-        // vicii_reg_timing/videomode-z vs modesplit/videomode-x disagree).
+        // BMM cleared by the previous cycle's write.
         let bmm_fell = self.g_ctrl & !ctrl1 & 0x20 != 0;
         let (data, c) = if display {
             let c = self.vmatrix[self.vmli as usize];
@@ -825,9 +824,22 @@ impl Vic {
                 // already have, bits 3-7, 10 and 11 still come from the bitmap address
                 // (fitted to 18 cases in videomode2/-v/-x/-y and vicii_reg_timing, all
                 // real-6569 references; verify).
-                addr = (ch_addr & 0x3307) | (bm_addr & 0x0CF8);
+                // With ECM set bit 11 has switched too (modesplit, 25 cases; verify).
+                addr = if ecm {
+                    (ch_addr & 0x3B07) | (bm_addr & 0x04F8)
+                } else {
+                    (ch_addr & 0x3307) | (bm_addr & 0x0CF8)
+                };
             }
+            let ecm_fell = self.g_ctrl & !ctrl1 & 0x40 != 0;
             if ecm {
+                addr &= 0x39FF;
+            } else if ecm_fell && self.g_ctrl & 0x20 == 0 {
+                // ECM cleared by the previous cycle's write while the address was a
+                // character address: the character pointer stays masked one more
+                // g-access (modesplit, real-6569 breadbin reference; the "unsafe"
+                // vicii_reg_timing reference disagrees, videomode-z has the bitmap case
+                // without it).
                 addr &= 0x39FF;
             }
             self.vc = (self.vc + 1) & 0x3FF;
@@ -1287,13 +1299,14 @@ impl Vic {
         }
     }
 
-    /// Window in which the mode bits changed, pixel by pixel (videomode, real 6569
-    /// references). Rising bits act faster than falling ones: ECM/BMM set act from
-    /// pixel 4, cleared from pixel 6. MCM switches the sequencer between bits and pairs
-    /// at pixel 5 when set (that pixel already shows the next pair) and at pixel 4 when
-    /// cleared (pixel 5 repeats pixel 4's bit, out of an invalid mode pixel 7 also
-    /// repeats pixel 6's); for the black output of the invalid modes MCM counts from
-    /// pixel 4 when set and from pixel 5 when cleared.
+    /// Window in which the mode bits changed, pixel by pixel (videomode, modesplit, real
+    /// 6569 references). Rising bits act faster than falling ones: ECM/BMM set act from
+    /// pixel 4, cleared from pixel 6 (BMM cleared with ECM staying set: pixel 5). MCM
+    /// switches the sequencer at pixel 4: when set, pixels 4-6 show the high bit alone
+    /// as a pair and pixel 6 starts the pair phase; when cleared, the second pixel of
+    /// each pair up to pixel 6 repeats the bit before it (out of an invalid mode pixel 7
+    /// too). For the black output of the invalid modes MCM counts from pixel 4 when set
+    /// and from pixel 5 when cleared, BMM from pixel 5 when cleared.
     #[cold]
     fn draw_gfx_split(&mut self, old: u8, new: u8, load_at: usize, bg: &[u8; 4]) -> (u64, u8) {
         let set = new & !old;
@@ -1316,27 +1329,38 @@ impl Vic {
                 };
                 if i < p { old & bit } else { new & bit }
             };
-            let em = at(0b100, 4, 6) | at(0b010, 4, 6);
-            let mcm = at(0b001, 5, 4);
-            let black = em & 0b100 != 0 && (em & 0b010 != 0 || at(0b001, 4, 5) != 0);
+            // BMM cleared while ECM stays set (invalid bitmap → ECM text): from pixel 5
+            // (modesplit), otherwise from pixel 6.
+            let bmm_off = if old & new & 0b100 != 0 { 5 } else { 6 };
+            let em = at(0b100, 4, 6) | at(0b010, 4, bmm_off);
+            let mcm = at(0b001, 4, 4);
+            let black = em & 0b100 != 0 && (at(0b010, 4, 5) != 0 || at(0b001, 4, 5) != 0);
             let (pal, mc) = Self::colors(em | mcm, self.shift_c, bg);
             if i == 4 {
                 was_mc = clr & 1 != 0 && Self::multicolor(old, self.shift_c);
             }
             let b = if mc {
-                if i == 5 && set & 1 != 0 {
-                    self.mc_pair = (self.shifter << 1) >> 6;
+                if set & 1 != 0 && (4..=6).contains(&i) {
+                    // MCM just set: pixels 4-6 show the high bit alone as a pair (low
+                    // bit still 0), pixel 6 starts the pair phase, so 7 holds it
+                    // (modesplit, real-6569 breadbin reference).
+                    self.mc_pair = (self.shifter >> 7) << 1;
+                    if i == 6 {
+                        self.mc_phase = false;
+                    }
                 } else if !self.mc_phase {
                     self.mc_pair = self.shifter >> 6;
                 }
                 self.mc_pair
-            } else if was_mc && (i == 5 || (i == 7 && old & 0b100 != 0)) {
-                // Pixel pairs after a multicolor character (videomode-v/-y/1/-z).
+            } else if was_mc && self.mc_phase && (i <= 6 || (i == 7 && old & 0b100 != 0)) {
+                // Pixel pairs after a multicolor character: the second pixel of each
+                // pair up to pixel 6 repeats the bit before it (videomode-v/-y/1/-z;
+                // odd XSCROLL: pixels 4 and 6, modesplit).
                 hold
             } else {
                 self.shifter >> 7
             };
-            hold = b;
+            hold = self.shifter >> 7;
             self.shifter <<= 1;
             self.mc_phase = !self.mc_phase;
             let px = if black { 0 } else { pal[b as usize] };

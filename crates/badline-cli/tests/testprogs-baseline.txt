@@ -30,7 +30,6 @@ SID/wb_testsuite/noise_writeback_check_E_to_C_old.prg+sid-old | vice-fails | exi
 SID/wb_testsuite/noise_writeback_check_F_to_C_old.prg+sid-old | vice-fails | exit code $FF
 SID/wf12nsr/wf12nsr-8580.prg+sid-new | vice-fails | exit code $FF
 SID/wf12nsr/wf12nsr.prg+sid-old | vice-fails | exit code $FF
-VICII/split-tests/modesplit/modesplit.prg:screenshot+vicii-pal+vicii-old | vice-fails | 3932 pixels differ, first at (297, 42)
 VICII/spritesplit/ss-hires-mc-exp.prg:screenshot+vicii-pal+vicii-old | vice-fails | 2090 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-hires-mc.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1001 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-mc-hires-exp.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1056 pixels differ, first at (121, 16)
