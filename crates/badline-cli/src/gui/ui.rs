@@ -243,7 +243,29 @@ impl Ui {
     }
 
     /// Autostart `path` (asks first if it replaces a changed disk in #8).
+    /// A zip/7z with exactly one C64 medium becomes that medium (extracted); other
+    /// archives open in the Media page's browser (returns `None`). Plain files pass.
+    pub fn open_archive(&mut self, path: PathBuf) -> Option<PathBuf> {
+        if !crate::archive::is_archive(&path) {
+            return Some(path);
+        }
+        if let Ok([one]) = crate::archive::media(&path, &MEDIA_EXT).as_deref()
+            && let Ok(p) = crate::archive::extract(&path, one, &archive_cache())
+        {
+            return Some(p);
+        }
+        // Several media, none, or an error (shown in the browser).
+        self.browser.cd(path);
+        self.page = Page::Media;
+        self.pick_for = None;
+        self.open = true;
+        None
+    }
+
     pub fn request_open(&mut self, st: &Status, path: PathBuf) {
+        let Some(path) = self.open_archive(path) else {
+            return;
+        };
         let devs: &[u8] = if has_ext(&path, &DISK_EXT) { &[8] } else { &[] };
         let cart = has_ext(&path, &["crt"]);
         self.guarded(st, devs, cart, Pending::Emu(Cmd::Open(path)));
@@ -1570,14 +1592,30 @@ pub fn has_ext(p: &Path, exts: &[&str]) -> bool {
 /// In-overlay file browser (no native dialogs: no GTK/portal dependency, same look
 /// everywhere, works on the Pi).
 pub struct FileBrowser {
+    /// Folder shown, or a zip/7z archive whose members are shown.
     pub dir: PathBuf,
     exts: Vec<String>,
-    entries: Vec<(String, bool)>,
+    entries: Vec<(String, Entry)>,
     selected: Option<usize>,
+    /// The selected archive member, extracted (see [`crate::archive::extract`]).
+    extracted: Option<PathBuf>,
     filter: String,
     error: Option<String>,
     /// Folders can be picked (virtual drive host folders, ROM folder).
     pub dirs_pickable: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Entry {
+    Dir,
+    /// zip/7z: opens like a folder.
+    Archive,
+    File,
+}
+
+/// Where archive members are extracted to before they are opened.
+pub fn archive_cache() -> PathBuf {
+    std::env::temp_dir().join("badline-archives")
 }
 
 impl FileBrowser {
@@ -1587,6 +1625,7 @@ impl FileBrowser {
             exts: exts.iter().map(|e| e.to_string()).collect(),
             entries: Vec::new(),
             selected: None,
+            extracted: None,
             filter: String::new(),
             error: None,
             dirs_pickable: false,
@@ -1595,27 +1634,48 @@ impl FileBrowser {
         b
     }
 
+    fn in_archive(&self) -> bool {
+        self.dir.is_file() && crate::archive::is_archive(&self.dir)
+    }
+
     pub fn refresh(&mut self) {
         self.entries.clear();
         self.selected = None;
+        self.extracted = None;
+        self.error = None;
+        if self.in_archive() {
+            let exts: Vec<&str> = self.exts.iter().map(String::as_str).collect();
+            match crate::archive::media(&self.dir, &exts) {
+                Ok(m) => self.entries = m.into_iter().map(|n| (n, Entry::File)).collect(),
+                Err(e) => self.error = Some(e),
+            }
+            return;
+        }
         match std::fs::read_dir(&self.dir) {
             Ok(rd) => {
-                self.error = None;
                 for e in rd.flatten() {
                     let name = e.file_name().to_string_lossy().into_owned();
                     if name.starts_with('.') {
                         continue;
                     }
-                    let is_dir = e.path().is_dir();
+                    let path = e.path();
                     let ext = Path::new(&name)
                         .extension()
                         .map(|x| x.to_string_lossy().to_ascii_lowercase());
-                    if is_dir || ext.is_some_and(|x| self.exts.contains(&x)) {
-                        self.entries.push((name, is_dir));
-                    }
+                    let kind = if path.is_dir() {
+                        Entry::Dir
+                    } else if !self.exts.is_empty() && crate::archive::is_archive(&path) {
+                        Entry::Archive
+                    } else if ext.is_some_and(|x| self.exts.contains(&x)) {
+                        Entry::File
+                    } else {
+                        continue;
+                    };
+                    self.entries.push((name, kind));
                 }
                 self.entries.sort_by(|a, b| {
-                    b.1.cmp(&a.1)
+                    (b.1 == Entry::Dir)
+                        .cmp(&(a.1 == Entry::Dir))
                         .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
                 });
             }
@@ -1623,25 +1683,50 @@ impl FileBrowser {
         }
     }
 
-    fn cd(&mut self, dir: PathBuf) {
+    /// Show `dir` (a folder or an archive).
+    pub fn cd(&mut self, dir: PathBuf) {
         self.dir = dir;
         self.filter.clear();
         self.refresh();
     }
 
     pub fn selected_path(&self) -> Option<PathBuf> {
+        if self.in_archive() {
+            return self.extracted.clone();
+        }
         match self.selected {
-            Some(i) => self.entries.get(i).map(|(n, _)| self.dir.join(n)),
+            Some(i) => self
+                .entries
+                .get(i)
+                .filter(|(_, k)| *k != Entry::Archive)
+                .map(|(n, _)| self.dir.join(n)),
             None if self.dirs_pickable => Some(self.dir.clone()),
             None => None,
         }
     }
 
+    /// Extract the archive member `name`; errors go to the error line.
+    fn extract(&mut self, name: &str) -> Option<PathBuf> {
+        match crate::archive::extract(&self.dir, name, &archive_cache()) {
+            Ok(p) => {
+                self.error = None;
+                Some(p)
+            }
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
+        }
+    }
+
     /// Draw; returns a path picked by double-click (files; folders only when
-    /// `dirs_pickable` – a double-click on a folder otherwise opens it).
+    /// `dirs_pickable` – a double-click on a folder otherwise opens it). Archives
+    /// open like folders; a picked member is extracted first.
     pub fn show(&mut self, ui: &mut egui::Ui, height: f32) -> Option<PathBuf> {
         let mut picked = None;
         let mut go = None;
+        let mut clicked = None;
+        let mut member = None;
         ui.horizontal(|ui| {
             if ui
                 .small_button(px("Up", 13.0))
@@ -1680,6 +1765,7 @@ impl FileBrowser {
             ui.label(RichText::new(e).color(WARN));
         }
         let filter = self.filter.to_lowercase();
+        let inside = self.in_archive();
         Frame::new()
             .fill(Color32::from_black_alpha(50))
             .corner_radius(6)
@@ -1691,37 +1777,45 @@ impl FileBrowser {
                     .auto_shrink(false)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        for (i, (name, is_dir)) in self.entries.iter().enumerate() {
+                        for (i, (name, kind)) in self.entries.iter().enumerate() {
                             if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
                                 continue;
                             }
-                            let text = if *is_dir {
-                                RichText::new(format!("{name}/")).color(ACCENT)
-                            } else {
-                                RichText::new(name.as_str())
+                            let text = match kind {
+                                Entry::Dir => RichText::new(format!("{name}/")).color(ACCENT),
+                                Entry::Archive => RichText::new(format!("{name} ▸")).color(ACCENT),
+                                Entry::File => RichText::new(name.as_str()),
                             };
                             let r = ui.add(
                                 egui::Button::selectable(self.selected == Some(i), text)
                                     .min_size(Vec2::new(ui.available_width(), 0.0)),
                             );
                             if r.clicked() {
-                                self.selected = Some(i);
+                                clicked = Some(i);
                             }
                             if r.double_clicked() {
                                 let p = self.dir.join(name);
-                                if *is_dir && !self.dirs_pickable {
-                                    go = Some(p);
-                                } else if *is_dir {
+                                match kind {
                                     // Folders open on double-click; picking one is
                                     // the Insert button with it selected.
-                                    go = Some(p);
-                                } else {
-                                    picked = Some(p);
+                                    Entry::Dir | Entry::Archive => go = Some(p),
+                                    Entry::File if inside => member = Some(name.clone()),
+                                    Entry::File => picked = Some(p),
                                 }
                             }
                         }
                     });
             });
+        if let Some(i) = clicked {
+            self.selected = Some(i);
+            if inside {
+                let name = self.entries[i].0.clone();
+                self.extracted = self.extract(&name);
+            }
+        }
+        if let Some(name) = member {
+            picked = self.extract(&name);
+        }
         if let Some(d) = go {
             self.cd(d);
         }

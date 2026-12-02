@@ -208,8 +208,10 @@ impl App {
                     digiboost: self.cfg.audio.digiboost,
                     ports: [0, 1].map(|p| self.cfg.input.port_device(p)),
                 };
-                let (tx, handle) =
-                    emu::spawn(setup, Arc::clone(&self.shared), self.opts.file.take());
+                // An archive on the command line: its only medium starts, else the
+                // overlay shows the members.
+                let file = self.opts.file.take().and_then(|f| self.ui.open_archive(f));
+                let (tx, handle) = emu::spawn(setup, Arc::clone(&self.shared), file);
                 self.tx = Some(tx);
                 self.emu = Some(handle);
                 self.rom_dialog = None;

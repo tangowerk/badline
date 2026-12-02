@@ -45,10 +45,12 @@ badline                    # open the window (empty C64 at the BASIC prompt)
 badline game.d64           # autostart a disk (.d64/.g64/.scp/.p64/.nib/.nbz), a .prg or a .sid tune
 ```
 
-Files can also be dropped onto the window. The picture is scaled sharply at the PAL
-pixel aspect, and Anti-Micro-Stuttering blends the 50 Hz frames to the display rate
-(`--no-anti-stutter`, `--integer-scale`, `--crop visible|full|window`). Audio drives
-the pacing, so there is no stutter and no crackling.
+Files can also be dropped onto the window; zip and 7z archives are browsed like
+folders (an archive with a single C64 medium starts it right away). The picture is
+scaled sharply at the PAL pixel aspect, and Anti-Micro-Stuttering blends the 50 Hz
+frames to the display rate (`--no-anti-stutter`, `--integer-scale`,
+`--crop visible|full|window`). Audio drives the pacing, so there is no stutter and
+no crackling.
 
 | Key | Action |
 |---|---|
