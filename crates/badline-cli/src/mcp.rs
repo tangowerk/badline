@@ -399,7 +399,17 @@ impl State {
                         if power_on {
                             self.sync_host_dirs()?;
                             self.host_dirs = [None, None];
-                            self.m = Mach::C64(new_c64(&self.roms_dir)?);
+                            // A plugged cartridge stays in (reset with the machine).
+                            let cart = match &mut self.m {
+                                Mach::C64(m) => m.bus.cart.take(),
+                                _ => None,
+                            };
+                            let mut fresh = new_c64(&self.roms_dir)?;
+                            if let Some(mut c) = cart {
+                                c.reset(0);
+                                fresh.bus.set_cartridge(Some(*c));
+                            }
+                            self.m = Mach::C64(fresh);
                             out.push_str("C64 powered on\n");
                         }
                         match a.get("cia").and_then(Value::as_str) {
@@ -601,6 +611,40 @@ impl State {
                     ));
                 }
                 let lower = path.to_ascii_lowercase();
+                if lower.ends_with(".crt") {
+                    let m = self.m.c64()?;
+                    let cart = util::load_cartridge(std::path::Path::new(&path))?;
+                    let desc = format!("{} cartridge \"{}\"", cart.kind.name(), cart.name);
+                    m.bus.set_cartridge(Some(cart));
+                    m.reset();
+                    return Ok(format!(
+                        "{desc} plugged in, machine reset (RAM kept) – use `run`, then `screenshot`; `cart` eject=true pulls it\n"
+                    ));
+                }
+                if lower.ends_with(".t64") {
+                    let m = self.m.c64()?;
+                    let entry = a.get("entry").map(num).transpose()?.unwrap_or(0) as usize;
+                    let (prg, list) = util::t64_entry(std::path::Path::new(&path), entry)?;
+                    let (start, end) = m.load_prg(&prg)?;
+                    out.push_str(&list);
+                    out.push_str(&format!(
+                        "injected entry {entry} at ${start:04X}-${:04X} (BASIC pointers set)\n",
+                        end.wrapping_sub(1)
+                    ));
+                    if flag("run") {
+                        let cmd = if start == 0x0801 {
+                            "RUN\n".to_string()
+                        } else {
+                            format!("SYS{start}\n")
+                        };
+                        if !m.type_text_buffered(&cmd, 20_000_000) {
+                            return Err("RUN not consumed – is BASIC at READY.?".into());
+                        }
+                        out.push_str(&format!("typed {}", cmd));
+                    }
+                    out.push_str(&util::regs_line(&m.cpu));
+                    return Ok(out);
+                }
                 if lower.ends_with(".d64")
                     || lower.ends_with(".g64")
                     || lower.ends_with(".scp")
@@ -637,6 +681,27 @@ impl State {
                 }
                 out.push_str(&util::regs_line(self.m.dynm().cpu()));
                 return Ok(out);
+            }
+            "cart" => {
+                let m = self.m.c64()?;
+                if flag("eject") {
+                    m.bus.set_cartridge(None);
+                    m.reset();
+                    return Ok("cartridge pulled out, machine reset\n".into());
+                }
+                m.bus.settle_cart();
+                return Ok(match &m.bus.cart {
+                    Some(c) => format!(
+                        "{} cartridge \"{}\": {} banks, bank {}, GAME {} EXROM {}\n",
+                        c.kind.name(),
+                        c.name,
+                        c.banks(),
+                        c.bank,
+                        if c.game { "high" } else { "low" },
+                        if c.exrom { "high" } else { "low" }
+                    ),
+                    None => "no cartridge\n".into(),
+                });
             }
             "keys" => {
                 let m = self.m.c64()?;
@@ -1227,8 +1292,10 @@ fn tool_list() -> Value {
     json!([
         {"name":"machine_reset","description":"Reset or switch the machine (breakpoints are kept). machine: 'c64' (default if ROMs present) or 'bare'. C64: reset button (RAM kept), power_on=true for a cold start, boot=true runs to READY. and returns the screen. Bare: CPU registers cleared, PC=$0000; clear_memory; hardware_reset runs the 7-cycle reset sequence via $FFFC.",
          "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"sid":{"type":"string","enum":["6581","8580"],"description":"SID chip revision: 6581 (default at power-on) or 8580"},"board":{"type":"string","enum":["auto","250407","250469","off"],"description":"Board audio output stage: auto (default; 6581 → 250407, 8580 → 250469) or off (chip output, AC coupled only)"},"digiboost":{"type":"boolean","description":"8580 digi boost (mixer DC hardware mod: $D418 sample playback audible); default off"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
-        {"name":"load_file","description":"Load a binary, .prg, .sid, .d64, .g64, .scp or .p64 from the local filesystem. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
-         "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"device":{"type":"integer","enum":[8,9]}},"required":["path"]}},
+        {"name":"load_file","description":"Load a binary, .prg, .t64, .crt, .sid, .d64, .g64, .scp or .p64 from the local filesystem. A .crt cartridge is plugged in and the machine reset (it stays in across machine_reset power_on; tool cart shows/ejects it). A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
+         "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"entry":{"type":"integer"},"device":{"type":"integer","enum":[8,9]}},"required":["path"]}},
+        {"name":"cart","description":"C64 expansion-port cartridge: shows the plugged cartridge (type, banks, current bank, GAME/EXROM lines); eject=true pulls it out and resets. Plug one in with load_file(.crt).",
+         "inputSchema":{"type":"object","properties":{"eject":{"type":"boolean"}}}},
         {"name":"audio","description":"C64: run `seconds` (default 5) and record the SID output as a mono 16-bit WAV at `rate` Hz (default 48000) to `path` (default /tmp/badline-audio.wav); returns peak/RMS level.",
          "inputSchema":{"type":"object","properties":{"seconds":{"type":"number"},"rate":{"type":"integer"},"path":{"type":"string"}}}},
         {"name":"sid_state","description":"C64: SID registers and internals per voice (accumulator, noise LFSR, waveform output, envelope value/state) plus filter registers.",

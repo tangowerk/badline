@@ -70,9 +70,17 @@ enum Cmd {
     },
     /// Boot a C64 (stock ROMs), optionally load a PRG and type text; print the screen.
     C64 {
-        /// PRG to load after boot (BASIC programs are started with RUN).
+        /// PRG (or T64 archive, see --t64-entry) to load after boot (BASIC programs
+        /// are started with RUN).
         #[arg(long)]
         prg: Option<String>,
+        /// Entry of a T64 given with --prg (0-based).
+        #[arg(long, default_value_t = 0)]
+        t64_entry: usize,
+        /// Cartridge (.crt) plugged in at power-on; the machine then runs the
+        /// cartridge instead of waiting for READY.
+        #[arg(long)]
+        cart: Option<PathBuf>,
         /// Text to type after boot (and after loading); `\n` = RETURN.
         #[arg(long = "type")]
         text: Option<String>,
@@ -332,6 +340,8 @@ fn main() -> ExitCode {
         } => run(&file, load, pc, max_cycles, trace),
         Cmd::C64 {
             prg,
+            t64_entry,
+            cart,
             text,
             cycles,
             screenshot,
@@ -357,7 +367,7 @@ fn main() -> ExitCode {
             ideal_drive,
             drive_seed,
         } => c64(
-            prg.as_deref(),
+            (prg.as_deref().map(|p| (p, t64_entry)), cart.as_deref()),
             text.as_deref(),
             cycles,
             roms.as_deref(),
@@ -537,7 +547,7 @@ struct DiskOpts {
 }
 
 fn c64(
-    prg: Option<&str>,
+    (prg, cart): (Option<(&str, usize)>, Option<&std::path::Path>),
     text: Option<&str>,
     cycles: u64,
     roms_dir: Option<&std::path::Path>,
@@ -553,6 +563,16 @@ fn c64(
     m.set_sid_digiboost(digiboost);
     for (i, d) in ports.into_iter().enumerate() {
         m.set_port_device(i, d);
+    }
+    if let Some(path) = cart {
+        let c = util::load_cartridge(path)?;
+        eprintln!(
+            "cartridge: {} \"{}\" ({} banks)",
+            c.kind.name(),
+            c.name,
+            c.banks()
+        );
+        m.bus.set_cartridge(Some(c));
     }
     let device = disk.drive.unwrap_or(8);
     if !(8..=9).contains(&device) {
@@ -594,7 +614,7 @@ fn c64(
             },
         );
     }
-    if !m.run_until_ready(10_000_000) {
+    if cart.is_none() && !m.run_until_ready(10_000_000) {
         return Err(format!(
             "no READY. after 10M cycles\n{}",
             m.screen_text().join("\n")
@@ -615,8 +635,14 @@ fn c64(
         m.autoload(device, 1_000_000_000)?;
     }
     let mut typed = text.map(|t| t.replace("\\n", "\n")).unwrap_or_default();
-    if let Some(path) = prg {
-        let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if let Some((path, entry)) = prg {
+        let data = if path.to_ascii_lowercase().ends_with(".t64") {
+            let (prg, list) = util::t64_entry(std::path::Path::new(path), entry)?;
+            eprint!("{list}");
+            prg
+        } else {
+            std::fs::read(path).map_err(|e| format!("{path}: {e}"))?
+        };
         let (start, end) = m.load_prg(&data)?;
         eprintln!("loaded {path}: ${start:04X}-${:04X}", end.wrapping_sub(1));
         if start == 0x0801 && text.is_none() {

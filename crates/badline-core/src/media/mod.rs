@@ -6,11 +6,13 @@
 //! GCR-encoded with the standard 1541 format layout, G64 tracks taken verbatim, and
 //! both are converted to flux on insert (one transition at the start of each 1 cell).
 
+pub mod crt;
 pub mod d64;
 pub mod g64;
 pub mod gcr;
 pub mod p64;
 pub mod scp;
+pub mod t64;
 
 /// Half-track positions on a disk (tracks 1..=42.5).
 pub const HALF_TRACKS: usize = 84;
