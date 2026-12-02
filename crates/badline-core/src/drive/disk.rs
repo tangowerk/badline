@@ -659,18 +659,43 @@ impl Mechanics {
                 self.ticks_to(edge)
             };
             let left = (limit - t).min(u32::MAX as u64) as u32;
-            let step = to_edge.min(self.ue7 as u32).min(left);
-            t += step as u64;
-            self.ue7 -= step as u8;
+            let span = to_edge.min(left);
+            // The carries that come before the edge/limit, without recomputing the
+            // edge. A carry from an even UF4 value leaves QB alone (0→1, 2→3, …): it
+            // only counts, so it is folded into the step towards the next carry.
+            let mut done = 0u32;
+            let step = loop {
+                let quiet = self.uf4 & 1 == 0;
+                let ue7 = self.ue7 as u32;
+                let to_carry = if quiet { ue7 + period as u32 } else { ue7 };
+                let rest = span - done;
+                if to_carry >= rest {
+                    // The last stretch: up to the edge or limit (a carry right there
+                    // comes after the edge, as in `cycle_flux`).
+                    if quiet && rest >= ue7 {
+                        self.uf4 += 1;
+                        self.ue7 = (to_carry - rest) as u8;
+                    } else {
+                        self.ue7 -= rest as u8;
+                    }
+                    break rest;
+                }
+                done += to_carry;
+                self.uf4 += quiet as u8;
+                self.ue7 = period;
+                event!((t + done as u64 - 1) / 16);
+                self.set_uf4((self.uf4 + 1) & 15, read_mode, pa);
+            };
+            t += span as u64;
             if self.speed == ONE {
-                self.angle += step;
+                self.angle += span;
             } else {
-                let pos = ((self.angle as u64) << 32 | self.frac as u64) + step as u64 * self.speed;
+                let pos = ((self.angle as u64) << 32 | self.frac as u64) + span as u64 * self.speed;
                 self.angle = (pos >> 32) as u32;
                 self.frac = pos as u32;
             }
             let c = if step > 0 { (t - 1) / 16 } else { t / 16 };
-            if step == to_edge {
+            if span == to_edge {
                 if self.angle >= REV {
                     self.wrap();
                     limit = limit.min((c + 1) * 16);
