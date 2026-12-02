@@ -151,6 +151,8 @@ pub struct View<'a> {
     pub paused: bool,
     pub pads: &'a [String],
     pub message: Option<&'a str>,
+    /// Seconds until the message expires (fade-out).
+    pub message_left: f32,
     pub fullscreen: bool,
 }
 
@@ -300,6 +302,8 @@ impl Ui {
         }
         if self.open {
             self.hints_until = None;
+        } else if cfg.video.osd {
+            osd(ctx, v);
         }
         self.start_hints(ctx, cfg);
         self.prompt_window(ctx);
@@ -1157,6 +1161,12 @@ impl Ui {
         changed |= ui
             .checkbox(&mut cfg.video.status_line, "Status line")
             .changed();
+        changed |= ui
+            .checkbox(
+                &mut cfg.video.osd,
+                "On-screen display (messages, warp and pause in the picture)",
+            )
+            .changed();
         if ui
             .add(egui::Button::selectable(v.fullscreen, "Fullscreen (F11)"))
             .clicked()
@@ -1476,6 +1486,59 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// Slim translucent line at the bottom: drive LEDs + tracks, ports, keyboard mode,
 /// speed, FPS, last message.
+/// On-screen display at the top left of the picture: warp/pause badges and the
+/// current message (fades out). Not interactable, also in fullscreen.
+fn osd(ctx: &egui::Context, v: &View) {
+    let msg = v.message;
+    if !v.warp && !v.paused && msg.is_none() {
+        return;
+    }
+    let alpha = v.message_left.clamp(0.0, 1.0);
+    egui::Area::new(egui::Id::unique("osd"))
+        .anchor(Align2::LEFT_TOP, [12.0, 12.0])
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let badge = |ui: &mut egui::Ui, text: &str, fill: Color32| {
+                    Frame::new()
+                        .fill(fill)
+                        .corner_radius(6.0)
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| ui.label(px(text, 14.0).color(Color32::WHITE)));
+                };
+                if v.paused {
+                    badge(
+                        ui,
+                        "PAUSED",
+                        Color32::from_rgba_unmultiplied(160, 60, 60, 220),
+                    );
+                } else if v.warp {
+                    badge(
+                        ui,
+                        "WARP",
+                        Color32::from_rgba_unmultiplied(80, 70, 170, 220),
+                    );
+                }
+                if let Some(m) = msg {
+                    let a = |c: u8| (c as f32 * alpha) as u8;
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(10, 10, 18, a(200)))
+                        .corner_radius(6.0)
+                        .inner_margin(Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.set_max_width(ctx.content_rect().width() * 0.7);
+                            ui.label(
+                                RichText::new(m)
+                                    .size(13.0)
+                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, a(255))),
+                            );
+                        });
+                }
+            });
+        });
+}
+
 fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::unique("status"))
@@ -1505,7 +1568,7 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                             ui.label(f(tape_text(t)));
                             ui.add_space(10.0);
                         }
-                        if let Some(m) = v.message {
+                        if let Some(m) = v.message.filter(|_| !cfg.video.osd) {
                             ui.add(
                                 egui::Label::new(RichText::new(m).color(WARN).size(12.0))
                                     .truncate(),
