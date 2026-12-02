@@ -870,7 +870,8 @@ fn bench_disk(
     m.set_audio_rate(48_000);
     let mut h = hash.then(Fnv::new);
     let skipped = m.bus.iec.idle_skipped;
-    let lagged = m.drive(8).map_or(0, |d| d.bus.lagged);
+    let batched = m.drive(8).map_or(0, |d| d.bus.batched);
+    let rollbacks = m.drive(8).map_or(0, |d| d.bus.rollbacks);
     let (secs, samples, motor, chunks) = bench_run(&mut m, cycles, h.as_mut());
     if let Some(mut h) = h {
         h.add_machine(&mut m);
@@ -881,9 +882,10 @@ fn bench_disk(
         (m.bus.iec.idle_skipped - skipped) * 100 / (cycles * 1_000_000 / 985_248).max(1)
     );
     println!(
-        "drive mechanics lagging: {}% of the window",
-        (m.drive(8).map_or(0, |d| d.bus.lagged) - lagged) * 100
-            / (cycles * 1_000_000 / 985_248).max(1)
+        "drive mechanics run ahead: {}% of the window, {} rollbacks",
+        (m.drive(8).map_or(0, |d| d.bus.batched) - batched) * 100
+            / (cycles * 1_000_000 / 985_248).max(1),
+        m.drive(8).map_or(0, |d| d.bus.rollbacks) - rollbacks
     );
     println!(
         "{cycles} cycles in {secs:.3} s = {:.1} MHz = {:.1}x PAL realtime (C64 + 1541 loading {}, from cycle {start}, {samples} samples, motor on {}%)",
