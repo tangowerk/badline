@@ -57,6 +57,7 @@ the pacing, so there is no stutter and no crackling.
 | F10 | warp (also used automatically while autostarting) |
 | F9 | swap joystick ports |
 | Ctrl+F12 / Ctrl+Shift+F12 | reset / power cycle |
+| Pause / Ctrl+P | pause / resume (a paused emulator uses next to no CPU) |
 | Ctrl+V | type the clipboard text (letter case follows the C64's character set) |
 
 - **Keyboard**: *symbolic* (default) – types what your host layout prints, so `"`

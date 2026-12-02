@@ -136,6 +136,7 @@ pub struct View<'a> {
     pub speed: f32,
     pub fps: f32,
     pub warp: bool,
+    pub paused: bool,
     pub pads: &'a [String],
     pub message: Option<&'a str>,
     pub fullscreen: bool,
@@ -923,6 +924,13 @@ impl Ui {
             {
                 self.emu(Cmd::Warp(!v.warp));
             }
+            if ui
+                .add(egui::Button::selectable(v.paused, px("Pause", 14.0)))
+                .on_hover_text("Pause key or Ctrl+P")
+                .clicked()
+            {
+                self.emu(Cmd::Pause(!v.paused));
+            }
         });
         ui.add_space(10.0);
         heading(ui, "SID", "takes effect at the next power cycle");
@@ -1235,6 +1243,7 @@ fn keys_page(ui: &mut egui::Ui, cfg: &Config) {
         ("F12 / Esc", "overlay on / off"),
         ("Ctrl+F12", "reset"),
         ("Ctrl+Shift+F12", "power cycle"),
+        ("Pause / Ctrl+P", "pause / resume"),
         ("Ctrl+V", "type the clipboard text"),
     ];
     table(ui, "hot", rows);
@@ -1380,7 +1389,9 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 16.0;
                             ui.label(f(format!("{:.0} fps", v.fps)));
-                            let speed = if v.warp {
+                            let speed = if v.paused {
+                                "paused".to_string()
+                            } else if v.warp {
                                 format!("{:.0} % warp", v.speed)
                             } else {
                                 format!("{:.0} %", v.speed)

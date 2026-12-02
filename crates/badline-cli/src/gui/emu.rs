@@ -144,6 +144,7 @@ pub struct Shared {
     pub epoch: Instant,
     pub frames: Mutex<VecDeque<Arc<Frame>>>,
     pub warp: AtomicBool,
+    pub paused: AtomicBool,
     /// Emulation speed in ‰ of PAL realtime (updated twice a second).
     pub speed: AtomicU32,
     /// Last error or notice (status line / title bar).
@@ -157,6 +158,7 @@ impl Shared {
             epoch: Instant::now(),
             frames: Mutex::new(VecDeque::new()),
             warp: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             speed: AtomicU32::new(0),
             message: Mutex::new(None),
             status: Mutex::new(Status::default()),
@@ -179,6 +181,8 @@ impl Default for Shared {
 pub enum Cmd {
     /// Keyboard matrix (`[col]` = row bits) and RESTORE.
     Keys([u8; 8], bool),
+    /// Pause (true) or resume the emulation.
+    Pause(bool),
     /// Type host text through the keyboard matrix (clipboard paste).
     Paste(String),
     /// Joystick bits for ports 1 and 2.
@@ -348,6 +352,13 @@ impl Emu {
         let mut stat_t = Instant::now();
         let mut stat_cycles = self.c64.cpu.cycles;
         loop {
+            // Paused: sleep until a command arrives (no busy loop, no catch-up after).
+            while self.shared.paused.load(Ordering::Relaxed) {
+                match rx.recv() {
+                    Ok(Cmd::Quit) | Err(_) => return,
+                    Ok(cmd) => self.handle(cmd),
+                }
+            }
             loop {
                 match rx.try_recv() {
                     Ok(Cmd::Quit) => return,
@@ -550,6 +561,15 @@ impl Emu {
     }
 
     fn handle(&mut self, cmd: Cmd) {
+        // Starting something new or resetting ends a pause.
+        if matches!(
+            cmd,
+            Cmd::Open(_) | Cmd::OpenT64(..) | Cmd::Reset | Cmd::HardReset
+        ) && self.shared.paused.load(Ordering::Relaxed)
+        {
+            self.rebase();
+            self.shared.paused.store(false, Ordering::Relaxed);
+        }
         let result = match cmd {
             Cmd::Keys(matrix, restore) => {
                 self.keys = (matrix, restore);
@@ -559,6 +579,14 @@ impl Emu {
                     self.c64.bus.input.matrix = matrix;
                     self.c64.bus.input.restore = restore;
                 }
+                Ok(())
+            }
+            Cmd::Pause(on) => {
+                if !on && self.shared.paused.load(Ordering::Relaxed) {
+                    // Wall clock and audio queue restart from here.
+                    self.rebase();
+                }
+                self.shared.paused.store(on, Ordering::Relaxed);
                 Ok(())
             }
             Cmd::Paste(text) => {
