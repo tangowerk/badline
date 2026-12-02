@@ -173,6 +173,20 @@ enum Cmd {
         /// After the run, save the tape (with everything recorded) as TAP v1.
         #[arg(long)]
         save_tap: Option<PathBuf>,
+        /// Resume from a savestate (.bls) instead of booting: the state holds the whole
+        /// machine incl. ROMs, disks, cartridge and tape, so the machine setup options
+        /// are refused. --prg/--type/--cycles and the --save-* options work as usual
+        /// (--drive picks the device for --save-disk).
+        #[arg(long, conflicts_with_all = [
+            "cart", "roms", "sid", "board", "digiboost", "port1", "port2", "disk",
+            "vdrive", "no_traps", "autoload", "dos", "write_protect", "rpm", "ideal_drive",
+            "drive_seed", "tap", "ideal_tape",
+        ])]
+        load_state: Option<PathBuf>,
+        /// After the run (before the other --save-* files are written), save the whole
+        /// machine as a savestate (.bls); resume it with --load-state.
+        #[arg(long)]
+        save_state: Option<PathBuf>,
     },
     /// Play a PSID/RSID tune headless and record it as WAV.
     Sid {
@@ -386,6 +400,8 @@ fn main() -> ExitCode {
             tap,
             ideal_tape,
             save_tap,
+            load_state,
+            save_state,
         } => c64(
             (prg.as_deref().map(|p| (p, t64_entry)), cart.as_deref()),
             text.as_deref(),
@@ -409,6 +425,8 @@ fn main() -> ExitCode {
                 tap,
                 ideal_tape,
                 save_tap,
+                load_state,
+                save_state,
             },
         )
         .and_then(|m| match screenshot {
@@ -572,6 +590,8 @@ struct DiskOpts {
     tap: Option<PathBuf>,
     ideal_tape: bool,
     save_tap: Option<PathBuf>,
+    load_state: Option<PathBuf>,
+    save_state: Option<PathBuf>,
 }
 
 fn c64(
@@ -579,10 +599,133 @@ fn c64(
     text: Option<&str>,
     cycles: u64,
     roms_dir: Option<&std::path::Path>,
-    ((model, board, digiboost), ports): ((SidModel, Board, bool), [PotDevice; 2]),
+    sid_ports: ((SidModel, Board, bool), [PotDevice; 2]),
     wav: Option<(&std::path::Path, u32)>,
     disk: &DiskOpts,
 ) -> Result<Box<C64>, String> {
+    let (mut m, device, virtual_drive) = match &disk.load_state {
+        Some(path) => {
+            let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let m =
+                Box::new(C64::from_state(&data).map_err(|e| format!("{}: {e}", path.display()))?);
+            eprintln!(
+                "state: {} (cycle {}, {} KB)",
+                path.display(),
+                m.cpu.cycles,
+                data.len().div_ceil(1024)
+            );
+            let device = disk.drive.unwrap_or(8);
+            let virtual_drive = m.vdrive(device).is_some();
+            (m, device, virtual_drive)
+        }
+        None => boot_c64(cart, roms_dir, sid_ports, disk)?,
+    };
+    let mut typed = text.map(|t| t.replace("\\n", "\n")).unwrap_or_default();
+    if let Some((path, entry)) = prg {
+        let data = if path.to_ascii_lowercase().ends_with(".t64") {
+            let (prg, list) = util::t64_entry(std::path::Path::new(path), entry)?;
+            eprint!("{list}");
+            prg
+        } else {
+            std::fs::read(path).map_err(|e| format!("{path}: {e}"))?
+        };
+        let (start, end) = m.load_prg(&data)?;
+        eprintln!("loaded {path}: ${start:04X}-${:04X}", end.wrapping_sub(1));
+        if start == 0x0801 && text.is_none() {
+            typed = "RUN\n".into();
+        }
+    }
+    if !typed.is_empty() && !m.type_text(&typed, 50_000_000) {
+        return Err("keyboard buffer not consumed (is BASIC waiting for input?)".into());
+    }
+    match wav {
+        None => m.run_cycles(cycles),
+        Some((path, rate)) => {
+            m.set_audio_rate(rate);
+            let mut samples = Vec::new();
+            let mut left = cycles;
+            while left > 0 {
+                let n = left.min(19_656);
+                m.run_cycles(n);
+                samples.extend(m.take_audio());
+                left -= n;
+            }
+            std::fs::write(path, badline_cli::audio::wav_f32(&samples, rate))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let (peak, rms) = badline_cli::audio::levels(&samples);
+            eprintln!(
+                "wav: {} ({} samples, peak {peak:.3}, rms {rms:.3})",
+                path.display(),
+                samples.len()
+            );
+        }
+    }
+    for line in m.screen_text() {
+        println!("{line}");
+    }
+    eprintln!("{}", util::regs_line(&m.cpu));
+    if let Some(path) = &disk.save_state {
+        let data = m.save_state();
+        std::fs::write(path, &data).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!(
+            "state saved: {} (cycle {}, {} KB)",
+            path.display(),
+            m.cpu.cycles,
+            data.len().div_ceil(1024)
+        );
+    }
+    if let Some(path) = &disk.save_disk {
+        if path.exists() && disk.disk.as_deref().is_some_and(|d| d == path) {
+            return Err("--save-disk must not overwrite the inserted image".into());
+        }
+        if virtual_drive {
+            eprint!("{}", util::save_vdrive_disk(&mut m, device, path)?);
+        } else {
+            eprint!("{}", util::save_disk(&mut m, device, path)?);
+        }
+    }
+    if let Some(path) = &disk.save_cart {
+        eprint!("{}", util::save_cart(&mut m, path)?);
+    }
+    if let Some(path) = &disk.save_tap {
+        let tap = m.tape_image().ok_or("--save-tap: no tape inserted")?;
+        std::fs::write(path, tap.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!(
+            "tape saved: {} ({} pulses)",
+            path.display(),
+            tap.pulses.len()
+        );
+    }
+    if let Some(dir) = disk.disk.as_ref().filter(|p| virtual_drive && p.is_dir()) {
+        eprint!("{}", util::apply_host_changes(&mut m, device, dir)?);
+    }
+    if disk.load_state.is_some() {
+        // The host directory a resumed virtual drive came from is unknown here.
+        for dev in 8..=9 {
+            if let Some(badline_core::vdrive::Storage::Host(h)) =
+                m.vdrive(dev).map(|v| &v.dos.storage)
+                && !h.changes.is_empty()
+            {
+                eprintln!(
+                    "note: {} host-directory change(s) of virtual drive {dev} are not written \
+                     back (resumed state; they stay in --save-state)",
+                    h.changes.len()
+                );
+            }
+        }
+    }
+    Ok(m)
+}
+
+/// Power on a C64 with the given setup (cartridge, ports, drives, media) and run it to
+/// READY (or into the cartridge). Returns the machine, the drive device and whether
+/// it is a virtual drive.
+fn boot_c64(
+    cart: Option<&std::path::Path>,
+    roms_dir: Option<&std::path::Path>,
+    ((model, board, digiboost), ports): ((SidModel, Board, bool), [PotDevice; 2]),
+    disk: &DiskOpts,
+) -> Result<(Box<C64>, u8, bool), String> {
     let dir = roms::resolve_dir(roms_dir);
     let roms = roms::load(&dir)?;
     let mut m = Box::new(C64::new(roms));
@@ -681,76 +824,7 @@ fn c64(
             return Err("--autoload needs --disk or --tap".into());
         }
     }
-    let mut typed = text.map(|t| t.replace("\\n", "\n")).unwrap_or_default();
-    if let Some((path, entry)) = prg {
-        let data = if path.to_ascii_lowercase().ends_with(".t64") {
-            let (prg, list) = util::t64_entry(std::path::Path::new(path), entry)?;
-            eprint!("{list}");
-            prg
-        } else {
-            std::fs::read(path).map_err(|e| format!("{path}: {e}"))?
-        };
-        let (start, end) = m.load_prg(&data)?;
-        eprintln!("loaded {path}: ${start:04X}-${:04X}", end.wrapping_sub(1));
-        if start == 0x0801 && text.is_none() {
-            typed = "RUN\n".into();
-        }
-    }
-    if !typed.is_empty() && !m.type_text(&typed, 50_000_000) {
-        return Err("keyboard buffer not consumed (is BASIC waiting for input?)".into());
-    }
-    match wav {
-        None => m.run_cycles(cycles),
-        Some((path, rate)) => {
-            m.set_audio_rate(rate);
-            let mut samples = Vec::new();
-            let mut left = cycles;
-            while left > 0 {
-                let n = left.min(19_656);
-                m.run_cycles(n);
-                samples.extend(m.take_audio());
-                left -= n;
-            }
-            std::fs::write(path, badline_cli::audio::wav_f32(&samples, rate))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let (peak, rms) = badline_cli::audio::levels(&samples);
-            eprintln!(
-                "wav: {} ({} samples, peak {peak:.3}, rms {rms:.3})",
-                path.display(),
-                samples.len()
-            );
-        }
-    }
-    for line in m.screen_text() {
-        println!("{line}");
-    }
-    eprintln!("{}", util::regs_line(&m.cpu));
-    if let Some(path) = &disk.save_disk {
-        if path.exists() && disk.disk.as_deref().is_some_and(|d| d == path) {
-            return Err("--save-disk must not overwrite the inserted image".into());
-        }
-        if virtual_drive {
-            eprint!("{}", util::save_vdrive_disk(&mut m, device, path)?);
-        } else {
-            eprint!("{}", util::save_disk(&mut m, device, path)?);
-        }
-    }
-    if let Some(path) = &disk.save_cart {
-        eprint!("{}", util::save_cart(&mut m, path)?);
-    }
-    if let Some(path) = &disk.save_tap {
-        let tap = m.tape_image().ok_or("--save-tap: no tape inserted")?;
-        std::fs::write(path, tap.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
-        eprintln!(
-            "tape saved: {} ({} pulses)",
-            path.display(),
-            tap.pulses.len()
-        );
-    }
-    if let Some(dir) = disk.disk.as_ref().filter(|p| virtual_drive && p.is_dir()) {
-        eprint!("{}", util::apply_host_changes(&mut m, device, dir)?);
-    }
-    Ok(m)
+    Ok((m, device, virtual_drive))
 }
 
 fn sid(

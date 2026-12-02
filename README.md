@@ -121,7 +121,19 @@ is no stutter and no crackling.
   B-F/B-P, U1/U2, M-R/M-W) and direct-access buffers. KERNAL LOAD/SAVE are trapped
   (instant) unless `--no-traps`. Behaves like a real 1541 running the original
   DOS. No fast loaders (no M-E).
-- Passes 935 of 994 runnable VICE testprogs (several of the rest fail on VICE
+- Cartridges (CRT): normal 8K/16K/Ultimax, Ocean, Magic Desk, C64GS, Dinamic, Fun
+  Play, Super Games, Simons' BASIC, Epyx FastLoad, EasyFlash (flash with write-back
+  `--save-cart`, own EasyAPI driver) and Retro/Nordic Replay (no freezer yet); T64
+  archives are injected like PRGs.
+- Datasette: TAP v0-v2 played pulse-exact into CIA1 FLAG (turbo loaders work),
+  recording, motor ramps and seeded wow & flutter:
+  `badline c64 --tap game.tap --autoload`, `--save-tap out.tap`.
+- Savestates (`.bls`): the whole machine incl. ROMs, drives with their disks,
+  cartridge flash and tape in one lz4-compressed file; saving never changes the run
+  and a resumed state continues bit-identically.
+  `badline c64 … --cycles N --save-state s.bls`, later
+  `badline c64 --load-state s.bls --cycles M`.
+- Passes 1064 of 1107 runnable VICE testprogs (several of the rest fail on VICE
   itself).
 - ~250 MHz on a bare CPU, ~33× PAL realtime as a full C64 at the BASIC prompt and
   ~20× in a heavy scenario (sprites, raster splits, three SID voices, 48 kHz audio)
@@ -143,6 +155,8 @@ badline c64 --type 'PRINT 6*7\n'                             # boot, type, print
 badline c64 --prg hello.prg --screenshot out.png             # boot, load, RUN, save a PNG
 badline c64 --disk game.d64 --autoload                       # true 1541, LOAD"*",8,1 + RUN
 badline c64 --disk ./folder --type 'LOAD"$",8\n'             # virtual drive on a host folder
+badline c64 --cart game.crt --cycles 50000000 --save-state s.bls  # run a cartridge, save a state
+badline c64 --load-state s.bls --cycles 1000000 --screenshot out.png  # resume it
 badline sid tune.sid --song 2 --seconds 60 --wav out.wav     # play a SID tune headless
 badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
 badline bench [--c64|--heavy]                               # speed vs PAL realtime
@@ -154,10 +168,11 @@ badline mcp                                                  # MCP server on 127
 `badline mcp` serves the [Model Context Protocol](https://modelcontextprotocol.io)
 over streamable HTTP (localhost only). It runs a C64 when ROMs are available,
 otherwise the bare 6510 machine. Tools: `machine_reset`, `load_file` (PRG, disk
-images, SID tunes), `screen_text`, `screenshot`, `vic_state`, `sid_state`, `audio`,
-`disk`, `type_text`, `keys`, `joystick`, `lightpen`, `write_memory`, `read_memory`
-(also drive RAM), `get_registers`, `set_registers`, `step`, `run`, `breakpoints`,
-`disassemble`.
+images, CRT, T64, TAP, SID tunes), `screen_text`, `screenshot`, `vic_state`,
+`sid_state`, `audio`, `disk`, `cart`, `tape`, `state` (savestates to files or named
+in-memory slots), `type_text`, `keys`, `joystick`, `port_device`, `lightpen`,
+`write_memory`, `read_memory` (also drive RAM), `get_registers`, `set_registers`,
+`step`, `run`, `breakpoints`, `disassemble`.
 
 ```sh
 claude mcp add --transport http badline http://127.0.0.1:6464/mcp
