@@ -338,6 +338,26 @@ impl Mechanics {
             && !self.writing
     }
 
+    /// The disk moves (or the head, or a disk change runs) while only reading: with
+    /// constant VIA2 outputs the mechanics evolve on their own, an idle loop that
+    /// doesn't look at VIA2 can be skipped while they run on (backlog #139).
+    #[inline]
+    pub fn spinning(&self) -> bool {
+        !self.writing && !self.frozen()
+    }
+
+    /// An idle-loop snapshot may be taken: frozen or spinning.
+    #[inline]
+    pub fn probe_ok(&self) -> bool {
+        !self.writing
+    }
+
+    /// Head position and stepper state (idle loops with a spinning disk).
+    #[inline]
+    pub fn head_key(&self) -> (u8, u8, u8) {
+        (self.half_track, self.phase, self.target)
+    }
+
     /// Head, disk and read-logic state for idle-loop comparison (only meaningful while
     /// [`Mechanics::frozen`]).
     #[inline]
@@ -536,6 +556,67 @@ impl Mechanics {
         }
         let period = 16 - ((pb >> 5) & 3);
         self.wperiod = period;
+        self.cycle_flux(period, read_mode, pa);
+        self.shift as u8
+    }
+
+    /// `n` drive cycles at once under constant VIA2 outputs `pb`/`read_mode`/`pa`, the
+    /// same as `n` calls of [`Self::tick`] – only valid while [`Self::batch_ok`]. `ev`
+    /// gets the cycle index (0-based) of every cycle after which BYTE READY or SYNC
+    /// differ from the cycle before (idle-loop skips with a spinning disk, backlog #139).
+    #[inline]
+    pub fn run_read(
+        &mut self,
+        n: u64,
+        pb: u8,
+        read_mode: bool,
+        pa: u8,
+        mut ev: impl FnMut(u64, &Self),
+    ) {
+        debug_assert!(self.batch_ok(pb, read_mode));
+        let motor = pb & 0x04 != 0;
+        let period = 16 - ((pb >> 5) & 3);
+        for k in 0..n {
+            self.speed_target = if motor {
+                self.base.wrapping_add_signed(self.wobble)
+            } else {
+                0
+            };
+            if self.speed != self.speed_target {
+                self.ramp();
+            }
+            if self.speed == 0 {
+                continue;
+            }
+            self.wperiod = period;
+            let (ready, sync) = (self.byte_ready, self.sync);
+            self.cycle_flux(period, read_mode, pa);
+            if self.byte_ready != ready || self.sync != sync {
+                ev(k, self);
+            }
+        }
+    }
+
+    /// [`Self::tick`] reduces to [`Self::run_read`]'s loop: no disk change, the head at
+    /// rest on the stepper phase `pb` selects, reading.
+    #[inline]
+    pub fn batch_ok(&self, pb: u8, read_mode: bool) -> bool {
+        self.change_left == 0
+            && self.step_left == 0
+            && !self.writing
+            && read_mode
+            && self.phase == pb & 3
+    }
+
+    /// Read shift register byte (VIA2 port A input).
+    #[inline]
+    pub fn byte(&self) -> u8 {
+        self.shift as u8
+    }
+
+    /// The read logic over one drive cycle (16 ticks of the 16 MHz clock).
+    #[inline(always)]
+    fn cycle_flux(&mut self, period: u8, read_mode: bool, pa: u8) {
         let mut left = TICKS_PER_CYCLE;
         while left > 0 {
             // Ticks until the next event (transition, noise, end of revolution) and
@@ -583,7 +664,6 @@ impl Mechanics {
                 self.set_uf4((self.uf4 + 1) & 15, read_mode, pa);
             }
         }
-        self.shift as u8
     }
 
     /// Ticks until the angle reaches `edge` at the current (non-unit) speed.
