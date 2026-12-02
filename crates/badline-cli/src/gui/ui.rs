@@ -1586,19 +1586,36 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                             };
                             ui.label(f(speed));
                             ui.label(f(cfg.input.keyboard.label().to_string()));
-                            let port = super::pads::port_of_pad(0, cfg.input.swap_ports) + 1;
-                            let joy = if !v.pads.is_empty() {
-                                format!("P{port}: pad 1")
-                            } else if cfg.input.numpad_joystick {
-                                format!("P{port}: numpad")
-                            } else {
-                                format!("joy P{port}")
-                            };
-                            ui.label(f(joy));
+                            // Right to left: port 2 first.
+                            for port in [1, 0] {
+                                ui.label(f(port_text(cfg, v, port)));
+                            }
                         });
                     });
                 });
         });
+}
+
+/// What is plugged into control port `port` (0/1): pads, the numpad joystick and
+/// the POT device, e.g. "P2: pad 1+numpad", "P1: paddles", "P1: –".
+fn port_text(cfg: &Config, v: &View, port: usize) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for n in 0..v.pads.len().min(2) {
+        if super::pads::port_of_pad(n, cfg.input.swap_ports) == port {
+            parts.push(format!("pad {}", n + 1));
+        }
+    }
+    if cfg.input.numpad_joystick && super::pads::port_of_pad(0, cfg.input.swap_ports) == port {
+        parts.push("numpad".into());
+    }
+    let dev = cfg.input.port_devices[port].as_str();
+    if !dev.is_empty() && dev != "none" {
+        parts.push(dev.to_string());
+    }
+    if parts.is_empty() {
+        parts.push("–".into());
+    }
+    format!("P{}: {}", port + 1, parts.join("+"))
 }
 
 fn tape_text(t: &TapeStatus) -> String {
