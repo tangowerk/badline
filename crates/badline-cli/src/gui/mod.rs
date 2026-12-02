@@ -314,6 +314,7 @@ impl App {
                 self.warp = !self.warp;
                 self.send(Cmd::Warp(self.warp));
             }
+            KeyCode::F11 if self.mods.control_key() => self.screenshot(),
             KeyCode::F11 => self.fullscreen(),
             KeyCode::Pause => self.toggle_pause(),
             KeyCode::F12 if self.mods.control_key() => {
@@ -327,6 +328,26 @@ impl App {
             _ => return false,
         }
         true
+    }
+
+    /// Save the newest frame as PNG (picture area of the video settings) into the
+    /// screenshot folder.
+    fn screenshot(&self) {
+        let Some(frame) = self.shared.frames.lock().unwrap().back().cloned() else {
+            return;
+        };
+        let crop = Crop::by_name(&self.cfg.video.crop).unwrap_or(Crop::by_name("visible").unwrap());
+        let dir = self.cfg.video.screenshot_dir();
+        let res = crate::screenshot::png(&frame.pixels, crop, 1).and_then(|png| {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let path = config::next_screenshot(&dir);
+            std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(path)
+        });
+        self.shared.notice(match res {
+            Ok(p) => format!("screenshot: {}", p.display()),
+            Err(e) => format!("screenshot failed: {e}"),
+        });
     }
 
     fn toggle_pause(&mut self) {
@@ -412,6 +433,7 @@ impl App {
                 }
                 Action::Emu(c) => self.send(c),
                 Action::Fullscreen => self.fullscreen(),
+                Action::Screenshot => self.screenshot(),
                 Action::SwapPorts => {
                     self.hotkey(KeyCode::F9);
                 }

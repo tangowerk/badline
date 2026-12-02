@@ -71,6 +71,8 @@ pub struct VideoConfig {
     pub anti_stutter: bool,
     pub integer_scale: bool,
     pub status_line: bool,
+    /// Folder for screenshots (Ctrl+F11); none = [`default_screenshot_dir`].
+    pub screenshot_dir: Option<PathBuf>,
 }
 
 impl Default for VideoConfig {
@@ -80,6 +82,7 @@ impl Default for VideoConfig {
             anti_stutter: true,
             integer_scale: false,
             status_line: true,
+            screenshot_dir: None,
         }
     }
 }
@@ -250,6 +253,31 @@ impl Config {
             self.last_dir = Some(dir.to_path_buf());
         }
     }
+}
+
+impl VideoConfig {
+    pub fn screenshot_dir(&self) -> PathBuf {
+        self.screenshot_dir
+            .clone()
+            .unwrap_or_else(default_screenshot_dir)
+    }
+}
+
+/// `Pictures/badline` in the home folder (all platforms).
+pub fn default_screenshot_dir() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join("Pictures").join("badline")
+}
+
+/// The first free `badline-NNNN.png` in `dir`.
+pub fn next_screenshot(dir: &Path) -> PathBuf {
+    (1..)
+        .map(|n| dir.join(format!("badline-{n:04}.png")))
+        .find(|p| !p.exists())
+        .unwrap()
 }
 
 /// Platform config directory for badline.

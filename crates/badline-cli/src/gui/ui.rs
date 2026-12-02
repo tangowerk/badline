@@ -108,6 +108,7 @@ impl Page {
 #[derive(Debug)]
 pub enum Action {
     Emu(Cmd),
+    Screenshot,
     Fullscreen,
     SwapPorts,
     /// Settings changed (apply renderer/keyboard options, save later).
@@ -144,6 +145,8 @@ pub struct View<'a> {
 
 pub struct Ui {
     pub open: bool,
+    /// Screenshot folder being edited on the video page.
+    shot_dir: Option<String>,
     page: Page,
     browser: FileBrowser,
     prompt: Option<Prompt>,
@@ -164,6 +167,7 @@ impl Ui {
             .unwrap_or_default();
         Ui {
             open: false,
+            shot_dir: None,
             page: Page::Media,
             browser: FileBrowser::new(start, &MEDIA_EXT),
             prompt: None,
@@ -1074,6 +1078,35 @@ impl Ui {
         {
             self.actions.push(Action::Fullscreen);
         }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("Screenshot")
+                .on_hover_text("Ctrl+F11 · PNG of the picture area chosen above")
+                .clicked()
+            {
+                self.actions.push(Action::Screenshot);
+            }
+            ui.label("to");
+            let dir = self
+                .shot_dir
+                .get_or_insert_with(|| cfg.video.screenshot_dir().display().to_string());
+            let r = ui.add(egui::TextEdit::singleline(dir).desired_width(320.0));
+            if r.lost_focus() {
+                let d = dir.trim();
+                let new = if d.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(d))
+                };
+                if new != cfg.video.screenshot_dir {
+                    cfg.video.screenshot_dir = new;
+                    changed = true;
+                }
+                // Empty = default folder: show it again.
+                self.shot_dir = None;
+            }
+        });
         if changed {
             self.actions.push(Action::Config);
         }
@@ -1243,6 +1276,7 @@ fn keys_page(ui: &mut egui::Ui, cfg: &Config) {
         ("F12 / Esc", "overlay on / off"),
         ("Ctrl+F12", "reset"),
         ("Ctrl+Shift+F12", "power cycle"),
+        ("Ctrl+F11", "screenshot (folder: Video page)"),
         ("Pause / Ctrl+P", "pause / resume"),
         ("Ctrl+V", "type the clipboard text"),
     ];
