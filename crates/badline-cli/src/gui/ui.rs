@@ -11,7 +11,8 @@ use egui::{
 };
 
 use super::config::{Config, DriveMode, KeyboardMode};
-use super::emu::{Cmd, DriveStatus, Status};
+use super::emu::{Cmd, DriveStatus, Status, TapeStatus};
+use badline_core::c64::datasette::Button as TapeKey;
 
 /// C64 light blue ($6C5EB5) and the lighter accent of the mockup.
 const LBLUE: Color32 = Color32::from_rgb(0x6C, 0x5E, 0xB5);
@@ -24,7 +25,9 @@ const WARN: Color32 = Color32::from_rgb(0xFF, 0xCF, 0x7A);
 pub const STATUS_H: f32 = 24.0;
 
 /// File types the browser offers.
-pub const MEDIA_EXT: [&str; 8] = ["prg", "t64", "crt", "d64", "g64", "scp", "p64", "sid"];
+pub const MEDIA_EXT: [&str; 9] = [
+    "prg", "t64", "tap", "crt", "d64", "g64", "scp", "p64", "sid",
+];
 const DISK_EXT: [&str; 4] = ["d64", "g64", "scp", "p64"];
 
 fn pixel() -> FontFamily {
@@ -494,6 +497,19 @@ impl Ui {
                 {
                     self.autostart(st, cfg, p);
                 }
+                if ui
+                    .add_enabled(
+                        file_sel.is_some_and(|p| has_ext(p, &["tap"])),
+                        egui::Button::new(px("Insert tape", 14.0)),
+                    )
+                    .clicked()
+                    && let Some(p) = file_sel.cloned()
+                {
+                    cfg.add_recent(&p);
+                    self.actions.push(Action::Config);
+                    self.emu(Cmd::InsertTape(p));
+                    self.page = Page::Drives;
+                }
                 for dev in [8u8, 9] {
                     let ok = file_sel.is_some_and(|p| has_ext(p, &DISK_EXT))
                         && st.drives[(dev - 8) as usize].mode != DriveMode::Off;
@@ -631,6 +647,8 @@ impl Ui {
             }
         });
         ui.add_space(10.0);
+        self.datasette(ui, cfg, st);
+        ui.add_space(10.0);
         let d = &st.drives[(self.list_dev - 8) as usize];
         let sub = match d.listing.as_ref().and_then(|l| l.free) {
             Some(f) => format!(
@@ -687,6 +705,73 @@ impl Ui {
                 }
             }
         }
+    }
+
+    /// Datasette: transport keys, counter, blank tape, save, eject.
+    fn datasette(&mut self, ui: &mut egui::Ui, cfg: &Config, st: &Status) {
+        let sub = "Ctrl+F9 play · Ctrl+F10 stop";
+        heading(ui, "Datasette", sub);
+        let Some(t) = &st.tape else {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("no tape").color(MUTED));
+                if ui.button(px("Insert…", 14.0)).clicked() {
+                    self.page = Page::Media;
+                }
+                if ui.button(px("Blank tape", 14.0)).clicked() {
+                    self.emu(Cmd::BlankTape(blank_tape_path(cfg)));
+                }
+            });
+            return;
+        };
+        ui.horizontal(|ui| {
+            led(ui, t.motor as u8 as f32, 8.0);
+            let name = t
+                .path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "tape".into());
+            ui.label(RichText::new(name).monospace());
+            ui.label(
+                RichText::new(format!(
+                    "{:03} · {} / {}",
+                    t.counter,
+                    mmss(t.seconds),
+                    mmss(t.length)
+                ))
+                .monospace()
+                .color(MUTED),
+            );
+            if t.modified {
+                ui.label(RichText::new("recorded").color(WARN));
+            }
+        });
+        ui.horizontal(|ui| {
+            for (key, label) in [
+                (TapeKey::Rewind, "REW"),
+                (TapeKey::Play, "PLAY"),
+                (TapeKey::FastForward, "F.FWD"),
+                (TapeKey::Record, "REC"),
+                (TapeKey::Stop, "STOP"),
+            ] {
+                let on = t.button == key && key != TapeKey::Stop;
+                if ui
+                    .add(egui::Button::new(px(label, 14.0)).selected(on))
+                    .clicked()
+                {
+                    self.emu(Cmd::TapeKey(key));
+                }
+            }
+            if ui.button(px("To start", 14.0)).clicked() {
+                self.emu(Cmd::TapeRewindStart);
+            }
+            if t.modified && t.path.is_some() && ui.button(px("Save", 14.0)).clicked() {
+                self.emu(Cmd::SaveTape);
+            }
+            if ui.button(px("Eject", 14.0)).clicked() {
+                self.emu(Cmd::EjectTape);
+            }
+        });
     }
 
     fn drive_card(&mut self, ui: &mut egui::Ui, cfg: &mut Config, st: &Status, dev: u8) {
@@ -1144,6 +1229,8 @@ fn keys_page(ui: &mut egui::Ui, cfg: &Config) {
     let rows: &[(&str, &str)] = &[
         ("F9", "swap joystick ports"),
         ("F10", "warp"),
+        ("Ctrl+F9", "datasette PLAY"),
+        ("Ctrl+F10", "datasette STOP"),
         ("F11", "fullscreen"),
         ("F12 / Esc", "overlay on / off"),
         ("Ctrl+F12", "reset"),
@@ -1278,6 +1365,11 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                             ui.label(f(drive_text(8 + i, d)));
                             ui.add_space(10.0);
                         }
+                        if let Some(t) = &v.status.tape {
+                            led(ui, t.motor as u8 as f32, 8.0);
+                            ui.label(f(tape_text(t)));
+                            ui.add_space(10.0);
+                        }
                         if let Some(m) = v.message {
                             ui.add(
                                 egui::Label::new(RichText::new(m).color(WARN).size(12.0))
@@ -1307,6 +1399,42 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                     });
                 });
         });
+}
+
+fn tape_text(t: &TapeStatus) -> String {
+    let key = match t.button {
+        TapeKey::Stop => "■",
+        TapeKey::Play => "▶",
+        TapeKey::Record => "●",
+        TapeKey::FastForward => "»",
+        TapeKey::Rewind => "«",
+    };
+    format!("tape {key} {:03}", t.counter)
+}
+
+/// m:ss
+fn mmss(secs: f64) -> String {
+    let s = secs as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// A free `new-tape[-N].tap` in the last directory (or the home directory).
+fn blank_tape_path(cfg: &Config) -> PathBuf {
+    let dir = cfg
+        .last_dir
+        .clone()
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."));
+    (0..)
+        .map(|i| {
+            dir.join(if i == 0 {
+                "new-tape.tap".to_string()
+            } else {
+                format!("new-tape-{i}.tap")
+            })
+        })
+        .find(|p| !p.exists())
+        .unwrap()
 }
 
 fn drive_text(dev: usize, d: &DriveStatus) -> String {

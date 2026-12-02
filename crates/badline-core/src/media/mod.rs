@@ -13,6 +13,7 @@ pub mod gcr;
 pub mod p64;
 pub mod scp;
 pub mod t64;
+pub mod tap;
 
 /// Half-track positions on a disk (tracks 1..=42.5).
 pub const HALF_TRACKS: usize = 84;

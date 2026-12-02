@@ -294,6 +294,12 @@ impl App {
     /// Hotkeys (F9-F12 are never passed to the C64). Returns whether handled.
     fn hotkey(&mut self, code: KeyCode) -> bool {
         match code {
+            KeyCode::F9 if self.mods.control_key() => {
+                self.send(Cmd::TapeKey(badline_core::c64::datasette::Button::Play));
+            }
+            KeyCode::F10 if self.mods.control_key() => {
+                self.send(Cmd::TapeKey(badline_core::c64::datasette::Button::Stop));
+            }
             KeyCode::F9 => {
                 self.cfg.input.swap_ports = !self.cfg.input.swap_ports;
                 self.apply_config();

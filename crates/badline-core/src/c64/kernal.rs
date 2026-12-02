@@ -181,6 +181,54 @@ impl C64 {
         Ok(())
     }
 
+    /// Load from the datasette: type `LOAD`, press PLAY at the prompt, then either
+    /// wait for `READY.` and type `RUN` (plain KERNAL tapes) or return once the CPU
+    /// runs from RAM for a second (a turbo loader or the program took over).
+    pub fn autoload_tape(&mut self, max_cycles: u64) -> Result<(), String> {
+        if !self.bus.tape.inserted() {
+            return Err("no tape inserted".into());
+        }
+        if !self.type_text_buffered("LOAD\n", 2_000_000) {
+            return Err("keyboard buffer not consumed (LOAD)".into());
+        }
+        let start = self.cpu.cycles;
+        let mut pressed = false;
+        let mut in_ram = 0;
+        loop {
+            if self.cpu.cycles - start > max_cycles {
+                return Err("tape load did not finish".into());
+            }
+            self.run_cycles(100_000);
+            let screen = self.screen_text();
+            if !pressed {
+                if screen.iter().any(|l| l.starts_with("PRESS PLAY ON TAPE")) {
+                    self.tape_press(super::datasette::Button::Play);
+                    pressed = true;
+                }
+                continue;
+            }
+            if let Some(i) = screen.iter().rposition(|l| l.trim_end() == "LOAD") {
+                let after = &screen[i + 1..];
+                if after.iter().any(|l| l.starts_with("READY.")) {
+                    if let Some(err) = after.iter().find(|l| l.starts_with('?')) {
+                        return Err(err.trim().to_string());
+                    }
+                    self.type_text_buffered("RUN\n", 2_000_000);
+                    return Ok(());
+                }
+            }
+            let pc = self.cpu.pc;
+            if pc < 0xA000 || (0xC000..0xD000).contains(&pc) {
+                in_ram += 1;
+                if in_ram >= 10 {
+                    return Ok(());
+                }
+            } else {
+                in_ram = 0;
+            }
+        }
+    }
+
     /// Load a PRG image (2-byte load address + data) into RAM like `LOAD"…",8,1`.
     /// For BASIC programs at $0801 the BASIC end pointers are set so `RUN` works.
     /// Returns (load address, end address exclusive).

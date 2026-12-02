@@ -51,6 +51,8 @@ struct GuiArgs {
     integer_scale: bool,
 }
 
+// Parsed once at start-up: variant size does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Run a binary on the bare 6510 test machine (flat 64 KiB RAM).
@@ -161,6 +163,16 @@ enum Cmd {
         /// Seed for the drive's speed wobble and read noise.
         #[arg(long, default_value_t = 0x1541)]
         drive_seed: u64,
+        /// Tape image (.tap) in the datasette; with --autoload (and no --disk) it is
+        /// loaded with LOAD + PLAY (turbo loaders included).
+        #[arg(long)]
+        tap: Option<PathBuf>,
+        /// Reproducible datasette: no motor ramps, no wow & flutter.
+        #[arg(long)]
+        ideal_tape: bool,
+        /// After the run, save the tape (with everything recorded) as TAP v1.
+        #[arg(long)]
+        save_tap: Option<PathBuf>,
     },
     /// Play a PSID/RSID tune headless and record it as WAV.
     Sid {
@@ -371,6 +383,9 @@ fn main() -> ExitCode {
             rpm,
             ideal_drive,
             drive_seed,
+            tap,
+            ideal_tape,
+            save_tap,
         } => c64(
             (prg.as_deref().map(|p| (p, t64_entry)), cart.as_deref()),
             text.as_deref(),
@@ -391,6 +406,9 @@ fn main() -> ExitCode {
                 rpm,
                 ideal_drive,
                 drive_seed,
+                tap,
+                ideal_tape,
+                save_tap,
             },
         )
         .and_then(|m| match screenshot {
@@ -551,6 +569,9 @@ struct DiskOpts {
     rpm: f64,
     ideal_drive: bool,
     drive_seed: u64,
+    tap: Option<PathBuf>,
+    ideal_tape: bool,
+    save_tap: Option<PathBuf>,
 }
 
 fn c64(
@@ -635,11 +656,30 @@ fn c64(
         m.attach_disk(device, Some(image));
         eprintln!("disk: {} in drive {device}", path.display());
     }
+    if disk.ideal_tape {
+        m.set_tape_config(badline_core::c64::datasette::TapeConfig::ideal());
+    }
+    if let Some(path) = &disk.tap {
+        let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let tap = badline_core::media::tap::Tap::parse(&data)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!(
+            "tape: {} (TAP v{}, {} pulses, {:.0} s)",
+            path.display(),
+            tap.version,
+            tap.pulses.len(),
+            tap.cycles() as f64 / tap.clock_hz() as f64
+        );
+        m.insert_tape(Some(&tap));
+    }
     if disk.autoload {
-        if disk.disk.is_none() {
-            return Err("--autoload needs --disk".into());
+        if disk.disk.is_some() {
+            m.autoload(device, 1_000_000_000)?;
+        } else if disk.tap.is_some() {
+            m.autoload_tape(2_000_000_000)?;
+        } else {
+            return Err("--autoload needs --disk or --tap".into());
         }
-        m.autoload(device, 1_000_000_000)?;
     }
     let mut typed = text.map(|t| t.replace("\\n", "\n")).unwrap_or_default();
     if let Some((path, entry)) = prg {
@@ -697,6 +737,15 @@ fn c64(
     }
     if let Some(path) = &disk.save_cart {
         eprint!("{}", util::save_cart(&mut m, path)?);
+    }
+    if let Some(path) = &disk.save_tap {
+        let tap = m.tape_image().ok_or("--save-tap: no tape inserted")?;
+        std::fs::write(path, tap.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!(
+            "tape saved: {} ({} pulses)",
+            path.display(),
+            tap.pulses.len()
+        );
     }
     if let Some(dir) = disk.disk.as_ref().filter(|p| virtual_drive && p.is_dir()) {
         eprint!("{}", util::apply_host_changes(&mut m, device, dir)?);
