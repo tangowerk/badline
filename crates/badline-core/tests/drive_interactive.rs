@@ -140,7 +140,7 @@ fn writeprotect_blocks_raw_writes() {
 
 /// pwm: a drive IRQ job dims the LED by PWM (16-slot patterns, one level per 256
 /// IRQs), fading 2/16 → 16/16 → 2/16 over ~2.8 s per ramp. Duty measured with
-/// `Drive::led_cycles` per 176k-cycle window (about one level), in 1/160.
+/// `DriveBus::led_cycles` per 176k-cycle window (about one level), in 1/160.
 #[test]
 fn pwm_led_fades() {
     let Some(prg) = read("pwm/pwm.prg") else {
@@ -153,7 +153,7 @@ fn pwm_led_fades() {
     let sample = |m: &mut C64| {
         m.sync_drives();
         let d = m.drive(8).unwrap();
-        (d.led_cycles, d.cpu.cycles)
+        (d.bus.led_cycles, d.cpu.cycles)
     };
     let mut last = sample(&mut m);
     let mut duty = Vec::new();

@@ -215,6 +215,10 @@ enum Cmd {
         /// Start of the timed window for --disk (cycles since power-on).
         #[arg(long, default_value_t = 20_000_000)]
         from: u64,
+        /// With --disk: default drive mechanics (wobble, flux noise, motor/head inertia)
+        /// as in the GUI and CLI instead of the ideal ones.
+        #[arg(long)]
+        default_mech: bool,
         #[arg(long)]
         roms: Option<PathBuf>,
     },
@@ -426,10 +430,11 @@ fn main() -> ExitCode {
             drive,
             disk,
             from,
+            default_mech,
             roms,
         } => {
             if let Some(disk) = disk {
-                bench_disk(&disk, from, cycles, hash, roms.as_deref())
+                bench_disk(&disk, from, cycles, hash, default_mech, roms.as_deref())
             } else if heavy {
                 bench_heavy(cycles, hash, drive, roms.as_deref())
             } else if c64 {
@@ -839,6 +844,7 @@ fn bench_disk(
     from: u64,
     cycles: u64,
     hash: bool,
+    default_mech: bool,
     roms_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let dir = roms::resolve_dir(roms_dir);
@@ -848,7 +854,12 @@ fn bench_disk(
     let disk = badline_core::media::Disk::from_image(&img)?;
     let mut m = Box::new(C64::new(roms));
     m.set_drive(8, Some(dos));
-    m.set_drive_config(8, MechConfig::ideal());
+    let mech = if default_mech {
+        MechConfig::default()
+    } else {
+        MechConfig::ideal()
+    };
+    m.set_drive_config(8, mech);
     if !m.run_until_ready(10_000_000) {
         return Err("no READY.".into());
     }
@@ -859,6 +870,7 @@ fn bench_disk(
     m.set_audio_rate(48_000);
     let mut h = hash.then(Fnv::new);
     let skipped = m.bus.iec.idle_skipped;
+    let lagged = m.drive(8).map_or(0, |d| d.bus.lagged);
     let (secs, samples, motor, chunks) = bench_run(&mut m, cycles, h.as_mut());
     if let Some(mut h) = h {
         h.add_machine(&mut m);
@@ -867,6 +879,11 @@ fn bench_disk(
     println!(
         "drive idle fast-forward: {}% of the window",
         (m.bus.iec.idle_skipped - skipped) * 100 / (cycles * 1_000_000 / 985_248).max(1)
+    );
+    println!(
+        "drive mechanics lagging: {}% of the window",
+        (m.drive(8).map_or(0, |d| d.bus.lagged) - lagged) * 100
+            / (cycles * 1_000_000 / 985_248).max(1)
     );
     println!(
         "{cycles} cycles in {secs:.3} s = {:.1} MHz = {:.1}x PAL realtime (C64 + 1541 loading {}, from cycle {start}, {samples} samples, motor on {}%)",

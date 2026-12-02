@@ -238,17 +238,19 @@ fn write_protect_blocks_save() {
     assert!(!m.disk_mut(8).unwrap().dirty);
 }
 
-/// The idle fast-forward (also with a spinning disk, wobble and flux noise on) is
-/// bit-identical to ticking every drive cycle: a KERNAL load of a long file.
+/// The idle fast-forward (also with a spinning disk, wobble and flux noise on) and the
+/// lagging mechanics (backlog #139 a) are bit-identical to ticking every drive cycle
+/// with a mechanics step per cycle: a KERNAL load of a long file.
 #[test]
 fn idle_skip_matches_ticking() {
     let prg: Vec<u8> = [0x01, 0x08]
         .into_iter()
         .chain((0..20 * 254u32).map(|i| (i * 7 + i / 254) as u8))
         .collect();
-    let run = |skip: bool| {
+    let run = |skip: bool, lazy: bool| {
         let mut m = c64_with_disk(&[("LONG", &prg)])?;
         m.bus.iec.no_idle_skip = !skip;
+        m.bus.iec.drives[0].as_mut().unwrap().lazy_disk = lazy;
         let before = m.bus.iec.idle_skipped;
         assert!(m.type_text_buffered("LOAD\"LONG\",8,1\n", 2_000_000));
         // Drive state every 997 cycles (transient differences like a CA1 flag or V
@@ -260,20 +262,27 @@ fn idle_skip_matches_ticking() {
             let d = m.drive(8).unwrap();
             state.extend((0..16u16).flat_map(|r| [d.bus.peek(0x1800 | r), d.bus.peek(0x1C00 | r)]));
             let c = &d.cpu;
-            state.extend([c.a, c.x, c.y, c.s, c.p, d.mech.half_track]);
+            state.extend([c.a, c.x, c.y, c.s, c.p, d.bus.mech.half_track]);
             state.extend(c.pc.to_le_bytes());
             state.extend(c.cycles.to_le_bytes());
-            state.extend(d.led_cycles.to_le_bytes());
+            state.extend(d.bus.led_cycles.to_le_bytes());
         }
         let d = m.drive(8).unwrap();
         state.extend((0..0x800u16).map(|a| d.bus.peek(a)));
         state.extend(m.bus.ram.iter());
-        Some((state, m.bus.iec.idle_skipped - before))
+        let lagged = m.drive(8).unwrap().bus.lagged;
+        Some((state, m.bus.iec.idle_skipped - before, lagged))
     };
-    let Some((ticked, none)) = run(false) else {
+    let Some((ticked, none, _)) = run(false, false) else {
         return;
     };
-    let (skipped, n) = run(true).unwrap();
+    let (lazy, _, lagged) = run(false, true).unwrap();
+    assert!(
+        lagged > 1_000_000,
+        "lagging mechanics hardly used: {lagged} cycles"
+    );
+    assert!(ticked == lazy, "lagging mechanics changed the result");
+    let (skipped, n, _) = run(true, true).unwrap();
     assert_eq!(none, 0);
     assert!(n > 100_000, "fast-forward hardly used: {n} cycles");
     assert!(ticked == skipped, "fast-forward changed the result");

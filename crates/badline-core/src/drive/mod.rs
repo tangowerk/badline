@@ -18,7 +18,7 @@
 pub mod disk;
 pub mod via;
 
-use crate::cpu::{Bus, Cpu};
+use crate::cpu::{Bus, Cpu, SoState};
 use crate::media::Disk;
 use crate::vdrive::VDrive;
 pub use disk::MechConfig;
@@ -92,6 +92,23 @@ pub struct DriveBus {
     via2_used: bool,
     log_len: u8,
     log: [(u16, u8); LOG_SIZE],
+    /// Disk, head and read electronics.
+    pub mech: Mechanics,
+    /// Drive cycles with the LED lit since power-on (VIA2 PB3 high) – a frontend
+    /// gets the LED brightness from the difference over a frame (PWM dimming).
+    pub led_cycles: u64,
+    /// Lazy disk (backlog #139 a): drive cycles whose mechanics step has not run yet.
+    /// The mechanics may lag while `lazy` (decided per instruction by [`Drive::tick`]);
+    /// every VIA2 access catches them up first ([`DriveBus::catch_up`]).
+    lag: u64,
+    lazy: bool,
+    /// SO input level the CPU saw at the start of the lagging stretch, the stretch's
+    /// length once caught up, and the SO level changes in it (for [`Cpu::so_replay`]).
+    so_level: bool,
+    so_base: u64,
+    so_ev: Vec<(u64, bool)>,
+    /// Drive cycles whose mechanics step ran lagging (statistics only).
+    pub lagged: u64,
 }
 
 /// RAM writes an idle-loop iteration may make (more: no fast-forward).
@@ -138,6 +155,43 @@ fn timer_reg(addr: u16) -> bool {
 }
 
 impl DriveBus {
+    /// Run the mechanics steps of the lagging stretch with the (constant) VIA2 outputs,
+    /// feed VIA2's disk inputs and CA1 at the cycles they change and record the SO
+    /// level changes – the same as [`Drive::update_disk`] per cycle.
+    #[inline(never)]
+    fn catch_up(&mut self) {
+        let n = std::mem::take(&mut self.lag);
+        self.lagged += n;
+        let via2 = &mut self.via2;
+        let (pb, read_mode, pa) = (via2.pb_out(), via2.cb2_out(), via2.pa_out());
+        debug_assert!(self.mech.batch_ok(pb, read_mode));
+        self.led_cycles += (pb >> 3 & 1) as u64 * n;
+        let soe = via2.ca2_out();
+        let wps = disk_pb(&self.mech) | 0x80;
+        // The stretch's first step without a BYTE READY/SYNC change still drives the
+        // inputs (they may differ after a reset or a host change).
+        via2.pa_in = self.mech.byte();
+        via2.pb_in = disk_pb(&self.mech);
+        via2.set_ca1(!self.mech.byte_ready);
+        let ev = &mut self.so_ev;
+        let mut so = self.so_level;
+        self.mech
+            .run_read(n, pb, read_mode, pa, |k, ready, sync, byte| {
+                via2.pa_in = byte;
+                via2.pb_in = if sync { wps & 0x7F } else { wps };
+                via2.set_ca1(!ready);
+                let s = ready && soe;
+                if s != so {
+                    so = s;
+                    ev.push((k, s));
+                }
+            });
+        via2.pa_in = self.mech.byte();
+        via2.pb_in = disk_pb(&self.mech);
+        self.so_level = so;
+        self.so_base = n;
+    }
+
     /// Side-effect-free read (debugger).
     pub fn peek(&self, addr: u16) -> u8 {
         if addr & 0x8000 != 0 {
@@ -167,6 +221,9 @@ impl Bus for DriveBus {
                 0x1C00 => {
                     self.impure |= timer_reg(addr);
                     self.via2_used = true;
+                    if self.lag != 0 {
+                        self.catch_up();
+                    }
                     self.via2.read(addr as u8)
                 }
                 _ => self.data,
@@ -193,6 +250,11 @@ impl Bus for DriveBus {
             0x1800 => self.via1.write(addr as u8, value),
             0x1C00 => {
                 self.via2_used = true;
+                if self.lag != 0 {
+                    self.catch_up();
+                }
+                // New outputs: per cycle until the next instruction decides again.
+                self.lazy = false;
                 self.via2.write(addr as u8, value)
             }
             _ => {}
@@ -280,11 +342,13 @@ pub struct Drive {
     pub bus: DriveBus,
     /// Device number (8-11), wired to VIA1 PB5/PB6.
     pub device: u8,
-    /// Disk, head and read electronics.
-    pub mech: Mechanics,
-    /// Drive cycles with the LED lit since power-on (VIA2 PB3 high) – a frontend
-    /// gets the LED brightness from the difference over a frame (PWM dimming).
-    pub led_cycles: u64,
+    /// Let the mechanics lag behind the CPU where that is exact (backlog #139 a);
+    /// off = the reference path with a mechanics step every cycle (equivalence tests).
+    pub lazy_disk: bool,
+    /// IEC line state last fed into VIA1.
+    lines_in: u8,
+    /// CPU SO pipeline at the start of the lagging stretch.
+    so_snap: SoState,
     idle: IdleProbe,
 }
 
@@ -303,10 +367,19 @@ impl Drive {
                 via2_used: false,
                 log_len: 0,
                 log: [(0, 0); LOG_SIZE],
+                mech: Mechanics::new(),
+                led_cycles: 0,
+                lag: 0,
+                lazy: false,
+                so_level: false,
+                so_base: 0,
+                so_ev: Vec::new(),
+                lagged: 0,
             },
             device,
-            mech: Mechanics::new(),
-            led_cycles: 0,
+            lazy_disk: true,
+            lines_in: 0,
+            so_snap: SoState::default(),
             idle: IdleProbe::default(),
         };
         d.update_inputs(0);
@@ -339,6 +412,7 @@ impl Drive {
     /// Feed the bus line state (mask of lines low) into VIA1.
     #[inline]
     fn update_inputs(&mut self, lines: u8) {
+        self.lines_in = lines;
         let jumpers = ((self.device.wrapping_sub(8)) & 3) << 5;
         let mut pb = 0x1A | jumpers;
         if lines & IEC_DATA != 0 {
@@ -359,13 +433,14 @@ impl Drive {
     /// PB7 = SYNC, PB4 = write protect, CA1 = BYTE READY) and the SO pin.
     #[inline]
     fn update_disk(&mut self) {
-        let via2 = &mut self.bus.via2;
+        let b = &mut self.bus;
+        let via2 = &mut b.via2;
         let pbo = via2.pb_out();
-        self.led_cycles += (pbo >> 3 & 1) as u64;
-        let pa = self.mech.tick(pbo, via2.cb2_out(), via2.pa_out());
+        b.led_cycles += (pbo >> 3 & 1) as u64;
+        let pa = b.mech.tick(pbo, via2.cb2_out(), via2.pa_out());
         via2.pa_in = pa;
-        via2.pb_in = disk_pb(&self.mech);
-        let ready = self.mech.byte_ready;
+        via2.pb_in = disk_pb(&b.mech);
+        let ready = b.mech.byte_ready;
         via2.set_ca1(!ready);
         self.cpu.so = ready && via2.ca2_out();
     }
@@ -374,19 +449,19 @@ impl Drive {
     /// returns the previous one with all writes.
     pub fn insert(&mut self, disk: Option<Disk>) -> Option<Disk> {
         self.invalidate_idle();
-        self.mech.insert(disk)
+        self.bus.mech.insert(disk)
     }
 
     /// Put a disk in at once (as if inserted before power-on); returns the previous one.
     pub fn attach(&mut self, disk: Option<Disk>) -> Option<Disk> {
         self.invalidate_idle();
-        self.mech.attach(disk)
+        self.bus.mech.attach(disk)
     }
 
     /// Set the mechanical parameters (RPM, inertia, wobble, noise, seed).
     pub fn set_config(&mut self, cfg: crate::drive::MechConfig) {
         self.invalidate_idle();
-        self.mech.set_config(cfg);
+        self.bus.mech.set_config(cfg);
     }
 
     /// Drop the idle-loop probe; required after any change to the drive's state from
@@ -397,15 +472,33 @@ impl Drive {
         self.idle.failed_pc = None;
         self.idle.good_pc = None;
         self.bus.logging = false;
+        // The mechanics may have changed (disk, config): per cycle until the next
+        // instruction decides again.
+        self.bus.lazy = false;
     }
 
     /// One drive cycle with the given IEC line state.
     #[inline]
     pub fn tick(&mut self, lines: u8) {
-        self.update_inputs(lines);
-        self.update_disk();
+        if lines != self.lines_in {
+            self.update_inputs(lines);
+        }
+        if self.cpu.at_instruction_boundary() {
+            self.lazy_decide();
+        }
+        if self.bus.lazy {
+            if self.bus.lag == 0 {
+                self.lag_start();
+            }
+            self.bus.lag += 1;
+        } else {
+            self.update_disk();
+        }
         self.cpu.irq = self.bus.via1.irq() || self.bus.via2.irq();
         self.cpu.tick(&mut self.bus);
+        if self.bus.so_base != 0 {
+            self.so_replay();
+        }
         self.bus.via1.tick_lazy();
         self.bus.via2.tick_lazy();
         if self.cpu.at_instruction_boundary() {
@@ -421,10 +514,69 @@ impl Drive {
         }
     }
 
+    /// Whether the mechanics may lag during the instruction that starts now: the disk
+    /// only reads under constant VIA2 outputs ([`Mechanics::batch_ok`]), CA1 can't
+    /// interrupt, CA2/CB2 are no handshake outputs (they would change SO or the mode
+    /// on their own), and V doesn't matter – SO is disabled, or the instruction (or
+    /// interrupt sequence) neither reads nor writes V. Otherwise catch up and step the
+    /// mechanics every cycle of this instruction.
+    #[inline]
+    fn lazy_decide(&mut self) {
+        let b = &self.bus;
+        let via2 = &b.via2;
+        let ok = self.lazy_disk
+            && via2.ier & via::IRQ_CA1 == 0
+            && !matches!((via2.pcr >> 1) & 7, 4 | 5)
+            && !matches!((via2.pcr >> 5) & 7, 4 | 5)
+            && b.mech.batch_ok(via2.pb_out(), via2.cb2_out())
+            && !(via2.ca2_out()
+                && (self.cpu.sequence_next()
+                    || (self.cpu.pc & 0x9C00 == 0x1C00 // fetching from VIA2: unknown
+                        || touches_v(b.peek(self.cpu.pc)))));
+        if !ok && b.lag != 0 {
+            self.catch_up_disk();
+        }
+        self.bus.lazy = ok;
+    }
+
+    /// The first lagging cycle: remember the CPU's SO pipeline and set the SO input a
+    /// mechanics step would set without a BYTE READY change.
+    #[inline]
+    fn lag_start(&mut self) {
+        let level = self.bus.mech.byte_ready && self.bus.via2.ca2_out();
+        self.cpu.so = level;
+        self.so_snap = self.cpu.so_state();
+        self.bus.so_level = level;
+    }
+
+    /// Redo the CPU's SO pipeline over a caught-up stretch.
+    #[inline(never)]
+    fn so_replay(&mut self) {
+        let b = &mut self.bus;
+        if !b.so_ev.is_empty() {
+            self.cpu.so_replay(self.so_snap, &b.so_ev, b.so_base);
+            b.so_ev.clear();
+        }
+        b.so_base = 0;
+    }
+
+    /// Bring the lagging mechanics up to the current cycle (outside the CPU's tick).
+    #[inline]
+    pub fn catch_up_disk(&mut self) {
+        if self.bus.lag != 0 {
+            self.bus.catch_up();
+            self.so_replay();
+        }
+    }
+
     /// A backward jump landed on `pc` (instruction boundary): compare with or take the
     /// idle snapshot.
     #[inline(never)]
     fn idle_probe(&mut self, pc: u16) {
+        if self.bus.lag != 0 && !self.bus.mech.steady(self.bus.via2.pb_out()) {
+            // `frozen`/`spinning` below must see the speed of this cycle.
+            self.catch_up_disk();
+        }
         let now = self.cpu.cycles;
         self.bus.via1.sync();
         self.bus.via2.sync();
@@ -435,17 +587,17 @@ impl Drive {
                     self.bus.log_clean()
                         && !self.bus.via2_used
                         && !i.v_used
-                        && self.mech.spinning()
+                        && self.bus.mech.spinning()
                         && self.bus.data == i.data
-                        && self.mech.head_key() == (i.mech.0, i.mech.1, i.mech.2)
+                        && self.bus.mech.head_key() == (i.mech.0, i.mech.1, i.mech.2)
                         && self.cpu.same_state_except_so(&i.cpu)
                         && self.bus.via1.same_except_counters(&i.via1)
                         && self.bus.via2.same_except_disk(&i.via2)
                 } else {
                     self.bus.log_clean()
-                        && self.mech.frozen()
+                        && self.bus.mech.frozen()
                         && self.bus.data == i.data
-                        && self.mech.idle_key() == i.mech
+                        && self.bus.mech.idle_key() == i.mech
                         && self.cpu.same_state(&i.cpu)
                         && self.bus.via1.same_except_counters(&i.via1)
                         && self.bus.via2.same_except_counters(&i.via2)
@@ -454,7 +606,7 @@ impl Drive {
                     self.idle.period = now - self.idle.since;
                     self.idle.good_pc = Some(pc);
                     self.idle_snapshot(pc);
-                } else if self.idle.good_pc == Some(pc) && self.mech.probe_ok() {
+                } else if self.idle.good_pc == Some(pc) && self.bus.mech.probe_ok() {
                     self.idle_snapshot(pc);
                 } else {
                     self.idle.active = false;
@@ -467,7 +619,7 @@ impl Drive {
                 return;
             }
         }
-        if self.idle.failed_pc != Some(pc) && self.mech.probe_ok() {
+        if self.idle.failed_pc != Some(pc) && self.bus.mech.probe_ok() {
             self.idle.failed_pc = None;
             self.idle_snapshot(pc);
         }
@@ -481,12 +633,12 @@ impl Drive {
         i.via1 = self.bus.via1;
         i.via2 = self.bus.via2;
         i.data = self.bus.data;
-        i.spin = !self.mech.frozen();
+        i.spin = !self.bus.mech.frozen();
         i.mech = if i.spin {
-            let (h, p, t) = self.mech.head_key();
+            let (h, p, t) = self.bus.mech.head_key();
             (h, p, t, 0, 0, 0, 0, 0, false, false)
         } else {
-            self.mech.idle_key()
+            self.bus.mech.idle_key()
         };
         i.v_used = false;
         i.since = self.cpu.cycles;
@@ -501,6 +653,7 @@ impl Drive {
         if l == 0 {
             return 0;
         }
+        self.catch_up_disk();
         self.bus.via1.sync();
         self.bus.via2.sync();
         let quiet = self.bus.via1.quiet_ticks().min(self.bus.via2.quiet_ticks());
@@ -513,7 +666,7 @@ impl Drive {
         } else {
             self.cpu.cycles += n;
             if self.led() {
-                self.led_cycles += n;
+                self.bus.led_cycles += n;
             }
         }
         self.bus.via1.advance(n);
@@ -527,21 +680,25 @@ impl Drive {
     /// `n` cycles of a verified idle loop with the disk spinning: only the mechanics,
     /// VIA2's disk inputs (CA1 edges with their latch) and the SO → V pipeline move.
     fn skip_spinning(&mut self, n: u64) {
-        let via2 = &mut self.bus.via2;
-        let (pb, read_mode, pa) = (via2.pb_out(), via2.cb2_out(), via2.pa_out());
-        if !self.mech.batch_ok(pb, read_mode) {
+        let (pb, read_mode, pa) = {
+            let via2 = &self.bus.via2;
+            (via2.pb_out(), via2.cb2_out(), via2.pa_out())
+        };
+        if !self.bus.mech.batch_ok(pb, read_mode) {
             for _ in 0..n {
                 self.update_disk();
                 self.cpu.skip_cycle_so();
             }
             return;
         }
-        self.led_cycles += (pb >> 3 & 1) as u64 * n;
+        let b = &mut self.bus;
+        let via2 = &mut b.via2;
+        b.led_cycles += (pb >> 3 & 1) as u64 * n;
         let soe = via2.ca2_out();
-        let wps = disk_pb(&self.mech) | 0x80;
+        let wps = disk_pb(&b.mech) | 0x80;
         let cpu = &mut self.cpu;
         let mut done = 0;
-        self.mech
+        b.mech
             .run_read(n, pb, read_mode, pa, |k, ready, sync, byte| {
                 // Cycles before `k` saw the old SO level; cycle k's CPU tick the new one.
                 cpu.skip_cycles_so(k - done);
@@ -552,8 +709,8 @@ impl Drive {
                 cpu.so = ready && soe;
             });
         cpu.skip_cycles_so(n - done);
-        via2.pa_in = self.mech.byte();
-        via2.pb_in = disk_pb(&self.mech);
+        via2.pa_in = b.mech.byte();
+        via2.pb_in = disk_pb(&b.mech);
     }
 
     /// Drive LED (VIA2 PB3).
@@ -660,6 +817,15 @@ impl Iec {
 
     #[inline(never)]
     fn run(&mut self, target: u64, c64: u8) {
+        self.run_drives(target, c64);
+        // Outside a run the mechanics are always caught up (host access, idle probes).
+        for d in self.drives.iter_mut().flatten() {
+            d.catch_up_disk();
+        }
+    }
+
+    #[inline]
+    fn run_drives(&mut self, target: u64, c64: u8) {
         let atn = c64 & IEC_ATN != 0;
         if c64 != self.lines {
             // The inputs changed: an iteration in flight saw the old ones.
@@ -739,15 +905,19 @@ mod tests {
 
     /// Idle loop that never touches V while SO (enabled via CA2) keeps setting it from
     /// a spinning disk with wobble and flux noise; a VIA1 timer IRQ clears V in the
-    /// stacked P every 1000 cycles. Skipping must match ticking cycle for cycle.
+    /// stacked P every 1000 cycles (and keeps the pushed P in X). Skipping and lagging
+    /// mechanics must match ticking cycle for cycle.
     #[test]
     fn spinning_skip_matches_ticking() {
         use crate::cpu::Bus;
         let mut d = Drive::new(DosRom::synthetic(0x04, 0x0300), 8);
         let prog: &[(u16, &[u8])] = &[
             (0x0300, &[0xEA, 0x4C, 0x00, 0x03]), // NOP; JMP $0300
-            // PLA; AND #$BF; PHA; LDA $1804; RTI
-            (0x0404, &[0x68, 0x29, 0xBF, 0x48, 0xAD, 0x04, 0x18, 0x40]),
+            // PLA; TAX; AND #$BF; PHA; LDA $1804; RTI (X keeps the stacked V)
+            (
+                0x0404,
+                &[0x68, 0xAA, 0x29, 0xBF, 0x48, 0xAD, 0x04, 0x18, 0x40],
+            ),
         ];
         for &(at, code) in prog {
             for (i, &b) in code.iter().enumerate() {
@@ -770,12 +940,14 @@ mod tests {
         d.cpu.p &= !crate::cpu::flags::I;
         let img = crate::media::d64::build("SPIN", b"SP", &[]).unwrap();
         d.attach(Some(Disk::from_image(&img).unwrap()));
-        let run = |skip: bool| {
+        let run = |skip: bool, lazy: bool| {
             let mut iec = Iec {
                 no_idle_skip: !skip,
                 ..Iec::default()
             };
-            iec.set_drive(8, Some(d.clone()), 0, 0);
+            let mut d = d.clone();
+            d.lazy_disk = lazy;
+            iec.set_drive(8, Some(d), 0, 0);
             let mut trace = Vec::new();
             let mut v_set = 0;
             for k in 1..=40_000u64 {
@@ -785,22 +957,104 @@ mod tests {
                 v_set += (c.p & crate::cpu::flags::V != 0) as u32;
                 let regs = (0..16u8).map(|r| d.bus.via2.peek(r));
                 trace.extend(
-                    [c.a, c.x, c.y, c.s, c.p, d.mech.byte()]
+                    [c.a, c.x, c.y, c.s, c.p, d.bus.mech.byte()]
                         .into_iter()
                         .chain(regs),
                 );
                 trace.extend(c.cycles.to_le_bytes());
             }
-            (trace, v_set, iec.idle_skipped_spin)
+            let lagged = iec.drives[0].as_ref().unwrap().bus.lagged;
+            (trace, v_set, iec.idle_skipped_spin, lagged)
         };
-        let (ticked, v_set, _) = run(false);
-        let (skipped, _, spin) = run(true);
+        let (ticked, v_set, _, _) = run(false, false);
+        let (lazy, _, _, lagged) = run(false, true);
+        assert!(
+            lagged > 1_000_000,
+            "lagging mechanics hardly used: {lagged}"
+        );
+        assert!(ticked == lazy, "lazy mechanics changed the result");
+        let (skipped, _, spin, _) = run(true, true);
         assert!(
             v_set > 1000 && v_set < 39_900,
             "V set at {v_set} of 40000 checkpoints"
         );
         assert!(spin > 500_000, "spinning skip hardly used: {spin}");
         assert!(ticked == skipped, "spinning skip changed the result");
+    }
+
+    /// Lagging mechanics with SO enabled and a main loop that clears V (CLV, so the
+    /// mechanics catch up before every CLV) while a VIA1 timer IRQ pushes P – the
+    /// stacked V must be the one SO set during the lagging stretch. Compared with a
+    /// mechanics step every cycle at every 37th C64 cycle.
+    #[test]
+    fn lagging_mechanics_match_ticking() {
+        use crate::cpu::Bus;
+        let mut d = Drive::new(DosRom::synthetic(0x04, 0x0300), 8);
+        let prog: &[(u16, &[u8])] = &[
+            // CLV; 11 × NOP; JMP $0300
+            (0x0300, &[0xB8, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0xEA]),
+            (0x0307, &[0xEA, 0xEA, 0xEA, 0xEA, 0xEA, 0x4C, 0x00, 0x03]),
+            // PLA; TAX; PHA; INC $0500,X; LDA $1804; RTI (counts stacked P values, mod 256)
+            (
+                0x0404,
+                &[0x68, 0xAA, 0x48, 0xFE, 0x00, 0x05, 0xAD, 0x04, 0x18, 0x40],
+            ),
+        ];
+        for &(at, code) in prog {
+            for (i, &b) in code.iter().enumerate() {
+                d.bus.write(at + i as u16, b);
+            }
+        }
+        for (addr, v) in [
+            (0x1C02, 0x6F),
+            (0x1C00, 0x44),
+            (0x1C0C, 0xEE),
+            (0x1804, 0x1D),
+            (0x1805, 0x01),
+            (0x180B, 0x40),
+            (0x180E, 0xC0),
+        ] {
+            d.bus.write(addr, v);
+        }
+        d.cpu.set_pc(0x0300);
+        d.cpu.p &= !crate::cpu::flags::I;
+        let img = crate::media::d64::build("LAG", b"LG", &[]).unwrap();
+        d.attach(Some(Disk::from_image(&img).unwrap()));
+        let run = |lazy: bool| {
+            let mut iec = Iec::default();
+            let mut d = d.clone();
+            d.lazy_disk = lazy;
+            iec.set_drive(8, Some(d), 0, 0);
+            let mut trace = Vec::new();
+            for k in 1..=20_000u64 {
+                iec.catch_up(k * 37 * C64_CYCLE_UNITS, 0);
+                let d = iec.drives[0].as_ref().unwrap();
+                let c = &d.cpu;
+                trace.extend([c.a, c.x, c.y, c.s, c.p, d.bus.mech.byte()]);
+                trace.extend((0..16u8).map(|r| d.bus.via2.peek(r)));
+            }
+            let d = iec.drives[0].as_ref().unwrap();
+            let counts: Vec<u8> = (0..256u16).map(|a| d.bus.peek(0x0500 + a)).collect();
+            (trace, counts, d.bus.lagged)
+        };
+        let (ticked, counts, _) = run(false);
+        let (lazy, lazy_counts, lagged) = run(true);
+        let v = crate::cpu::flags::V as usize;
+        let with_v: u32 = (0..256)
+            .filter(|p| p & v != 0)
+            .map(|p| counts[p] as u32)
+            .sum();
+        let without: u32 = (0..256)
+            .filter(|p| p & v == 0)
+            .map(|p| counts[p] as u32)
+            .sum();
+        assert!(
+            with_v > 0 && without > 0,
+            "stacked V {with_v} set / {without} clear"
+        );
+        assert!(lagged > 300_000, "lagging mechanics hardly used: {lagged}");
+        assert!(counts == lazy_counts, "stacked P values differ");
+        assert!(ticked == lazy, "lagging mechanics changed the result");
     }
 
     #[test]

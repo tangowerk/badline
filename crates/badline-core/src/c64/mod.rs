@@ -602,7 +602,7 @@ impl C64 {
         let Some(d) = self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut() else {
             return false;
         };
-        let Some(disk) = d.mech.disk() else {
+        let Some(disk) = d.bus.mech.disk() else {
             return false;
         };
         disk.write_protect = on;
@@ -615,6 +615,7 @@ impl C64 {
         self.sync_drives();
         self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize]
             .as_deref_mut()?
+            .bus
             .mech
             .disk()
     }

@@ -52,6 +52,15 @@ pub const ANE_LXA_MAGIC: u8 = 0xEE;
 /// `CPU/lax` expects LXA to keep 0xEE). Lorenz ane/lxa accept both.
 pub const ANE_MAGIC_C64: u8 = 0xEF;
 
+/// SO pin pipeline state and V flag, see [`Cpu::so_state`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SoState {
+    so: bool,
+    so_d: bool,
+    so_prev: bool,
+    v: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cpu {
     pub a: u8,
@@ -223,6 +232,57 @@ impl Cpu {
             self.skip_cycle_so();
         }
         self.cycles += n - k;
+    }
+
+    /// SO pin pipeline and V (lazy drive mechanics, backlog #139 a): taken where the
+    /// mechanics start to lag, see [`Self::so_replay`].
+    #[inline]
+    pub fn so_state(&self) -> SoState {
+        SoState {
+            so: self.so,
+            so_d: self.so_d,
+            so_prev: self.so_prev,
+            v: self.p & V != 0,
+        }
+    }
+
+    /// Redo the SO pipeline of the last `n` cycles from `s` with the SO input levels the
+    /// lagging mechanics produced (`ev` = (cycle index, level), ascending; cycle k's tick
+    /// sees the level). Only exact while no instruction of those cycles touched V.
+    pub fn so_replay(&mut self, s: SoState, ev: &[(u64, bool)], n: u64) {
+        self.so = s.so;
+        self.so_d = s.so_d;
+        self.so_prev = s.so_prev;
+        self.p = (self.p & !V) | if s.v { V } else { 0 };
+        let mut done = 0;
+        for &(k, level) in ev {
+            self.so_pipe(k - done);
+            self.so = level;
+            done = k;
+        }
+        self.so_pipe(n - done);
+    }
+
+    /// `n` steps of the SO edge detector with a constant input (settles after two).
+    #[inline]
+    fn so_pipe(&mut self, n: u64) {
+        for _ in 0..n.min(2) {
+            let so = self.so_d;
+            self.so_d = self.so;
+            if so != self.so_prev {
+                self.so_prev = so;
+                if so {
+                    self.p |= V;
+                }
+            }
+        }
+    }
+
+    /// The next tick starts an interrupt or reset sequence instead of an opcode fetch
+    /// (only meaningful at an instruction boundary).
+    #[inline]
+    pub fn sequence_next(&self) -> bool {
+        self.int_take || self.seq == Seq::Reset
     }
 
     /// True if the CPU executed a JAM opcode and is halted until reset.
