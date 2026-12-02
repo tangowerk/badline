@@ -752,14 +752,16 @@ pub struct Sid {
     v3_mute: bool,
     /// 8580 digi boost (hardware mod): extra mixer DC so $D418 writes are audible.
     digiboost: bool,
-    /// POT inputs (M6d S2): counts the external circuit produces now, the ones before
-    /// the last change, and the cycle of that change. The chip measures in 512-cycle
-    /// periods (256 discharge, 256 count); a read sees the count of the last finished
-    /// period, taken as the input at the start of its counting half (datasheet, verify
-    /// on the U64).
+    /// POT inputs (M6d S3, measured on the U64 with real paddles/1351): counts the
+    /// external circuit produces now (255 = open). The chip measures in 512-cycle
+    /// periods (256 discharge, 256 count); the register takes the counter value the
+    /// moment the capacitor reaches the threshold (255 at the end of a count without a
+    /// trip). An input change mid-count keeps charging from the reached level:
+    /// RC charging makes the remaining time (1 − progress) × new count. State per axis
+    /// as of `pot_t` (lazy, see [`PotAxis`]).
     pot_in: [u8; 2],
-    pot_old: [u8; 2],
-    pot_at: u64,
+    pot_axis: [PotAxis; 2],
+    pot_t: u64,
     /// Mask for voice 3's waveform output into the mixer (0 while muted).
     v3_keep: usize,
     /// Some voice uses hard sync or ring modulation (voices clocked in lockstep).
@@ -815,8 +817,8 @@ impl Sid {
             v3_mute: false,
             digiboost: false,
             pot_in: [0xFF; 2],
-            pot_old: [0xFF; 2],
-            pot_at: 0,
+            pot_axis: [PotAxis::POWER_ON; 2],
+            pot_t: 0,
             v3_keep: usize::MAX,
             lockstep: false,
             output: Output::new(OUTPUT_6581),
@@ -909,22 +911,20 @@ impl Sid {
     /// New POT input counts from `now` on (only call on a change).
     pub fn set_pot_input(&mut self, v: [u8; 2], now: u64) {
         if v != self.pot_in {
-            // what reads see right now stays visible until the next period
-            self.pot_old = [self.pot(0, now), self.pot(1, now)];
+            for axis in 0..2 {
+                self.pot_axis[axis] =
+                    self.pot_axis[axis].advance(self.pot_in[axis], self.pot_t, now);
+            }
             self.pot_in = v;
-            self.pot_at = now;
+            self.pot_t = now;
         }
     }
 
     /// POTX (0) / POTY (1) as read at `now`.
     fn pot(&self, axis: usize, now: u64) -> u8 {
-        // counting half of the last finished period
-        let start = (now / 512).saturating_sub(1) * 512 + 256;
-        if self.pot_at <= start {
-            self.pot_in[axis]
-        } else {
-            self.pot_old[axis]
-        }
+        self.pot_axis[axis]
+            .advance(self.pot_in[axis], self.pot_t, now)
+            .reg
     }
 
     /// Digi boost (the common 8580 hardware mod, a DC into the mixer so volume-register
@@ -1356,6 +1356,90 @@ crate::fields!(Voice {
     pulse_prev,
 });
 
+/// One POT axis of the SID: register, charge progress in the current count (1 << 16 =
+/// threshold) and whether the comparator already tripped in this count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PotAxis {
+    reg: u8,
+    prog: u32,
+    tripped: bool,
+}
+
+const POT_FULL: u64 = 1 << 16;
+
+impl PotAxis {
+    const POWER_ON: PotAxis = PotAxis {
+        reg: 0xFF,
+        prog: 0,
+        tripped: false,
+    };
+
+    /// State at cycle `to`, starting at `from` with input count `input` (255 = open,
+    /// never trips) all the way. Cycles `p*512 .. p*512+256` discharge, the next 256
+    /// count (counter value k = cycle − p*512 − 256).
+    fn advance(mut self, input: u8, from: u64, to: u64) -> PotAxis {
+        let mut t = from;
+        // A full count with a constant input leaves reg = input: once one lies between
+        // `from` and the start of `to`'s period, continue from there.
+        let c = from / 512 * 512 + 256;
+        let first = if c >= from { c } else { c + 512 };
+        let last = to / 512 * 512;
+        if first + 256 <= last {
+            self.reg = input;
+            self.prog = 0;
+            self.tripped = false;
+            t = last;
+        }
+        while t < to {
+            let base = t / 512 * 512;
+            let count = base + 256;
+            if t < count {
+                // discharge: the cap is empty when counting starts
+                self.prog = 0;
+                self.tripped = false;
+                t = count.min(to);
+                continue;
+            }
+            let end = (base + 512).min(to);
+            let k = t - count;
+            if !self.tripped {
+                if input == 0xFF {
+                    self.prog = 0;
+                } else if input == 0 || self.prog as u64 >= POT_FULL {
+                    self.reg = k as u8;
+                    self.tripped = true;
+                } else {
+                    let left = POT_FULL - self.prog as u64;
+                    let trip = k + (left * input as u64).div_ceil(POT_FULL);
+                    if count + trip < end {
+                        self.reg = trip.min(255) as u8;
+                        self.tripped = true;
+                        self.prog = POT_FULL as u32;
+                    } else {
+                        let d = end - t;
+                        self.prog =
+                            (self.prog as u64 + d * POT_FULL / input as u64).min(POT_FULL) as u32;
+                    }
+                }
+                if end == base + 512 && !self.tripped {
+                    // count ran out
+                    self.reg = 0xFF;
+                }
+            }
+            t = end;
+        }
+        self
+    }
+}
+
+crate::fields!(PotAxis { reg, prog, tripped });
+
+impl crate::state::Blank for PotAxis {
+    fn blank() -> Self {
+        PotAxis::POWER_ON
+    }
+}
+
 crate::fields!(Sid {
     voices,
     osc3_prev,
@@ -1365,8 +1449,8 @@ crate::fields!(Sid {
     v3_mute,
     digiboost,
     pot_in,
-    pot_old,
-    pot_at,
+    pot_axis,
+    pot_t,
     v3_keep,
     lockstep,
     output,

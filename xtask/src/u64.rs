@@ -363,7 +363,7 @@ pub fn parse_args(args: &[String]) -> Result<Options, String> {
 /// written back afterwards (load_from_flash does not revert runtime changes on
 /// firmware 3.15a).
 /// Run `f` with config `items` of `category` set, then write the old values back.
-fn with_config<T>(
+pub(crate) fn with_config<T>(
     u: &Client,
     category: &str,
     items: &[(&str, &str)],
@@ -522,9 +522,84 @@ pub fn run(o: &Options) -> Result<(), String> {
     Ok(())
 }
 
+/// Memory blocks (address, bytes) to write.
+type Image = Vec<(u16, Vec<u8>)>;
+
+/// Memory image of a tune started by badline's own PSID driver: the tune data plus the
+/// driver (RAM that `start_sid_tune` changed outside the tune), and the driver address.
+fn own_player_image(data: &[u8], song: u16) -> Result<(Image, u16), String> {
+    let tune = badline_core::c64::psid::SidTune::parse(data)?;
+    let roms = badline_cli::roms::load(&crate::root().join("roms"))?;
+    let mut m = Box::new(C64::new(roms));
+    if !m.run_until_ready(10_000_000) {
+        return Err("badline: no READY.".into());
+    }
+    let before = m.bus.ram.clone();
+    let driver = m.start_sid_tune(&tune, song)?;
+    let (lo, hi) = (tune.load as usize, tune.load as usize + tune.data.len());
+    let changed: Vec<usize> = (0..0x10000)
+        .filter(|&i| (i < lo || i >= hi) && m.bus.ram[i] != before[i])
+        .collect();
+    let mut image = vec![(tune.load, tune.data.clone())];
+    if let (Some(&a), Some(&b)) = (changed.first(), changed.last()) {
+        image.push((a as u16, m.bus.ram[a..=b].to_vec()));
+    }
+    // The stub lives at $0801-$0814 and uses $02-$04.
+    for (addr, bytes) in &image {
+        let (a, b) = (*addr as usize, *addr as usize + bytes.len());
+        if a < 0x0815 && b > 0x0801 || a < 0x05 {
+            return Err(format!("image ${a:04X}-${b:04X} overlaps the start stub"));
+        }
+    }
+    Ok((image, driver))
+}
+
+/// Play a tune on the U64 through badline's PSID driver instead of the built-in player:
+/// a stub (BASIC SYS) waits for $02 = $A5, the image is written by DMA, then the stub
+/// jumps to the driver via ($0003). Recording starts before the flag is set (the stream
+/// restarts late after run_prg); the A/B tools align by cross-correlation.
+fn own_player_record(
+    u: &Client,
+    data: &[u8],
+    song: u16,
+    seconds: f64,
+) -> Result<(Vec<i16>, u32), String> {
+    let (image, driver) = own_player_image(data, song)?;
+    let stub: [u8; 22] = [
+        0x01, 0x08, // load address
+        0x0b, 0x08, 0x0a, 0x00, 0x9e, 0x32, 0x30, 0x36, 0x31, 0x00, 0x00, 0x00, // SYS 2061
+        0xa5, 0x02, 0xc9, 0xa5, 0xd0, 0xfa, // wait: LDA $02, CMP #$A5, BNE wait
+        0x6c, 0x03, // JMP ($0003)
+    ];
+    let mut prg = stub.to_vec();
+    prg.push(0x00);
+    u.write_mem(0x02, &[0])?;
+    u.run_prg(&prg)?;
+    std::thread::sleep(Duration::from_secs(3));
+    for (addr, bytes) in &image {
+        for (i, chunk) in bytes.chunks(128).enumerate() {
+            u.write_mem(addr + (i * 128) as u16, chunk)?;
+        }
+    }
+    u.write_mem(0x03, &driver.to_le_bytes())?;
+    // The stream starts up to ~18 s after run_prg: wait, then record with the flag set
+    // shortly after the recording began.
+    std::thread::sleep(Duration::from_secs(18));
+    std::thread::scope(|s| {
+        let rec = s.spawn(|| u.record_audio(seconds + 2.0));
+        std::thread::sleep(Duration::from_millis(1500));
+        let flag = u.write_mem(0x02, &[0xA5]);
+        let r = rec
+            .join()
+            .map_err(|_| "recording thread panicked".to_string())?;
+        flag?;
+        r
+    })
+}
+
 pub fn sid_usage() -> &'static str {
     "usage: cargo xtask u64-sid <tune.sid> [--song N] [--seconds S] [--profile 6581|…] \
-     [--chip 6581|8580] [--out DIR]"
+     [--chip 6581|8580] [--own-player] [--out DIR]"
 }
 
 /// `cargo xtask u64-sid`: record a tune on the U64 (built-in SID player, UltiSID
@@ -536,6 +611,7 @@ pub fn sid(args: &[String]) -> Result<(), String> {
     let mut profile = Some("6581".to_string());
     let mut out = crate::root().join("target/u64");
     let mut chip = SidModel::Mos6581;
+    let mut own_player = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut val = || {
@@ -552,6 +628,7 @@ pub fn sid(args: &[String]) -> Result<(), String> {
             }
             "--out" => out = PathBuf::from(val()?),
             "--chip" => chip = SidModel::parse(&val()?).ok_or("--chip 6581|8580")?,
+            "--own-player" => own_player = true,
             f if !f.starts_with("--") && file.is_none() => file = Some(PathBuf::from(f)),
             _ => return Err(sid_usage().into()),
         }
@@ -578,8 +655,12 @@ pub fn sid(args: &[String]) -> Result<(), String> {
     };
     let (samples, lost) = with_config(&u, "SID Addressing", swap, || {
         with_profile(&u, profile.as_deref(), || {
-            u.sid_play(&data, song)?;
-            let r = u.record_audio(seconds);
+            let r = if own_player {
+                own_player_record(&u, &data, song, seconds)
+            } else {
+                u.sid_play(&data, song)?;
+                u.record_audio(seconds)
+            };
             // Stop the music again.
             let _ = u.reset();
             r

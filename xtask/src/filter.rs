@@ -23,7 +23,7 @@ const FRAME: f64 = 19_656.0 / 985_248.0;
 pub fn usage() -> &'static str {
     "usage: cargo xtask u64-filter sweep <6581|8580> <label> [--sustain N] [--frames N] \
      [--modes lp,bp,hp,3,5,6,7] [--res 0,8,15] [--fc a,b,…] [--voices N] [--badline-only] \
-     [--no-badline]\n       cargo xtask u64-filter play <6581|8580> <label> <prg> <seconds> \
+     [--no-badline]\n       cargo xtask u64-filter play <6581|8580> <label> <prg> <seconds> [--swap-sockets] \
      [--badline-only] [--no-badline]"
 }
 
@@ -200,8 +200,10 @@ fn play(args: &[String]) -> Result<(), String> {
     let prg = std::fs::read(&args[2]).map_err(|e| format!("{}: {e}", args[2]))?;
     let seconds: f64 = args[3].parse().map_err(|e| format!("seconds: {e}"))?;
     let (mut u64_side, mut badline_side) = (true, true);
+    let mut swap = false;
     for a in &args[4..] {
         match a.as_str() {
+            "--swap-sockets" => swap = true,
             "--badline-only" => u64_side = false,
             "--no-badline" => badline_side = false,
             _ => return Err(usage().into()),
@@ -213,6 +215,17 @@ fn play(args: &[String]) -> Result<(), String> {
         .join(&args[1]);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("probe.prg"), &prg).map_err(|e| e.to_string())?;
+    if swap && u64_side {
+        // Socket 2 (8580) at $D400 for a probe written for $D400 (RAM config, restored).
+        let u = Client::from_env()?;
+        let items = [
+            ("SID Socket 1 Address", "$D420"),
+            ("SID Socket 2 Address", "$D400"),
+        ];
+        return crate::u64::with_config(&u, "SID Addressing", &items, || {
+            record(&prg, chip, &dir, seconds, u64_side, badline_side)
+        });
+    }
     record(&prg, chip, &dir, seconds, u64_side, badline_side)
 }
 

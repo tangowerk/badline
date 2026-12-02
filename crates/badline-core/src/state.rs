@@ -19,7 +19,7 @@ use std::sync::Arc;
 /// File magic.
 pub const MAGIC: [u8; 8] = *b"BLSTATE\x1a";
 /// Format version: bump on any change of the saved layout.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 /// Version of every chunk (one global version, kept per chunk for diagnostics).
 const CHUNK_VERSION: u16 = 1;
 
