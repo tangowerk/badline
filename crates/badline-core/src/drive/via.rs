@@ -492,6 +492,24 @@ impl Via {
         *self == o
     }
 
+    /// [`Self::same_except_counters`] for VIA2 under a spinning disk: the inputs the
+    /// read logic drives (port A, PB7 SYNC, CA1 with its flag, latch and event count)
+    /// are ignored. Only true when CA1 can't interrupt and CA2 is no handshake output
+    /// (a CA1 edge would then change SO or the IRQ line). Both must be synced.
+    pub fn same_except_disk(&self, other: &Via) -> bool {
+        if self.ier & IRQ_CA1 != 0 || matches!((self.pcr >> 1) & 7, 4 | 5) {
+            return false;
+        }
+        let mut o = *other;
+        o.pa_in = self.pa_in;
+        o.pb_in = (o.pb_in & 0x7F) | (self.pb_in & 0x80);
+        o.ca1 = self.ca1;
+        o.ifr = (o.ifr & !IRQ_CA1) | (self.ifr & IRQ_CA1);
+        o.ira_latch = self.ira_latch;
+        o.events = self.events;
+        self.same_except_counters(&o)
+    }
+
     /// How many ticks are plain counter decrements from now on (no underflow, flag,
     /// reload, shift or handshake), i.e. how far [`Via::advance`] may jump. 0 when a
     /// pipeline stage is pending.

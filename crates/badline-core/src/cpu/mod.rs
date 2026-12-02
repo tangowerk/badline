@@ -187,6 +187,44 @@ impl Cpu {
         *self == o
     }
 
+    /// [`Self::same_state`] ignoring V and the SO pin pipeline (idle loops that never
+    /// touch V while SO keeps setting it).
+    #[inline]
+    pub fn same_state_except_so(&self, other: &Cpu) -> bool {
+        let mut o = *other;
+        o.cycles = self.cycles;
+        o.p = (o.p & !V) | (self.p & V);
+        o.so = self.so;
+        o.so_d = self.so_d;
+        o.so_prev = self.so_prev;
+        *self == o
+    }
+
+    /// A cycle of a skipped idle-loop iteration: only the SO edge detector runs (the
+    /// loop's instructions are known not to touch V), see [`Self::tick`].
+    #[inline]
+    pub fn skip_cycle_so(&mut self) {
+        let so = self.so_d;
+        self.so_d = self.so;
+        if so != self.so_prev {
+            self.so_prev = so;
+            if so {
+                self.p |= V;
+            }
+        }
+        self.cycles += 1;
+    }
+
+    /// `n` × [`Self::skip_cycle_so`] with a constant SO input (settles after two).
+    #[inline]
+    pub fn skip_cycles_so(&mut self, n: u64) {
+        let k = n.min(2);
+        for _ in 0..k {
+            self.skip_cycle_so();
+        }
+        self.cycles += n - k;
+    }
+
     /// True if the CPU executed a JAM opcode and is halted until reset.
     pub fn is_jammed(&self) -> bool {
         self.jammed

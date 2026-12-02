@@ -87,6 +87,9 @@ pub struct DriveBus {
     /// counter was read (the loop's behaviour may depend on the time).
     logging: bool,
     impure: bool,
+    /// VIA2 was accessed since the snapshot (a loop with a spinning disk must not see
+    /// the disk controller).
+    via2_used: bool,
     log_len: u8,
     log: [(u16, u8); LOG_SIZE],
 }
@@ -113,6 +116,7 @@ impl DriveBus {
     fn log_start(&mut self) {
         self.logging = true;
         self.impure = false;
+        self.via2_used = false;
         self.log_len = 0;
     }
 
@@ -162,6 +166,7 @@ impl Bus for DriveBus {
                 }
                 0x1C00 => {
                     self.impure |= timer_reg(addr);
+                    self.via2_used = true;
                     self.via2.read(addr as u8)
                 }
                 _ => self.data,
@@ -186,7 +191,10 @@ impl Bus for DriveBus {
                 self.ram[a as usize] = value;
             }
             0x1800 => self.via1.write(addr as u8, value),
-            0x1C00 => self.via2.write(addr as u8, value),
+            0x1C00 => {
+                self.via2_used = true;
+                self.via2.write(addr as u8, value)
+            }
             _ => {}
         }
     }
@@ -203,6 +211,13 @@ impl Bus for DriveBus {
 /// over whole iterations up to the next VIA event (counters advance linearly) –
 /// bit-identical to ticking. Host changes to a drive must call
 /// [`Drive::invalidate_idle`].
+///
+/// With the disk spinning (backlog #139: the loader's waits for the C64 and for the
+/// job loop) the read logic keeps changing VIA2's inputs, CA1 and SO. An iteration
+/// that never touches VIA2, never reads or writes V and takes no interrupt, with the
+/// CA1 interrupt disabled and CA2 not in a handshake mode, is still a pure function of
+/// the rest of the state: the skip then runs only the mechanics and the SO → V
+/// pipeline cycle by cycle, everything else jumps.
 #[derive(Clone, Default)]
 struct IdleProbe {
     active: bool,
@@ -212,6 +227,12 @@ struct IdleProbe {
     via2: Via,
     data: u8,
     mech: (u8, u8, u8, u32, u16, u8, u8, u8, bool, bool),
+    /// The disk was spinning at the snapshot: the mechanics are not compared but run
+    /// on through a skip (see [`Drive::idle_skip`]).
+    spin: bool,
+    /// An instruction of the iteration read or wrote V (or an interrupt was taken):
+    /// no skip while the disk spins, as SO sets V at times the snapshot can't see.
+    v_used: bool,
     /// Drive cycle of the snapshot.
     since: u64,
     /// Verified iteration length at this instant (0 = none); consumed by `Iec::run`.
@@ -223,6 +244,30 @@ struct IdleProbe {
     good_pc: Option<u16>,
     /// PC of the previous instruction boundary.
     prev_pc: u16,
+}
+
+/// VIA2 port B inputs from the mechanics: PB7 SYNC, PB4 write protect (low = active).
+#[inline]
+fn disk_pb(m: &Mechanics) -> u8 {
+    let mut pb = 0xFF;
+    if m.sync {
+        pb &= !0x80;
+    }
+    if m.wps_low() {
+        pb &= !0x10;
+    }
+    pb
+}
+
+/// Instructions that read or write V, and interrupt sequences (op 0: BRK, IRQ, NMI,
+/// reset) – they push P.
+#[inline]
+fn touches_v(op: u8) -> bool {
+    // ADC/RRA/ARR ($6x/$7x) and SBC/ISC ($Ex/$Fx, incl. $EB) by column.
+    matches!(
+        op,
+        0x00 | 0x08 | 0x28 | 0x40 | 0x50 | 0x70 | 0xB8 | 0x24 | 0x2C
+    ) || matches!(op & 0xE3, 0x61 | 0x63 | 0xE1 | 0xE3)
 }
 
 /// Longest idle-loop iteration that is probed (drive cycles).
@@ -255,6 +300,7 @@ impl Drive {
                 data: 0xFF,
                 logging: false,
                 impure: false,
+                via2_used: false,
                 log_len: 0,
                 log: [(0, 0); LOG_SIZE],
             },
@@ -318,14 +364,7 @@ impl Drive {
         self.led_cycles += (pbo >> 3 & 1) as u64;
         let pa = self.mech.tick(pbo, via2.cb2_out(), via2.pa_out());
         via2.pa_in = pa;
-        let mut pb = 0xFF;
-        if self.mech.sync {
-            pb &= !0x80;
-        }
-        if self.mech.wps_low() {
-            pb &= !0x10;
-        }
-        via2.pb_in = pb;
+        via2.pb_in = disk_pb(&self.mech);
         let ready = self.mech.byte_ready;
         via2.set_ca1(!ready);
         self.cpu.so = ready && via2.ca2_out();
@@ -370,6 +409,9 @@ impl Drive {
         self.bus.via1.tick_lazy();
         self.bus.via2.tick_lazy();
         if self.cpu.at_instruction_boundary() {
+            if self.bus.logging {
+                self.idle.v_used |= touches_v(self.cpu.current_opcode());
+            }
             let pc = self.cpu.pc;
             let back = pc < self.idle.prev_pc;
             self.idle.prev_pc = pc;
@@ -389,18 +431,30 @@ impl Drive {
         if self.idle.active {
             if pc == self.idle.pc {
                 let i = &self.idle;
-                let same = self.bus.log_clean()
-                    && self.mech.frozen()
-                    && self.bus.data == i.data
-                    && self.mech.idle_key() == i.mech
-                    && self.cpu.same_state(&i.cpu)
-                    && self.bus.via1.same_except_counters(&i.via1)
-                    && self.bus.via2.same_except_counters(&i.via2);
+                let same = if i.spin {
+                    self.bus.log_clean()
+                        && !self.bus.via2_used
+                        && !i.v_used
+                        && self.mech.spinning()
+                        && self.bus.data == i.data
+                        && self.mech.head_key() == (i.mech.0, i.mech.1, i.mech.2)
+                        && self.cpu.same_state_except_so(&i.cpu)
+                        && self.bus.via1.same_except_counters(&i.via1)
+                        && self.bus.via2.same_except_disk(&i.via2)
+                } else {
+                    self.bus.log_clean()
+                        && self.mech.frozen()
+                        && self.bus.data == i.data
+                        && self.mech.idle_key() == i.mech
+                        && self.cpu.same_state(&i.cpu)
+                        && self.bus.via1.same_except_counters(&i.via1)
+                        && self.bus.via2.same_except_counters(&i.via2)
+                };
                 if same {
                     self.idle.period = now - self.idle.since;
                     self.idle.good_pc = Some(pc);
                     self.idle_snapshot(pc);
-                } else if self.idle.good_pc == Some(pc) && self.mech.frozen() {
+                } else if self.idle.good_pc == Some(pc) && self.mech.probe_ok() {
                     self.idle_snapshot(pc);
                 } else {
                     self.idle.active = false;
@@ -413,7 +467,7 @@ impl Drive {
                 return;
             }
         }
-        if self.idle.failed_pc != Some(pc) && self.mech.frozen() {
+        if self.idle.failed_pc != Some(pc) && self.mech.probe_ok() {
             self.idle.failed_pc = None;
             self.idle_snapshot(pc);
         }
@@ -427,7 +481,14 @@ impl Drive {
         i.via1 = self.bus.via1;
         i.via2 = self.bus.via2;
         i.data = self.bus.data;
-        i.mech = self.mech.idle_key();
+        i.spin = !self.mech.frozen();
+        i.mech = if i.spin {
+            let (h, p, t) = self.mech.head_key();
+            (h, p, t, 0, 0, 0, 0, 0, false, false)
+        } else {
+            self.mech.idle_key()
+        };
+        i.v_used = false;
         i.since = self.cpu.cycles;
         self.bus.log_start();
     }
@@ -447,9 +508,13 @@ impl Drive {
         if n == 0 {
             return 0;
         }
-        self.cpu.cycles += n;
-        if self.led() {
-            self.led_cycles += n;
+        if self.idle.spin {
+            self.skip_spinning(n);
+        } else {
+            self.cpu.cycles += n;
+            if self.led() {
+                self.led_cycles += n;
+            }
         }
         self.bus.via1.advance(n);
         self.bus.via2.advance(n);
@@ -457,6 +522,36 @@ impl Drive {
         self.idle.since += n;
         self.idle.cpu.cycles += n;
         n
+    }
+
+    /// `n` cycles of a verified idle loop with the disk spinning: only the mechanics,
+    /// VIA2's disk inputs (CA1 edges with their latch) and the SO → V pipeline move.
+    fn skip_spinning(&mut self, n: u64) {
+        let via2 = &mut self.bus.via2;
+        let (pb, read_mode, pa) = (via2.pb_out(), via2.cb2_out(), via2.pa_out());
+        if !self.mech.batch_ok(pb, read_mode) {
+            for _ in 0..n {
+                self.update_disk();
+                self.cpu.skip_cycle_so();
+            }
+            return;
+        }
+        self.led_cycles += (pb >> 3 & 1) as u64 * n;
+        let soe = via2.ca2_out();
+        let cpu = &mut self.cpu;
+        let mut done = 0;
+        self.mech.run_read(n, pb, read_mode, pa, |k, m| {
+            // Cycles before `k` saw the old SO level; cycle k's CPU tick the new one.
+            cpu.skip_cycles_so(k - done);
+            done = k;
+            via2.pa_in = m.byte();
+            via2.pb_in = disk_pb(m);
+            via2.set_ca1(!m.byte_ready);
+            cpu.so = m.byte_ready && soe;
+        });
+        cpu.skip_cycles_so(n - done);
+        via2.pa_in = self.mech.byte();
+        via2.pb_in = disk_pb(&self.mech);
     }
 
     /// Drive LED (VIA2 PB3).
@@ -487,6 +582,10 @@ pub struct Iec {
     lines: u8,
     /// Drive cycles jumped over by the idle fast-forward (statistics only).
     pub idle_skipped: u64,
+    /// Of those, cycles skipped with the disk spinning (statistics only).
+    pub idle_skipped_spin: u64,
+    /// Switch the idle fast-forward off (equivalence tests).
+    pub no_idle_skip: bool,
 }
 
 impl Iec {
@@ -578,9 +677,15 @@ impl Iec {
                 self.ticks += 1;
                 let lines = c64 | d.pulls(atn);
                 d.tick(lines);
+                if self.no_idle_skip {
+                    continue;
+                }
                 let n = d.idle_skip(target - self.ticks);
                 self.ticks += n;
                 self.idle_skipped += n;
+                if d.idle.spin {
+                    self.idle_skipped_spin += n;
+                }
             }
             return;
         }
@@ -629,6 +734,72 @@ impl Iec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Idle loop that never touches V while SO (enabled via CA2) keeps setting it from
+    /// a spinning disk with wobble and flux noise; a VIA1 timer IRQ clears V in the
+    /// stacked P every 1000 cycles. Skipping must match ticking cycle for cycle.
+    #[test]
+    fn spinning_skip_matches_ticking() {
+        use crate::cpu::Bus;
+        let mut d = Drive::new(DosRom::synthetic(0x04, 0x0300), 8);
+        let prog: &[(u16, &[u8])] = &[
+            (0x0300, &[0xEA, 0x4C, 0x00, 0x03]), // NOP; JMP $0300
+            // PLA; AND #$BF; PHA; LDA $1804; RTI
+            (0x0404, &[0x68, 0x29, 0xBF, 0x48, 0xAD, 0x04, 0x18, 0x40]),
+        ];
+        for &(at, code) in prog {
+            for (i, &b) in code.iter().enumerate() {
+                d.bus.write(at + i as u16, b);
+            }
+        }
+        // VIA2: motor on, zone 2, read mode, SOE high; VIA1: free-running T1 IRQ.
+        for (addr, v) in [
+            (0x1C02, 0x6F),
+            (0x1C00, 0x44),
+            (0x1C0C, 0xEE),
+            (0x1804, 0xE8),
+            (0x1805, 0x03),
+            (0x180B, 0x40),
+            (0x180E, 0xC0),
+        ] {
+            d.bus.write(addr, v);
+        }
+        d.cpu.set_pc(0x0300);
+        d.cpu.p &= !crate::cpu::flags::I;
+        let img = crate::media::d64::build("SPIN", b"SP", &[]).unwrap();
+        d.attach(Some(Disk::from_image(&img).unwrap()));
+        let run = |skip: bool| {
+            let mut iec = Iec {
+                no_idle_skip: !skip,
+                ..Iec::default()
+            };
+            iec.set_drive(8, Some(d.clone()), 0, 0);
+            let mut trace = Vec::new();
+            let mut v_set = 0;
+            for k in 1..=40_000u64 {
+                iec.catch_up(k * 37 * C64_CYCLE_UNITS, 0);
+                let d = iec.drives[0].as_ref().unwrap();
+                let c = &d.cpu;
+                v_set += (c.p & crate::cpu::flags::V != 0) as u32;
+                let regs = (0..16u8).map(|r| d.bus.via2.peek(r));
+                trace.extend(
+                    [c.a, c.x, c.y, c.s, c.p, d.mech.byte()]
+                        .into_iter()
+                        .chain(regs),
+                );
+                trace.extend(c.cycles.to_le_bytes());
+            }
+            (trace, v_set, iec.idle_skipped_spin)
+        };
+        let (ticked, v_set, _) = run(false);
+        let (skipped, _, spin) = run(true);
+        assert!(
+            v_set > 1000 && v_set < 39_900,
+            "V set at {v_set} of 40000 checkpoints"
+        );
+        assert!(spin > 500_000, "spinning skip hardly used: {spin}");
+        assert!(ticked == skipped, "spinning skip changed the result");
+    }
 
     #[test]
     fn clock_ratio_is_exact() {
