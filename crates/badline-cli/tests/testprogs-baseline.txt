@@ -30,6 +30,7 @@ SID/wb_testsuite/noise_writeback_check_E_to_C_old.prg+sid-old | vice-fails | exi
 SID/wb_testsuite/noise_writeback_check_F_to_C_old.prg+sid-old | vice-fails | exit code $FF
 SID/wf12nsr/wf12nsr-8580.prg+sid-new | vice-fails | exit code $FF
 SID/wf12nsr/wf12nsr.prg+sid-old | vice-fails | exit code $FF
+VICII/colorfetchbug/main.prg:screenshot+vicii-pal | fail | 7 pixels in the bad-line trigger cycle: we fetch $38FF (6569 real HW, vsp-tester), the reference is VICE-made (bug 1627)
 VICII/spritesplit/ss-hires-mc-exp.prg:screenshot+vicii-pal+vicii-old | vice-fails | 2090 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-hires-mc.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1001 pixels differ, first at (121, 16)
 VICII/spritesplit/ss-mc-hires-exp.prg:screenshot+vicii-pal+vicii-old | vice-fails | 1056 pixels differ, first at (121, 16)
@@ -41,5 +42,4 @@ VICII/videomode/videomode-v.prg:screenshot+vicii-pal+vicii-old | vice-fails | 49
 VICII/videomode/videomode-w.prg:screenshot+vicii-pal+vicii-old | vice-fails | 113 pixels differ, first at (76, 100)
 VICII/videomode/videomode-x.prg:screenshot+vicii-pal+vicii-old | vice-fails | 56 pixels differ, first at (77, 100)
 VICII/videomode/videomode-y.prg:screenshot+vicii-pal+vicii-old | vice-fails | 51 pixels differ, first at (76, 100)
-VICII/vsp-tester/vsp-tester.prg+vicii-pal | vice-fails | no exit code
 general/fuxxortest/test-fuxxored.prg | vice-fails | no exit code
