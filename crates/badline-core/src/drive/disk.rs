@@ -562,8 +562,9 @@ impl Mechanics {
 
     /// `n` drive cycles at once under constant VIA2 outputs `pb`/`read_mode`/`pa`, the
     /// same as `n` calls of [`Self::tick`] – only valid while [`Self::batch_ok`]. `ev`
-    /// gets the cycle index (0-based) of every cycle after which BYTE READY or SYNC
-    /// differ from the cycle before (idle-loop skips with a spinning disk, backlog #139).
+    /// gets the cycle index (0-based), BYTE READY, SYNC and the shift register byte at
+    /// the end of every cycle after which BYTE READY or SYNC differ from the cycle
+    /// before (idle-loop skips with a spinning disk, backlog #139).
     #[inline]
     pub fn run_read(
         &mut self,
@@ -571,12 +572,13 @@ impl Mechanics {
         pb: u8,
         read_mode: bool,
         pa: u8,
-        mut ev: impl FnMut(u64, &Self),
+        mut ev: impl FnMut(u64, bool, bool, u8),
     ) {
         debug_assert!(self.batch_ok(pb, read_mode));
         let motor = pb & 0x04 != 0;
         let period = 16 - ((pb >> 5) & 3);
-        for k in 0..n {
+        let mut k = 0;
+        while k < n {
             self.speed_target = if motor {
                 self.base.wrapping_add_signed(self.wobble)
             } else {
@@ -586,15 +588,113 @@ impl Mechanics {
                 self.ramp();
             }
             if self.speed == 0 {
+                if self.speed_target == 0 {
+                    return; // standing still for good
+                }
+                k += 1;
                 continue;
             }
             self.wperiod = period;
+            if self.speed == self.speed_target {
+                k = self.flux_run(k, n, period, read_mode, pa, &mut ev);
+                continue;
+            }
+            // Ramping: one cycle at a time.
             let (ready, sync) = (self.byte_ready, self.sync);
             self.cycle_flux(period, read_mode, pa);
             if self.byte_ready != ready || self.sync != sync {
-                ev(k, self);
+                ev(k, self.byte_ready, self.sync, self.shift as u8);
+            }
+            k += 1;
+        }
+    }
+
+    /// Cycles `k0..n` at constant speed in one event loop – [`Self::cycle_flux`] per
+    /// cycle without the cycle boundaries. An event (carry or reset) at tick `e` after
+    /// the start belongs to the cycle `(e − 1) / 16` when the step leading to it took
+    /// time, else to `e / 16` (a zero-length step never runs at the very end of a cycle
+    /// in the per-cycle loop). Stops at the end of a cycle that wrapped around the
+    /// index (wobble may change the target speed there); returns the next cycle.
+    #[inline]
+    fn flux_run(
+        &mut self,
+        k0: u64,
+        n: u64,
+        period: u8,
+        read_mode: bool,
+        pa: u8,
+        ev: &mut impl FnMut(u64, bool, bool, u8),
+    ) -> u64 {
+        let total = (n - k0) * TICKS_PER_CYCLE as u64;
+        let mut limit = total;
+        let mut t = 0u64;
+        // Cycle of the last event and BYTE READY/SYNC at its start.
+        let mut cur = 0u64;
+        let mut st = (self.byte_ready, self.sync);
+        macro_rules! event {
+            ($c:expr) => {
+                let c = $c;
+                if c != cur {
+                    if (self.byte_ready, self.sync) != st {
+                        ev(k0 + cur, self.byte_ready, self.sync, self.shift as u8);
+                    }
+                    cur = c;
+                    st = (self.byte_ready, self.sync);
+                }
+            };
+        }
+        while t < limit {
+            let edge = self.next_flux.min(self.noise_at).min(REV);
+            let to_edge = if self.speed == ONE {
+                edge - self.angle
+            } else {
+                self.ticks_to(edge)
+            };
+            let left = (limit - t).min(u32::MAX as u64) as u32;
+            let step = to_edge.min(self.ue7 as u32).min(left);
+            t += step as u64;
+            self.ue7 -= step as u8;
+            if self.speed == ONE {
+                self.angle += step;
+            } else {
+                let pos = ((self.angle as u64) << 32 | self.frac as u64) + step as u64 * self.speed;
+                self.angle = (pos >> 32) as u32;
+                self.frac = pos as u32;
+            }
+            let c = if step > 0 { (t - 1) / 16 } else { t / 16 };
+            if step == to_edge {
+                if self.angle >= REV {
+                    self.wrap();
+                    limit = limit.min((c + 1) * 16);
+                }
+                let real = self.next_flux <= self.angle;
+                if real {
+                    self.seek(self.next + 1);
+                }
+                if real || self.noise_at <= self.angle {
+                    if self.cfg.noise {
+                        self.noise_at = self.angle
+                            + NOISE_GAP
+                            + (rand(&mut self.rng) % NOISE_SPREAD as u64) as u32;
+                    }
+                    if read_mode {
+                        self.ue7 = period;
+                        event!(c);
+                        self.set_uf4(0, read_mode, pa);
+                        continue;
+                    }
+                }
+            }
+            if self.ue7 == 0 {
+                self.ue7 = period;
+                event!(c);
+                self.set_uf4((self.uf4 + 1) & 15, read_mode, pa);
             }
         }
+        if (self.byte_ready, self.sync) != st {
+            ev(k0 + cur, self.byte_ready, self.sync, self.shift as u8);
+        }
+        k0 + limit / 16
     }
 
     /// [`Self::tick`] reduces to [`Self::run_read`]'s loop: no disk change, the head at
@@ -755,6 +855,52 @@ mod tests {
         let mut d = Disk::blank();
         d.tracks[34] = FluxTrack::from_cells(&Track::from_bytes(w.data));
         d
+    }
+
+    /// `run_read` in chunks equals cycle-by-cycle ticking: events (cycle, BYTE READY,
+    /// SYNC, byte) and the final state – spin-up, wobble, flux noise, both zones.
+    #[test]
+    fn run_read_matches_ticks() {
+        for (pb, cfg) in [
+            (0x04 | 0x60, MechConfig::default()),
+            (0x04 | 0x20, MechConfig::ideal()),
+            (
+                0x04,
+                MechConfig {
+                    inertia: false,
+                    ..MechConfig::default()
+                },
+            ),
+        ] {
+            let mut a = Mechanics::new();
+            a.set_config(cfg);
+            a.attach(Some(disk_with(&[0x08, 0x12, 0x34, 0x56, 0x9A])));
+            let mut b = a.clone();
+            let mut want = Vec::new();
+            let total = 600_000u64;
+            for k in 0..total {
+                let (r, s) = (a.byte_ready, a.sync);
+                let v = a.tick(pb, true, 0);
+                if (a.byte_ready, a.sync) != (r, s) {
+                    want.push((k, a.byte_ready, a.sync, v));
+                }
+            }
+            let mut got = Vec::new();
+            let (mut k, mut rng) = (0u64, 12345u64);
+            while k < total {
+                let n = (rand(&mut rng) % 3000 + 1).min(total - k);
+                assert!(b.batch_ok(pb, true));
+                b.run_read(n, pb, true, 0, |i, r, s, v| got.push((k + i, r, s, v)));
+                k += n;
+            }
+            assert!(want.len() > 10_000, "{}", want.len());
+            assert_eq!(want, got);
+            assert_eq!(a.idle_key(), b.idle_key());
+            assert_eq!(
+                (a.frac, a.speed, a.wobble, a.rng, a.noise_at),
+                (b.frac, b.speed, b.wobble, b.rng, b.noise_at)
+            );
+        }
     }
 
     #[test]

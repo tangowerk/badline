@@ -538,17 +538,19 @@ impl Drive {
         }
         self.led_cycles += (pb >> 3 & 1) as u64 * n;
         let soe = via2.ca2_out();
+        let wps = disk_pb(&self.mech) | 0x80;
         let cpu = &mut self.cpu;
         let mut done = 0;
-        self.mech.run_read(n, pb, read_mode, pa, |k, m| {
-            // Cycles before `k` saw the old SO level; cycle k's CPU tick the new one.
-            cpu.skip_cycles_so(k - done);
-            done = k;
-            via2.pa_in = m.byte();
-            via2.pb_in = disk_pb(m);
-            via2.set_ca1(!m.byte_ready);
-            cpu.so = m.byte_ready && soe;
-        });
+        self.mech
+            .run_read(n, pb, read_mode, pa, |k, ready, sync, byte| {
+                // Cycles before `k` saw the old SO level; cycle k's CPU tick the new one.
+                cpu.skip_cycles_so(k - done);
+                done = k;
+                via2.pa_in = byte;
+                via2.pb_in = if sync { wps & 0x7F } else { wps };
+                via2.set_ca1(!ready);
+                cpu.so = ready && soe;
+            });
         cpu.skip_cycles_so(n - done);
         via2.pa_in = self.mech.byte();
         via2.pb_in = disk_pb(&self.mech);
