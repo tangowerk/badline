@@ -205,6 +205,11 @@ public documentation, datasheets, chip analysis and black-box comparison with
 real hardware and other emulators. Source code of GPL-licensed emulators
 (e.g. VICE, reSID) is not used or consulted. Please keep contributions the same.
 
+badline is developed with AI coding assistance under human direction: the code is
+written with an AI coding agent, while design decisions, measurements on real
+hardware and the acceptance of every change stay with the maintainer. The
+clean-room rules above apply to the agent just the same.
+
 ## License
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
