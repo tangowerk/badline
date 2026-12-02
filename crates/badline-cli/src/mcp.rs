@@ -225,6 +225,9 @@ impl State {
             }
         }
         let live = a.get("live").and_then(Value::as_bool).unwrap_or(false);
+        if live {
+            m.bus.vic.flush();
+        }
         let fb = if live {
             &m.bus.vic.fb[..]
         } else {
