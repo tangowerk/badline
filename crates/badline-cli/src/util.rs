@@ -124,6 +124,23 @@ pub fn save_disk(
     ))
 }
 
+/// Save the plugged cartridge's flash contents as a CRT image (EasyFlash, Retro
+/// Replay); marks the flash as saved.
+pub fn save_cart(m: &mut badline_core::c64::C64, path: &std::path::Path) -> Result<String, String> {
+    let c = m.bus.cart.as_deref_mut().ok_or("no cartridge plugged in")?;
+    let crt = c
+        .to_crt()
+        .ok_or_else(|| format!("{} cartridges have no flash to save", c.kind.name()))?;
+    let dirty = c.dirty();
+    std::fs::write(path, crt.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+    c.mark_saved();
+    Ok(format!(
+        "cartridge saved to {}{}\n",
+        path.display(),
+        if dirty { "" } else { " (unmodified)" }
+    ))
+}
+
 /// Storage for a virtual drive: a directory becomes a host directory, a file a disk
 /// image (D64, or G64/SCP decoded to sectors).
 pub fn vdrive_storage(

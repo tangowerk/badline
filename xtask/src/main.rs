@@ -21,7 +21,7 @@ const SST_COMMIT: &str = "2f6980a2d95757486c7bee24355c360e40e2a224";
 const DORMANN_COMMIT: &str = "7954e2dbb49c469ea286070bf46cdd71aeb29e4b";
 const DORMANN_SHA256: &str = "fa12bfc761e6f9057e4cc01a665a7b800ff01ae91f598af1e39a1201d01953fd";
 /// VICE testprogs (incl. Lorenz 2.15) at a pinned SVN revision (`!svn/bc/<rev>` URLs
-/// are immutable). Only the C64 test list's in-scope entries are fetched.
+/// are immutable). Only the C64 test list's in-scope entries are fetched (incl. cartridge images).
 const TESTPROGS_URL: &str = "https://svn.code.sf.net/p/vice-emu/code/!svn/bc/46460/testprogs";
 /// Top-level testprogs directories the badline runner covers (SPEC "Decisions (M5)").
 const TESTPROGS_SCOPE: &[&str] = &[
@@ -34,6 +34,7 @@ const TESTPROGS_SCOPE: &[&str] = &[
     "SID/",
     "drive/",
     "vdrive/",
+    "testbench/selftest",
 ];
 /// Files of the interactive `drive/` entries, scripted in
 /// `badline-core/tests/drive_interactive.rs` (the test list names `write.d64`, the
@@ -182,35 +183,44 @@ fn fetch_testprogs(dir: &Path) -> Result<(), String> {
         let (Some(path), Some(name), Some(kind)) = (f.first(), f.get(1), f.get(2)) else {
             continue;
         };
-        let Some(rel) = path.strip_prefix("../") else {
+        // `./selftest/` is relative to `testbench/`, everything else to `../`.
+        let rel = if let Some(r) = path.strip_prefix("./") {
+            format!("testbench/{r}")
+        } else if let Some(r) = path.strip_prefix("../") {
+            r.to_string()
+        } else {
             continue;
         };
         let rel = rel.trim_end_matches('/');
-        // Disk images (D64/G64/P64); cartridges are out of scope.
-        const DISKS: [&str; 3] = ["mountd64:", "mountg64:", "mountp64:"];
+        // Disk images (D64/G64/P64) and cartridges (CRT).
+        const MOUNTS: [&str; 4] = ["mountd64:", "mountg64:", "mountp64:", "mountcrt:"];
         let images: Vec<&str> = f
             .iter()
-            .filter_map(|o| DISKS.iter().find_map(|p| o.strip_prefix(p)))
+            .filter_map(|o| MOUNTS.iter().find_map(|p| o.strip_prefix(p)))
             .collect();
         let other_mount = f
             .iter()
-            .any(|o| o.starts_with("mount") && !DISKS.iter().any(|p| o.starts_with(p)));
-        if name.is_empty()
-            || !TESTPROGS_SCOPE.iter().any(|s| rel.starts_with(s))
-            || rel.starts_with("C64/carts")
+            .any(|o| o.starts_with("mount") && !MOUNTS.iter().any(|p| o.starts_with(p)));
+        if !TESTPROGS_SCOPE.iter().any(|s| rel.starts_with(s))
             || other_mount
+            || (name.is_empty() && images.is_empty())
         {
             continue;
         }
         let job = |p: String| (format!("{TESTPROGS_URL}/{p}"), dir.join(&p));
-        for img in images {
+        for img in &images {
             prgs.push(job(format!("{rel}/{img}")));
         }
+        // Entries without a program boot from their cartridge; the reference
+        // screenshot is named after the image then.
+        let shot = if name.is_empty() { images[0] } else { name };
         match *kind {
-            "exitcode" => prgs.push(job(format!("{rel}/{name}"))),
+            "exitcode" if !name.is_empty() => prgs.push(job(format!("{rel}/{name}"))),
             "screenshot" => {
-                prgs.push(job(format!("{rel}/{name}")));
-                refs.push(job(format!("{rel}/references/{name}.png")));
+                if !name.is_empty() {
+                    prgs.push(job(format!("{rel}/{name}")));
+                }
+                refs.push(job(format!("{rel}/references/{shot}.png")));
             }
             _ => {}
         }

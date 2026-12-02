@@ -4,7 +4,8 @@
 //! Mapper behaviour per hardware type from public cartridge documentation (CRT
 //! format notes, Codebase64); timing details marked (verify) are not pinned by tests.
 
-use crate::media::crt::{ChipKind, Crt};
+use super::flash::{Flash, FlashType};
+use crate::media::crt::{Chip, ChipKind, Crt};
 
 /// Hardware types (CRT header numbering).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +29,12 @@ pub enum CartKind {
     Dinamic,
     /// Type 19: Magic Desk / Domark / HES Australia – $DE00 bits 0-6 bank, bit 7 off.
     MagicDesk,
+    /// Type 32: EasyFlash – 2 × Am29F040 (ROML/ROMH, 64 banks of 8K), bank register
+    /// $DE00, control $DE02, 256 bytes RAM at $DF00.
+    EasyFlash,
+    /// Type 36: Retro Replay (subtype 1: Nordic Replay) – 64K ROM in an Am29F010,
+    /// 32K RAM, $DE00/$DE01 registers, I/O2 (or I/O1) window. No freeze button.
+    RetroReplay,
 }
 
 impl CartKind {
@@ -42,6 +49,8 @@ impl CartKind {
             15 => CartKind::C64gs,
             17 => CartKind::Dinamic,
             19 => CartKind::MagicDesk,
+            32 => CartKind::EasyFlash,
+            36 => CartKind::RetroReplay,
             _ => return None,
         })
     }
@@ -57,6 +66,8 @@ impl CartKind {
             CartKind::C64gs => "C64 Game System",
             CartKind::Dinamic => "Dinamic",
             CartKind::MagicDesk => "Magic Desk",
+            CartKind::EasyFlash => "EasyFlash",
+            CartKind::RetroReplay => "Retro Replay",
         }
     }
 }
@@ -84,6 +95,98 @@ pub struct Cartridge {
     locked: bool,
     /// Epyx FastLoad: cycle at which EXROM goes high again.
     pub due: u64,
+    /// Writable boards (flash/RAM); `Rom` for the plain ROM mappers above.
+    board: Board,
+    /// CRT header fields kept for write-back.
+    crt_version: u16,
+    crt_subtype: u8,
+    crt_lines: (bool, bool),
+}
+
+#[derive(Clone)]
+enum Board {
+    Rom,
+    EasyFlash(Box<EasyFlash>),
+    RetroReplay(Box<RetroReplay>),
+}
+
+/// EasyFlash state (EasyFlash programmer's documentation, skoe).
+#[derive(Clone)]
+struct EasyFlash {
+    /// ROML and ROMH chips.
+    lo: Flash,
+    hi: Flash,
+    ram: [u8; 256],
+    /// $DE02: bit 7 LED, bit 2 mode (1 = GAME from bit 0, 0 = from the boot jumper),
+    /// bit 1 EXROM (1 = low), bit 0 GAME (1 = low).
+    control: u8,
+}
+
+/// Retro Replay state (icomp wiki "Retro Replay" register description).
+#[derive(Clone)]
+struct RetroReplay {
+    rom: Flash,
+    ram: Box<[u8; 0x8000]>,
+    /// Last $DE00 value (bank bits 3/4/7, RAM bit 5).
+    ctrl: u8,
+    /// $DE01 bits: 0 clockport, 1 AllowBank, 2 NoFreeze, 6 REU compatible.
+    ext: u8,
+    /// Bits 1, 2 and 6 of $DE01 are write-once (outside flash mode).
+    ext_locked: bool,
+    /// $DE00 bit 2: cartridge off until reset.
+    disabled: bool,
+    /// Nordic Replay (CRT subtype 1): $DE00 = RAM + "cart off" lines maps ROM at
+    /// $8000 and RAM bank 0 at $A000 in 16K mode (Nordic Power compatibility).
+    nordic: bool,
+}
+
+impl RetroReplay {
+    fn bank(&self) -> usize {
+        ((self.ctrl >> 3) & 3) as usize | ((self.ctrl >> 5) & 4) as usize
+    }
+    fn ram_on(&self) -> bool {
+        self.ctrl & 0x20 != 0
+    }
+    /// Nordic Power 16K mode (ROM at ROML, RAM bank 0 at ROMH).
+    fn nordic_16k(&self) -> bool {
+        self.nordic && self.ctrl & 0x23 == 0x22
+    }
+    fn ram_l(&self) -> usize {
+        ((self.ctrl >> 3) & 3) as usize * 0x2000
+    }
+    /// RAM bank in the I/O window: bank 0 unless AllowBank.
+    fn ram_io(&self) -> usize {
+        if self.ext & 2 != 0 { self.ram_l() } else { 0 }
+    }
+    fn rom_off(&self, addr: u16) -> u32 {
+        (self.bank() * 0x2000) as u32 | (addr & 0x1FFF) as u32
+    }
+    /// Lines for the current $DE00 value.
+    fn lines(&self) -> (bool, bool) {
+        if self.disabled {
+            (true, true)
+        } else if self.nordic_16k() {
+            (false, false)
+        } else {
+            (self.ctrl & 1 == 0, self.ctrl & 2 != 0)
+        }
+    }
+    /// Offset inside the 8K bank the I/O window shows, if `addr` is in it.
+    fn io_window(&self, addr: u16) -> Option<u16> {
+        if self.disabled {
+            return None;
+        }
+        let reu = self.ext & 0x40 != 0;
+        match addr {
+            0xDF00..=0xDFFF if !reu => Some(0x1F00 | (addr & 0xFF)),
+            0xDE02..=0xDEFF if reu => Some(0x1E00 | (addr & 0xFF)),
+            _ => None,
+        }
+    }
+    fn status(&self) -> u8 {
+        // Bit 0 flash jumper, bit 2 freeze button: both off.
+        (self.ctrl & 0x98) | (self.ext & 0x42)
+    }
 }
 
 fn put(v: &mut Vec<Option<Bank>>, bank: usize, data: &[u8]) {
@@ -159,7 +262,44 @@ impl Cartridge {
                 game = true;
             }
             CartKind::Normal => {}
+            // EasyFlash: reset = boot jumper (GAME low) with EXROM high – Ultimax.
+            CartKind::EasyFlash => {
+                game = false;
+                exrom = true;
+            }
+            // Retro Replay: $DE00 = 0 after reset – 8K mode.
+            CartKind::RetroReplay => {
+                game = true;
+                exrom = false;
+            }
         }
+        let image = |v: &mut Vec<Option<Bank>>, banks: usize| {
+            let mut d = vec![0xFF; banks * 0x2000];
+            for (i, b) in v.drain(..).enumerate().take(banks) {
+                if let Some(b) = b {
+                    d[i * 0x2000..(i + 1) * 0x2000].copy_from_slice(&b[..]);
+                }
+            }
+            d
+        };
+        let board = match kind {
+            CartKind::EasyFlash => Board::EasyFlash(Box::new(EasyFlash {
+                lo: Flash::new(FlashType::Am29F040, &image(&mut roml, 64)),
+                hi: Flash::new(FlashType::Am29F040, &image(&mut romh, 64)),
+                ram: [0; 256],
+                control: 0,
+            })),
+            CartKind::RetroReplay => Board::RetroReplay(Box::new(RetroReplay {
+                rom: Flash::new(FlashType::Am29F010, &image(&mut roml, 16)),
+                ram: Box::new([0; 0x8000]),
+                ctrl: 0,
+                ext: 0,
+                ext_locked: false,
+                disabled: false,
+                nordic: crt.hw_subtype == 1,
+            })),
+            _ => Board::Rom,
+        };
         let mut c = Cartridge {
             kind,
             name: crt.name.clone(),
@@ -172,6 +312,10 @@ impl Cartridge {
             bank: 0,
             locked: false,
             due: u64::MAX,
+            board,
+            crt_version: crt.version,
+            crt_subtype: crt.hw_subtype,
+            crt_lines: (crt.exrom, crt.game),
         };
         c.reset(0);
         Ok(c)
@@ -184,6 +328,16 @@ impl Cartridge {
         self.bank = 0;
         self.locked = false;
         self.due = u64::MAX;
+        match &mut self.board {
+            Board::EasyFlash(ef) => ef.control = 0,
+            Board::RetroReplay(rr) => {
+                rr.ctrl = 0;
+                rr.ext = 0;
+                rr.ext_locked = false;
+                rr.disabled = false;
+            }
+            Board::Rom => {}
+        }
         if self.kind == CartKind::EpyxFastload {
             // Visible after reset so the KERNAL finds its CBM80 signature; the
             // signature check reads ROML and keeps it charged (verify).
@@ -191,8 +345,92 @@ impl Cartridge {
         }
     }
 
+    /// Plugged in / powered on: flash chips back in read mode, then reset.
+    pub fn power_on(&mut self, now: u64) {
+        match &mut self.board {
+            Board::EasyFlash(ef) => {
+                ef.lo.power_on();
+                ef.hi.power_on();
+            }
+            Board::RetroReplay(rr) => rr.rom.power_on(),
+            Board::Rom => {}
+        }
+        self.reset(now);
+    }
+
+    /// Flash contents changed since loading (or the last [`Cartridge::mark_saved`]).
+    pub fn dirty(&self) -> bool {
+        match &self.board {
+            Board::EasyFlash(ef) => ef.lo.dirty || ef.hi.dirty,
+            Board::RetroReplay(rr) => rr.rom.dirty,
+            Board::Rom => false,
+        }
+    }
+
+    pub fn mark_saved(&mut self) {
+        match &mut self.board {
+            Board::EasyFlash(ef) => {
+                ef.lo.dirty = false;
+                ef.hi.dirty = false;
+            }
+            Board::RetroReplay(rr) => rr.rom.dirty = false,
+            Board::Rom => {}
+        }
+    }
+
+    /// Whether the cartridge has writable flash (write-back makes sense).
+    pub fn has_flash(&self) -> bool {
+        !matches!(self.board, Board::Rom)
+    }
+
+    /// The cartridge as a CRT image with the current flash contents (`None` for ROM
+    /// cartridges). Erased banks are left out.
+    pub fn to_crt(&self) -> Option<Crt> {
+        let mut chips = Vec::new();
+        let mut push = |data: &[u8], bank: usize, load: u16| {
+            if data.iter().any(|&b| b != 0xFF) {
+                chips.push(Chip {
+                    kind: ChipKind::Flash,
+                    bank: bank as u16,
+                    load,
+                    data: data.to_vec(),
+                });
+            }
+        };
+        let hw_type = match &self.board {
+            Board::EasyFlash(ef) => {
+                for b in 0..64 {
+                    let r = b * 0x2000..(b + 1) * 0x2000;
+                    push(&ef.lo.data[r.clone()], b, 0x8000);
+                    push(&ef.hi.data[r], b, 0xA000);
+                }
+                32
+            }
+            Board::RetroReplay(rr) => {
+                for b in 0..8 {
+                    push(&rr.rom.data[b * 0x2000..(b + 1) * 0x2000], b, 0x8000);
+                }
+                36
+            }
+            Board::Rom => return None,
+        };
+        Some(Crt {
+            version: self.crt_version,
+            hw_type,
+            hw_subtype: self.crt_subtype,
+            exrom: self.crt_lines.0,
+            game: self.crt_lines.1,
+            name: self.name.clone(),
+            chips,
+        })
+    }
+
     pub fn banks(&self) -> usize {
-        self.roml.len().max(self.romh.len()).max(1)
+        match &self.board {
+            Board::EasyFlash(_) => 64,
+            Board::RetroReplay(_) => 8,
+            Board::Rom => self.roml.len().max(self.romh.len()).max(1),
+        }
     }
 
     fn sel(&self, v: &[Option<Bank>], addr: u16) -> Option<u8> {
@@ -201,19 +439,36 @@ impl Cartridge {
             .map(|b| b[(addr & 0x1FFF) as usize])
     }
 
+    fn ef_off(&self, addr: u16) -> u32 {
+        (self.bank as u32) << 13 | (addr & 0x1FFF) as u32
+    }
+
     /// Side-effect-free ROML read ($8000-$9FFF); `None` = nothing drives the bus.
-    pub fn peek_roml(&self, addr: u16) -> Option<u8> {
-        self.sel(&self.roml, addr)
+    pub fn peek_roml(&self, addr: u16, now: u64) -> Option<u8> {
+        match &self.board {
+            Board::Rom => self.sel(&self.roml, addr),
+            Board::EasyFlash(ef) => Some(ef.lo.peek(self.ef_off(addr), now)),
+            Board::RetroReplay(rr) if rr.ram_on() && !rr.nordic_16k() => {
+                Some(rr.ram[rr.ram_l() | (addr & 0x1FFF) as usize])
+            }
+            Board::RetroReplay(rr) => Some(rr.rom.peek(rr.rom_off(addr), now)),
+        }
     }
 
     /// Side-effect-free ROMH read ($A000-$BFFF or $E000-$FFFF in Ultimax mode).
-    pub fn peek_romh(&self, addr: u16) -> Option<u8> {
-        match self.kind {
-            // Ocean boards without a separate ROMH chip mirror the ROML bank (verify).
-            CartKind::Ocean => self
-                .sel(&self.romh, addr)
-                .or_else(|| self.sel(&self.roml, addr)),
-            _ => self.sel(&self.romh, addr),
+    pub fn peek_romh(&self, addr: u16, now: u64) -> Option<u8> {
+        match &self.board {
+            Board::EasyFlash(ef) => Some(ef.hi.peek(self.ef_off(addr), now)),
+            Board::RetroReplay(rr) if rr.nordic_16k() => Some(rr.ram[(addr & 0x1FFF) as usize]),
+            // One 8K bank shows at ROML and ROMH.
+            Board::RetroReplay(rr) => Some(rr.rom.peek(rr.rom_off(addr), now)),
+            Board::Rom => match self.kind {
+                // Ocean boards without a separate ROMH chip mirror the ROML bank (verify).
+                CartKind::Ocean => self
+                    .sel(&self.romh, addr)
+                    .or_else(|| self.sel(&self.roml, addr)),
+                _ => self.sel(&self.romh, addr),
+            },
         }
     }
 
@@ -221,18 +476,52 @@ impl Cartridge {
         if self.kind == CartKind::EpyxFastload {
             self.due = now + EPYX_HOLD_CYCLES;
         }
-        self.peek_roml(addr)
+        let off = self.ef_off(addr);
+        match &mut self.board {
+            Board::EasyFlash(ef) => Some(ef.lo.read(off, now)),
+            Board::RetroReplay(rr) if !(rr.ram_on() && !rr.nordic_16k()) => {
+                let o = rr.rom_off(addr);
+                Some(rr.rom.read(o, now))
+            }
+            _ => self.peek_roml(addr, now),
+        }
+    }
+
+    pub fn read_romh(&mut self, addr: u16, now: u64) -> Option<u8> {
+        let off = self.ef_off(addr);
+        match &mut self.board {
+            Board::EasyFlash(ef) => Some(ef.hi.read(off, now)),
+            Board::RetroReplay(rr) if !rr.nordic_16k() => {
+                let o = rr.rom_off(addr);
+                Some(rr.rom.read(o, now))
+            }
+            _ => self.peek_romh(addr, now),
+        }
     }
 
     /// Side-effect-free I/O1/I/O2 read ($DE00-$DFFF).
-    pub fn peek_io(&self, addr: u16) -> Option<u8> {
-        match self.kind {
-            CartKind::EpyxFastload if addr >= 0xDF00 => self
-                .roml
-                .first()?
-                .as_ref()
-                .map(|b| b[0x1F00 | (addr & 0xFF) as usize]),
-            _ => None,
+    pub fn peek_io(&self, addr: u16, now: u64) -> Option<u8> {
+        match &self.board {
+            Board::EasyFlash(ef) if addr >= 0xDF00 => Some(ef.ram[(addr & 0xFF) as usize]),
+            Board::EasyFlash(_) => None,
+            Board::RetroReplay(rr) if rr.disabled => None,
+            Board::RetroReplay(rr) if addr <= 0xDE01 => Some(rr.status()),
+            Board::RetroReplay(rr) => {
+                let o = rr.io_window(addr)?;
+                Some(if rr.ram_on() {
+                    rr.ram[rr.ram_io() | o as usize]
+                } else {
+                    rr.rom.peek(rr.rom_off(o), now)
+                })
+            }
+            Board::Rom => match self.kind {
+                CartKind::EpyxFastload if addr >= 0xDF00 => self
+                    .roml
+                    .first()?
+                    .as_ref()
+                    .map(|b| b[0x1F00 | (addr & 0xFF) as usize]),
+                _ => None,
+            },
         }
     }
 
@@ -246,12 +535,58 @@ impl Cartridge {
             CartKind::Dinamic if addr < 0xDF00 => self.bank = (addr & 0xFF) as usize % self.banks(),
             _ => {}
         }
-        self.peek_io(addr)
+        self.peek_io(addr, now)
     }
 
     pub fn write_io(&mut self, addr: u16, value: u8) {
         let io1 = addr < 0xDF00;
         let n = self.banks();
+        match &mut self.board {
+            Board::EasyFlash(ef) => {
+                match addr {
+                    0xDF00..=0xDFFF => ef.ram[(addr & 0xFF) as usize] = value,
+                    // Registers decoded at $DE00 and $DE02 only (verify mirrors).
+                    0xDE00 => self.bank = (value & 0x3F) as usize,
+                    0xDE02 => {
+                        ef.control = value & 0x87;
+                        // Mode 0: GAME follows the boot jumper (low).
+                        self.game = value & 4 != 0 && value & 1 == 0;
+                        self.exrom = value & 2 == 0;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            Board::RetroReplay(rr) => {
+                if rr.disabled {
+                    return;
+                }
+                match addr {
+                    0xDE00 => {
+                        rr.ctrl = value;
+                        rr.disabled = value & 4 != 0;
+                    }
+                    0xDE01 => {
+                        // Bank bits mirror into $DE00; bits 1/2/6 only once.
+                        rr.ctrl = (rr.ctrl & !0x98) | (value & 0x98);
+                        let keep = if rr.ext_locked { 0x46 } else { 0 };
+                        rr.ext = (rr.ext & keep) | (value & 0x47 & !keep);
+                        rr.ext_locked = true;
+                    }
+                    _ => {
+                        if let Some(o) = rr.io_window(addr)
+                            && rr.ram_on()
+                        {
+                            rr.ram[rr.ram_io() | o as usize] = value;
+                        }
+                    }
+                }
+                (self.game, self.exrom) = rr.lines();
+                self.bank = rr.bank();
+                return;
+            }
+            Board::Rom => {}
+        }
         match self.kind {
             CartKind::Ocean if io1 => self.bank = (value & 0x3F) as usize % n,
             CartKind::MagicDesk if io1 => {
@@ -279,9 +614,40 @@ impl Cartridge {
         }
     }
 
-    /// Writes to ROML/ROMH (only routed to the cartridge in Ultimax mode): ROM ignores
-    /// them.
-    pub fn write_rom(&mut self, _addr: u16, _value: u8) {}
+    /// Write with ROML selected ($8000-$9FFF): `ultimax` = the PLA routes the write
+    /// to the cartridge only, otherwise (8K/16K mode) the C64 RAM below gets it too.
+    /// Returns whether the C64 RAM is written. ROM ignores the write.
+    pub fn write_roml(&mut self, addr: u16, value: u8, now: u64, ultimax: bool) -> bool {
+        let off = self.ef_off(addr);
+        match &mut self.board {
+            // Flash only sees writes in Ultimax mode (EAPI switches to it to program).
+            Board::EasyFlash(ef) if ultimax => ef.lo.write(off, value, now),
+            // The Retro Replay's RAM takes ROML writes only in Ultimax mode; the Nordic
+            // Replay also in 8K/16K mode (aracidtest arramtest2, VICE C64/carts).
+            Board::RetroReplay(rr) if rr.ram_on() && !rr.nordic_16k() && (ultimax || rr.nordic) => {
+                rr.ram[rr.ram_l() | (addr & 0x1FFF) as usize] = value;
+            }
+            _ => {}
+        }
+        !ultimax
+    }
+
+    /// Write with ROMH selected ($A000-$BFFF in 16K mode, $E000-$FFFF in Ultimax);
+    /// returns whether the C64 RAM is written as well.
+    pub fn write_romh(&mut self, addr: u16, value: u8, now: u64, ultimax: bool) -> bool {
+        let off = self.ef_off(addr);
+        match &mut self.board {
+            Board::EasyFlash(ef) if ultimax => ef.hi.write(off, value, now),
+            // Nordic Power mode: $A000 writes reach the cartridge RAM only (real Nordic
+            // Power and Nordic Replay, VICE `nordicpower` readme).
+            Board::RetroReplay(rr) if rr.nordic_16k() => {
+                rr.ram[(addr & 0x1FFF) as usize] = value;
+                return false;
+            }
+            _ => {}
+        }
+        !ultimax
+    }
 
     /// Time-driven line changes (Epyx capacitor) up to `now`; the bus applies them
     /// lazily (see `C64Bus::settle_cart`).
@@ -294,18 +660,33 @@ impl Cartridge {
         }
     }
 
+    /// The Retro Replay asserts GAME in φ2 only: in its Ultimax mode the VIC's φ1
+    /// fetches see the normal map, its φ2 fetches Ultimax with no ROM driving ROMH
+    /// (`C64/carts/ultimax` readme and real-HW reference, `ultimax-vic-rr`).
+    pub fn game_phi2_only(&self) -> bool {
+        matches!(self.board, Board::RetroReplay(_))
+    }
+
     /// Upper 4K of the current ROMH bank: what the VIC sees at $3000-$3FFF of every
-    /// bank in Ultimax mode.
+    /// bank in Ultimax mode (flash status reads are not modelled for the VIC).
     pub fn vic_romh(&self) -> Option<&[u8; 0x1000]> {
-        let b = self.romh.get(self.bank)?.as_ref()?;
-        b[0x1000..].try_into().ok()
+        let slice = match &self.board {
+            Board::EasyFlash(ef) => {
+                let o = self.bank * 0x2000 + 0x1000;
+                &ef.hi.data[o..o + 0x1000]
+            }
+            // The Retro Replay drives ROMH for CPU cycles only: in Ultimax mode the VIC
+            // sees nothing there (`C64/carts/ultimax` readme, real-HW reference).
+            Board::RetroReplay(_) => return None,
+            Board::Rom => &self.romh.get(self.bank)?.as_ref()?[0x1000..],
+        };
+        slice.try_into().ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::crt::Chip;
 
     fn crt(hw: u16, exrom: bool, game: bool, chips: Vec<(u16, u16, usize)>) -> Crt {
         Crt {
@@ -333,9 +714,9 @@ mod tests {
     fn normal_16k_splits_chip() {
         let c = Cartridge::from_crt(&crt(0, false, false, vec![(0, 0x8000, 0x4000)])).unwrap();
         assert_eq!((c.game, c.exrom), (false, false));
-        assert_eq!(c.peek_roml(0x8000), Some(0));
-        assert_eq!(c.peek_romh(0xA000), Some(2));
-        assert_eq!(c.peek_romh(0xBFFF), Some(3));
+        assert_eq!(c.peek_roml(0x8000, 0), Some(0));
+        assert_eq!(c.peek_romh(0xA000, 0), Some(2));
+        assert_eq!(c.peek_romh(0xBFFF, 0), Some(3));
     }
 
     #[test]
@@ -343,7 +724,7 @@ mod tests {
         let chips = (0..8).map(|b| (b, 0x8000, 0x2000)).collect();
         let mut c = Cartridge::from_crt(&crt(5, false, true, chips)).unwrap();
         c.write_io(0xDE00, 5);
-        assert_eq!(c.peek_roml(0x8000), Some(5 * 16));
+        assert_eq!(c.peek_roml(0x8000, 0), Some(5 * 16));
         c.write_io(0xDE00, 0x40 | 3);
         assert_eq!(c.bank, 3);
     }
@@ -413,7 +794,7 @@ mod tests {
         f.write_io(0xDE00, 0x08 | 1);
         assert_eq!(f.bank, 9);
         // The image stores the register value ($09) as bank number.
-        assert_eq!(f.peek_roml(0x8000), Some(0x90));
+        assert_eq!(f.peek_roml(0x8000, 0), Some(0x90));
         f.write_io(0xDE00, 0x86);
         assert!(f.exrom);
     }
@@ -427,6 +808,6 @@ mod tests {
 
     #[test]
     fn unknown_type_is_an_error() {
-        assert!(Cartridge::from_crt(&crt(36, false, true, vec![(0, 0x8000, 0x2000)])).is_err());
+        assert!(Cartridge::from_crt(&crt(1, false, true, vec![(0, 0x8000, 0x2000)])).is_err());
     }
 }

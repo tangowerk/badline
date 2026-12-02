@@ -115,6 +115,10 @@ pub struct Status {
     pub joy: [u8; 2],
     /// Plugged cartridge: (name, hardware type).
     pub cart: Option<(String, String)>,
+    /// The cartridge's flash differs from its file (EasyFlash, Retro Replay).
+    pub cart_modified: bool,
+    /// File the cartridge came from (write-back target).
+    pub cart_path: Option<PathBuf>,
     /// Last opened T64 archive and its entry names (pick another entry from it).
     pub t64: Option<(PathBuf, Vec<String>)>,
 }
@@ -168,6 +172,10 @@ pub enum Cmd {
     Eject(u8),
     /// Pull the cartridge out (power cycle without it).
     EjectCart,
+    /// Write the cartridge's flash back to its CRT file.
+    SaveCart,
+    /// Forget the cartridge's flash changes (no prompt any more).
+    DiscardCart,
     /// Autostart entry `n` of a T64 archive.
     OpenT64(PathBuf, usize),
     /// Write the drive's disk back to its file (D64 only if clean, else G64 beside it).
@@ -240,6 +248,8 @@ pub struct Emu {
     joy: [u8; 2],
     /// File behind each drive's medium (image or host folder).
     media: [Option<PathBuf>; 2],
+    /// CRT file of the plugged cartridge.
+    cart_path: Option<PathBuf>,
     /// LED-on drive cycles and drive cycles at the last status snapshot.
     led_mark: [(u64, u64); 2],
     listings: [Option<Listing>; 2],
@@ -281,6 +291,7 @@ impl Emu {
             keys: ([0; 8], false),
             joy: [0; 2],
             media: [None, None],
+            cart_path: None,
             led_mark: [(0, 0); 2],
             listings: [None, None],
             status_t: Instant::now(),
@@ -438,6 +449,8 @@ impl Emu {
                 .cart
                 .as_ref()
                 .map(|c| (c.name.clone(), c.kind.name().to_string())),
+            cart_modified: self.c64.bus.cart.as_ref().is_some_and(|c| c.dirty()),
+            cart_path: self.cart_path.clone(),
             t64: self.t64.clone(),
             ..Status::default()
         };
@@ -519,7 +532,20 @@ impl Emu {
                 self.eject(dev);
                 Ok(())
             }
+            Cmd::SaveCart => self
+                .cart_path
+                .clone()
+                .ok_or_else(|| "cartridge has no file".to_string())
+                .and_then(|path| util::save_cart(&mut self.c64, &path))
+                .map(|out| self.shared.notice(out.trim_end().to_string())),
+            Cmd::DiscardCart => {
+                if let Some(c) = self.c64.bus.cart.as_deref_mut() {
+                    c.mark_saved();
+                }
+                Ok(())
+            }
             Cmd::EjectCart => {
+                self.cart_path = None;
                 self.c64.bus.set_cartridge(None);
                 self.autostart = None;
                 self.power_cycle();
@@ -916,6 +942,7 @@ impl Emu {
                 let crt = badline_core::media::crt::Crt::parse(&data)?;
                 let cart = badline_core::c64::cart::Cartridge::from_crt(&crt)?;
                 self.c64.bus.set_cartridge(Some(cart));
+                self.cart_path = Some(path.to_path_buf());
                 self.shared.message.lock().unwrap().take();
                 self.autostart = None;
                 self.power_cycle();

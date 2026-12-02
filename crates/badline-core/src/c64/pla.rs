@@ -20,6 +20,11 @@ pub enum Target {
     RomH,
     /// Nothing drives the bus (Ultimax gaps): reads see open bus, writes vanish.
     Open,
+    /// Writes only: RAM, with the cartridge's ROML (or ROMH) selected as well – the
+    /// PLA's ROML/ROMH terms have no R/W input in 8K/16K mode, so a cartridge with RAM
+    /// or flash sees the write (aracidtest, VICE `C64/carts` readme "writeram").
+    RamRomL,
+    RamRomH,
 }
 
 /// Input lines of the PLA relevant for CPU accesses (`true` = high).
@@ -98,6 +103,8 @@ pub fn decode(l: Lines) -> Map {
     if !l.exrom && lo && hi {
         read[0x8] = RomL;
         read[0x9] = RomL;
+        write[0x8] = RamRomL;
+        write[0x9] = RamRomL;
     }
     // $A000-$BFFF: BASIC (GAME high) or ROMH (16K cartridge).
     if l.game && lo && hi {
@@ -106,6 +113,8 @@ pub fn decode(l: Lines) -> Map {
     } else if cart16 && hi {
         read[0xA] = RomH;
         read[0xB] = RomH;
+        write[0xA] = RamRomH;
+        write[0xB] = RamRomH;
     }
     // $D000-$DFFF: I/O when CHAREN and (LORAM or HIRAM) – also with a 16K cartridge
     // (mode 5: LORAM, CHAREN, no HIRAM = I/O, the PLA's I/O terms don't depend on
@@ -176,11 +185,16 @@ mod tests {
     }
 
     #[test]
-    fn writes_go_to_ram_under_roms() {
+    fn writes_go_to_ram_under_roms_and_cartridge() {
         for mode in (0..32).filter(|m| !Lines::from_mode(*m).ultimax()) {
             let m = decode(Lines::from_mode(mode));
             for p in 0..16 {
-                let expect = if m.read[p] == Io { Io } else { Ram };
+                let expect = match m.read[p] {
+                    Io => Io,
+                    RomL => RamRomL,
+                    RomH => RamRomH,
+                    _ => Ram,
+                };
                 assert_eq!(m.write[p], expect, "mode {mode} page {p:X}");
             }
         }

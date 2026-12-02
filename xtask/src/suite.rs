@@ -77,10 +77,19 @@ fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
             shot.to_string_lossy().into_owned(),
         ]);
     }
-    args.extend([
-        "-autostart".into(),
-        e.prg_path(root).to_string_lossy().into_owned(),
-    ]);
+    if let Some(crt) = e.cart_image() {
+        // A private copy: x64sc writes EasyFlash/flash images back on exit.
+        let src = root.join(&e.dir).join(crt);
+        let copy = shot.with_extension("crt");
+        std::fs::copy(&src, &copy).map_err(|err| format!("{}: {err}", src.display()))?;
+        args.extend(["-cartcrt".into(), copy.to_string_lossy().into_owned()]);
+    }
+    if !e.prg.is_empty() {
+        args.extend([
+            "-autostart".into(),
+            e.prg_path(root).to_string_lossy().into_owned(),
+        ]);
+    }
     let mut cmd = Command::new("x64sc");
     if let Some(d) = DISPLAY.get() {
         // Private X server: no windows or dialogs on the desktop.

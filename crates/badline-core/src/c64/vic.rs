@@ -199,6 +199,9 @@ pub struct VicMem<'a> {
     pub bank: u16,
     /// CPU data bus value of this cycle (seen in c-accesses while AEC is still high).
     pub cpu_data: u8,
+    /// `Some(v)`: nothing drives the bus where `chargen` would show; reads float to
+    /// `v` (Retro Replay Ultimax mode in φ2).
+    pub open: Option<u8>,
 }
 
 impl VicMem<'_> {
@@ -206,7 +209,10 @@ impl VicMem<'_> {
     pub fn read(&self, addr: u16) -> u8 {
         let a = addr & 0x3FFF;
         if a & 0x3000 == self.rom_sel && self.bank & self.rom_banks == 0 {
-            self.chargen[(a & 0x0FFF) as usize]
+            match self.open {
+                Some(v) => v,
+                None => self.chargen[(a & 0x0FFF) as usize],
+            }
         } else {
             self.ram[(self.bank | a) as usize]
         }
@@ -1802,6 +1808,7 @@ mod tests {
                 chargen: &self.chargen,
                 rom_sel: 0x1000,
                 rom_banks: 0x4000,
+                open: None,
                 color: &self.color,
                 bank: 0,
                 cpu_data: 0xFF,

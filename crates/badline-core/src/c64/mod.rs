@@ -4,6 +4,7 @@
 
 pub mod cart;
 pub mod cia;
+pub mod flash;
 pub mod input;
 pub mod kernal;
 pub mod palette;
@@ -49,6 +50,11 @@ pub struct C64Bus {
     /// What the VIC sees instead of RAM (see [`VicMem::rom_sel`]), per PLA mode.
     vic_rom_sel: u16,
     vic_rom_banks: u16,
+    /// The same for the VIC's φ2 accesses (they differ when a cartridge asserts GAME
+    /// in φ2 only), and whether nothing drives the ROM area then.
+    vic2_rom_sel: u16,
+    vic2_rom_banks: u16,
+    vic2_open: bool,
     pub vic: Vic,
     pub sid: Sid,
     pub cia1: Cia,
@@ -113,6 +119,9 @@ impl C64Bus {
             cart: None,
             vic_rom_sel: 0x1000,
             vic_rom_banks: 0x4000,
+            vic2_rom_sel: 0x1000,
+            vic2_rom_banks: 0x4000,
+            vic2_open: false,
             vic: Vic::new(),
             sid: Sid::new(),
             cia1: Cia::new(CiaModel::Old),
@@ -146,12 +155,20 @@ impl C64Bus {
         let l = self.lines();
         self.map = pla::decode(l);
         // Ultimax: the VIC sees ROMH's upper 4K at $3000-$3FFF of every bank and no
-        // character ROM (verify with VICE C64/carts/ultimax *-vic).
+        // character ROM (C64/carts/ultimax *-vic-ef pass).
         (self.vic_rom_sel, self.vic_rom_banks) = if l.ultimax() {
             (0x3000, 0)
         } else {
             (0x1000, 0x4000)
         };
+        (self.vic2_rom_sel, self.vic2_rom_banks, self.vic2_open) =
+            (self.vic_rom_sel, self.vic_rom_banks, false);
+        if l.ultimax() && self.cart.as_ref().is_some_and(|c| c.game_phi2_only()) {
+            // GAME low only in φ2: φ1 fetches see the normal map, φ2 fetches Ultimax
+            // with nothing at ROMH (the bus keeps the φ1 byte).
+            (self.vic_rom_sel, self.vic_rom_banks) = (0x1000, 0x4000);
+            self.vic2_open = true;
+        }
     }
 
     /// Take over the cartridge's lines and next event after an access or reset.
@@ -170,6 +187,10 @@ impl C64Bus {
     /// machine needs a power cycle around this – the caller decides.
     pub fn set_cartridge(&mut self, cart: Option<cart::Cartridge>) {
         self.cart = cart.map(Box::new);
+        let now = self.now;
+        if let Some(c) = &mut self.cart {
+            c.power_on(now);
+        }
         if self.cart.is_none() {
             self.game = true;
             self.exrom = true;
@@ -301,7 +322,7 @@ impl C64Bus {
             Target::Char => self.roms.chargen[(addr & 0x0FFF) as usize],
             Target::Io => self.io_read(addr),
             Target::RomL | Target::RomH => self.cart_peek(t, addr),
-            Target::Open => self.phi1_data,
+            Target::Open | Target::RamRomL | Target::RamRomH => self.phi1_data,
         }
     }
 
@@ -384,6 +405,7 @@ impl C64Bus {
             color: &self.color,
             bank,
             cpu_data: self.cpu_data,
+            open: None,
         };
         self.vic.phi1(&mem);
         self.phi1_data = self.vic.phi1_data;
@@ -395,12 +417,17 @@ impl C64Bus {
         let bank = self.vic_bank();
         let mem = VicMem {
             ram: &self.ram,
-            chargen: Self::vic_rom(self.vic_rom_sel, &self.roms.chargen, &self.cart),
-            rom_sel: self.vic_rom_sel,
-            rom_banks: self.vic_rom_banks,
+            chargen: Self::vic_rom(self.vic2_rom_sel, &self.roms.chargen, &self.cart),
+            rom_sel: self.vic2_rom_sel,
+            rom_banks: self.vic2_rom_banks,
             color: &self.color,
             bank,
             cpu_data: self.cpu_data,
+            open: if self.vic2_open {
+                Some(self.phi1_data)
+            } else {
+                None
+            },
         };
         self.vic.phi2(&mem);
     }
@@ -441,8 +468,8 @@ impl C64Bus {
             if t == Target::Ram && addr > 1 {
                 return self.ram[addr as usize];
             }
-            if t == Target::RomL {
-                return self.cart_read_roml(addr);
+            if matches!(t, Target::RomL | Target::RomH) {
+                return self.cart_read_rom(t, addr);
             }
             return self.peek(addr);
         }
@@ -484,9 +511,9 @@ impl C64Bus {
         match t {
             // An expired Epyx capacitor already let EXROM go high: RAM.
             Target::RomL if c.is_some_and(|c| self.now >= c.due) => Some(self.ram[addr as usize]),
-            Target::RomL => c.and_then(|c| c.peek_roml(addr)),
-            Target::RomH => c.and_then(|c| c.peek_romh(addr)),
-            _ => c.and_then(|c| c.peek_io(addr)),
+            Target::RomL => c.and_then(|c| c.peek_roml(addr, self.now)),
+            Target::RomH => c.and_then(|c| c.peek_romh(addr, self.now)),
+            _ => c.and_then(|c| c.peek_io(addr, self.now)),
         }
         .unwrap_or(self.phi1_data)
     }
@@ -494,13 +521,25 @@ impl C64Bus {
     #[cold]
     #[inline(never)]
     fn cart_write(&mut self, t: Target, addr: u16, value: u8) {
+        let now = self.now;
         if let Some(c) = &mut self.cart {
-            if t == Target::Io {
-                c.write_io(addr, value);
-            } else {
-                c.write_rom(addr, value);
+            let ram = match t {
+                Target::Io => {
+                    c.write_io(addr, value);
+                    false
+                }
+                Target::RomL => c.write_roml(addr, value, now, true),
+                Target::RamRomL => c.write_roml(addr, value, now, false),
+                Target::RomH => c.write_romh(addr, value, now, true),
+                _ => c.write_romh(addr, value, now, false),
+            };
+            if ram {
+                self.ram[addr as usize] = value;
             }
             self.sync_cart();
+        } else if matches!(t, Target::RamRomL | Target::RamRomH) {
+            // Lines forced without a cartridge (`set_cartridge_lines`).
+            self.ram[addr as usize] = value;
         }
     }
 
@@ -515,13 +554,19 @@ impl C64Bus {
 
     #[cold]
     #[inline(never)]
-    fn cart_read_roml(&mut self, addr: u16) -> u8 {
+    fn cart_read_rom(&mut self, t: Target, addr: u16) -> u8 {
         let now = self.now;
-        if self.cart.as_ref().is_some_and(|c| now >= c.due) {
+        if t == Target::RomL && self.cart.as_ref().is_some_and(|c| now >= c.due) {
             self.settle_cart();
             return self.read_io(addr);
         }
-        let v = self.cart.as_mut().and_then(|c| c.read_roml(addr, now));
+        let v = self.cart.as_mut().and_then(|c| {
+            if t == Target::RomL {
+                c.read_roml(addr, now)
+            } else {
+                c.read_romh(addr, now)
+            }
+        });
         self.sync_cart();
         v.unwrap_or(self.phi1_data)
     }
@@ -544,6 +589,8 @@ impl C64Bus {
                 Target::Ram => self.ram[addr as usize] = value,
                 Target::Io => self.io_write(addr, value),
                 t @ (Target::RomL | Target::RomH) => self.cart_write(t, addr, value),
+                // RAM and the cartridge (which decides about the RAM write).
+                t @ (Target::RamRomL | Target::RamRomH) => self.cart_write(t, addr, value),
                 _ => {}
             },
         }
@@ -1001,6 +1048,7 @@ mod tests {
                 color: &b.color,
                 bank,
                 cpu_data: 0,
+                open: None,
             }
             .read(addr)
         };
