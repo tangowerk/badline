@@ -259,6 +259,7 @@ fn idle_skip_matches_ticking() {
         for _ in 0..20_000 {
             m.run_cycles(997);
             m.sync_drives();
+            m.bus.iec.drives[0].as_mut().unwrap().sync_disk();
             let d = m.drive(8).unwrap();
             state.extend((0..16u16).flat_map(|r| [d.bus.peek(0x1800 | r), d.bus.peek(0x1C00 | r)]));
             let c = &d.cpu;
@@ -270,16 +271,16 @@ fn idle_skip_matches_ticking() {
         let d = m.drive(8).unwrap();
         state.extend((0..0x800u16).map(|a| d.bus.peek(a)));
         state.extend(m.bus.ram.iter());
-        let lagged = m.drive(8).unwrap().bus.lagged;
-        Some((state, m.bus.iec.idle_skipped - before, lagged))
+        let batched = m.drive(8).unwrap().bus.batched;
+        Some((state, m.bus.iec.idle_skipped - before, batched))
     };
     let Some((ticked, none, _)) = run(false, false) else {
         return;
     };
-    let (lazy, _, lagged) = run(false, true).unwrap();
+    let (lazy, _, batched) = run(false, true).unwrap();
     assert!(
-        lagged > 1_000_000,
-        "lagging mechanics hardly used: {lagged} cycles"
+        batched > 1_000_000,
+        "run-ahead hardly used: {batched} cycles"
     );
     assert!(ticked == lazy, "lagging mechanics changed the result");
     let (skipped, n, _) = run(true, true).unwrap();

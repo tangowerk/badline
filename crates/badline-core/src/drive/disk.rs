@@ -175,6 +175,35 @@ pub struct Mechanics {
     change_left: u32,
 }
 
+/// The part of [`Mechanics`] that reading under constant VIA2 outputs changes.
+#[derive(Clone, Copy, Default)]
+pub struct ReadState {
+    angle: u32,
+    frac: u32,
+    speed: u64,
+    speed_target: u64,
+    wobble: i64,
+    noise_at: u32,
+    rng: u64,
+    next: usize,
+    next_flux: u32,
+    ue7: u8,
+    uf4: u8,
+    shift: u16,
+    bitcnt: u8,
+    sync: bool,
+    byte_ready: bool,
+    wperiod: u8,
+    wstart: u32,
+}
+
+impl ReadState {
+    /// The disk speed was zero.
+    pub fn standing(&self) -> bool {
+        self.speed == 0
+    }
+}
+
 /// Stages of a disk change as the write-protect light barrier sees them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Change {
@@ -745,6 +774,57 @@ impl Mechanics {
     #[inline]
     pub fn byte(&self) -> u8 {
         self.shift as u8
+    }
+
+    /// Everything [`Self::run_read`] changes (the drive's run-ahead rolls back to it).
+    #[inline]
+    pub fn read_state(&self) -> ReadState {
+        ReadState {
+            angle: self.angle,
+            frac: self.frac,
+            speed: self.speed,
+            speed_target: self.speed_target,
+            wobble: self.wobble,
+            noise_at: self.noise_at,
+            rng: self.rng,
+            next: self.next,
+            next_flux: self.next_flux,
+            ue7: self.ue7,
+            uf4: self.uf4,
+            shift: self.shift,
+            bitcnt: self.bitcnt,
+            sync: self.sync,
+            byte_ready: self.byte_ready,
+            wperiod: self.wperiod,
+            wstart: self.wstart,
+        }
+    }
+
+    /// Go back to a state taken by [`Self::read_state`] (same disk, head and outputs).
+    pub fn set_read_state(&mut self, s: &ReadState) {
+        self.angle = s.angle;
+        self.frac = s.frac;
+        self.speed = s.speed;
+        self.speed_target = s.speed_target;
+        self.wobble = s.wobble;
+        self.noise_at = s.noise_at;
+        self.rng = s.rng;
+        self.next = s.next;
+        self.next_flux = s.next_flux;
+        self.ue7 = s.ue7;
+        self.uf4 = s.uf4;
+        self.shift = s.shift;
+        self.bitcnt = s.bitcnt;
+        self.sync = s.sync;
+        self.byte_ready = s.byte_ready;
+        self.wperiod = s.wperiod;
+        self.wstart = s.wstart;
+    }
+
+    /// Current disk speed is zero.
+    #[inline]
+    pub fn standing(&self) -> bool {
+        self.speed == 0
     }
 
     /// The read logic over one drive cycle (16 ticks of the 16 MHz clock).

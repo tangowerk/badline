@@ -602,22 +602,21 @@ impl C64 {
         let Some(d) = self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut() else {
             return false;
         };
+        d.host_change();
         let Some(disk) = d.bus.mech.disk() else {
             return false;
         };
         disk.write_protect = on;
-        d.invalidate_idle();
         true
     }
 
     /// The disk in drive `device` with all writes so far applied (for saving it).
     pub fn disk_mut(&mut self, device: u8) -> Option<&mut crate::media::Disk> {
         self.sync_drives();
-        self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize]
-            .as_deref_mut()?
-            .bus
-            .mech
-            .disk()
+        let d = self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut()?;
+        // The caller may change the disk: no run-ahead over the old contents.
+        d.host_change();
+        d.bus.mech.disk()
     }
 
     /// Catch the drives up to the current cycle (done automatically at `$DD00`
