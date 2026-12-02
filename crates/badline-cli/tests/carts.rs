@@ -19,6 +19,10 @@ const CARTS: &[(&str, &[u64])] = &[
     ("4kgames/4KGames.crt", &[30 * M]),
     ("galaga2021/Galaga2021_MD.crt", &[30 * M]),
     ("galaga2021/Galaga2021_Ocean.crt", &[30 * M]),
+    ("petalpanic/petalpete_ef.crt", &[30 * M]),
+    ("wilde/ONS-Wilde.crt", &[30 * M]),
+    // `cartconv -t rr -i rr38ppal.bin -o rr38ppal.crt` (the release is a raw ROM).
+    ("rr38p/rr38ppal.crt", &[30 * M]),
 ];
 
 /// (image, banks): row 0 shows the $9000 byte of each bank (A, B, …), row 1 $9001.
