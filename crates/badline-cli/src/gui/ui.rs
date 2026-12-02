@@ -28,6 +28,17 @@ pub const STATUS_H: f32 = 24.0;
 pub const MEDIA_EXT: [&str; 11] = [
     "prg", "t64", "tap", "crt", "d64", "g64", "scp", "p64", "nib", "nbz", "sid",
 ];
+/// How long the start hotkey card stays.
+const HINTS_TIME: std::time::Duration = std::time::Duration::from_secs(12);
+const START_HINTS: &[(&str, &str)] = &[
+    ("F12", "menu (media, drives, settings)"),
+    ("F10", "warp"),
+    ("F11", "fullscreen"),
+    ("F9", "swap joystick ports"),
+    ("Ctrl+F12", "reset"),
+    ("Ctrl+V", "paste text"),
+    ("Pause / Ctrl+P", "pause"),
+];
 const DISK_EXT: [&str; 6] = ["d64", "g64", "scp", "p64", "nib", "nbz"];
 
 fn pixel() -> FontFamily {
@@ -145,6 +156,8 @@ pub struct View<'a> {
 
 pub struct Ui {
     pub open: bool,
+    /// The start hotkey card shows until then (or until the overlay opens).
+    hints_until: Option<std::time::Instant>,
     /// Screenshot folder being edited on the video page.
     shot_dir: Option<String>,
     page: Page,
@@ -167,6 +180,10 @@ impl Ui {
             .unwrap_or_default();
         Ui {
             open: false,
+            hints_until: cfg
+                .ui
+                .start_hints
+                .then(|| std::time::Instant::now() + HINTS_TIME),
             shot_dir: None,
             page: Page::Media,
             browser: FileBrowser::new(start, &MEDIA_EXT),
@@ -259,8 +276,54 @@ impl Ui {
                     }
                 });
         }
+        if self.open {
+            self.hints_until = None;
+        }
+        self.start_hints(ctx, cfg);
         self.prompt_window(ctx);
         std::mem::take(&mut self.actions)
+    }
+
+    /// The hotkey card shown after start (opt-out in the card and on the keys page).
+    fn start_hints(&mut self, ctx: &egui::Context, cfg: &mut Config) {
+        let Some(until) = self.hints_until else {
+            return;
+        };
+        if std::time::Instant::now() >= until {
+            self.hints_until = None;
+            return;
+        }
+        let bottom = if cfg.video.status_line { STATUS_H } else { 0.0 } + 12.0;
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("start-hints"))
+            .anchor(Align2::RIGHT_BOTTOM, [-12.0, -bottom])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(10.0)
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.label(px("Hotkeys", 15.0).color(Color32::WHITE));
+                        ui.add_space(4.0);
+                        table(ui, "start-hot", START_HINTS);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(&mut cfg.ui.start_hints, "Show at start")
+                                .changed()
+                            {
+                                self.actions.push(Action::Config);
+                            }
+                            if ui.small_button("OK").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.hints_until = None;
+        }
     }
 
     fn prompt_window(&mut self, ctx: &egui::Context) {
@@ -457,7 +520,7 @@ impl Ui {
             Page::Input => self.input_page(ui, cfg, v),
             Page::Video => self.video_page(ui, cfg, v),
             Page::Audio => self.audio_page(ui, cfg, v),
-            Page::Keys => keys_page(ui, cfg),
+            Page::Keys => keys_page(ui, cfg, &mut self.actions),
         }
     }
 
@@ -1265,8 +1328,14 @@ pub fn volume(cfg: &Config) -> f32 {
     }
 }
 
-fn keys_page(ui: &mut egui::Ui, cfg: &Config) {
+fn keys_page(ui: &mut egui::Ui, cfg: &mut Config, actions: &mut Vec<Action>) {
     heading(ui, "Hotkeys", "fixed for now");
+    if ui
+        .checkbox(&mut cfg.ui.start_hints, "Show the hotkeys at start")
+        .changed()
+    {
+        actions.push(Action::Config);
+    }
     let rows: &[(&str, &str)] = &[
         ("F9", "swap joystick ports"),
         ("F10", "warp"),
