@@ -806,6 +806,47 @@ mod tests {
         }
     }
 
+    /// T1 counts N, N-1, …, 0, $FFFF, then reloads N: $FFFF is visible for exactly one
+    /// cycle per period in both modes (VICE bug #2203: a VIC-20 game waits for the
+    /// high byte to read $FF). Checked via `tick` and via the lazy `advance`.
+    #[test]
+    fn t1_shows_ffff_for_one_cycle_per_period() {
+        for acr in [0x40u8, 0x00] {
+            let mut v = Via::new();
+            v.acr = acr;
+            v.write(4, 0x26);
+            v.write(5, 0x00);
+            let mut seq = Vec::new();
+            for _ in 0..200 {
+                v.tick();
+                seq.push(v.read(4) as u16 | (v.read(5) as u16) << 8);
+            }
+            let ffff: Vec<usize> = (0..seq.len()).filter(|&i| seq[i] == 0xFFFF).collect();
+            assert!(ffff.len() >= 2, "acr {acr:02X}: {seq:X?}");
+            for &i in ffff.iter().filter(|&&i| i > 0 && i + 1 < seq.len()) {
+                assert_eq!(seq[i - 1], 0, "acr {acr:02X}: before $FFFF");
+                assert_eq!(seq[i + 1], 0x26, "acr {acr:02X}: after $FFFF");
+            }
+            // Period N + 2 = $28.
+            assert_eq!(ffff[1] - ffff[0], 0x28, "acr {acr:02X}");
+            // The lazy path lands on $FFFF the same way.
+            let mut a = Via::new();
+            a.acr = acr;
+            a.write(4, 0x26);
+            a.write(5, 0x00);
+            let mut b = a;
+            let n = ffff[1] as u64 + 1;
+            let q = a.quiet_ticks();
+            if q >= n {
+                a.advance(n);
+                for _ in 0..n {
+                    b.tick();
+                }
+                assert_eq!(a, b, "acr {acr:02X}");
+            }
+        }
+    }
+
     #[test]
     fn t1_one_shot_flags_after_n_plus_1_5() {
         let mut v = Via::new();

@@ -909,7 +909,9 @@ mod tests {
     }
 
     /// Lazy `clock` + `sync` behaves exactly like `tick` every cycle: random timer,
-    /// control, ICR/IMR, SDR and TOD accesses (seeded), all registers and the IRQ
+    /// control, ICR/IMR, SDR and TOD accesses and FLAG edges (seeded; FLAG edges
+    /// also after long quiet stretches – VICE bug #2267 lost the first FLAG
+    /// interrupt after 5000 quiet cycles in its lazy CIA), all registers and the IRQ
     /// pin compared after every cycle.
     #[test]
     fn lazy_clock_matches_tick_every_cycle() {
@@ -950,6 +952,11 @@ mod tests {
                 if r % 20_000 == 1 {
                     a.tod_pulse();
                     b.tod_pulse();
+                }
+                // FLAG edges between cycles, as `C64Bus` delivers them.
+                if r % 7_919 == 5 || r % 104_729 == 7 {
+                    a.flag();
+                    b.flag();
                 }
                 for reg in 0..16 {
                     assert_eq!(a.peek(reg), b.peek_at(reg, t + 1), "reg {reg:X} at {t}");
