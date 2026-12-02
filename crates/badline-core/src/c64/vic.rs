@@ -369,6 +369,21 @@ pub struct Vic {
     pen_off: (i16, i16),
     pen_hold: u8,
 
+    /// Deferred windows (line batching, backlog #139): windows without sprites, with
+    /// no register write in their cycle and no light pen device, are only recorded –
+    /// cycles `pend_from..=pend_to` of `pend_line` (`pend_from` 0 = none) with the
+    /// g-data each cycle armed – and rendered in one pass by [`Self::flush`] before
+    /// anything that could change their output: a register write, a change of the
+    /// vertical border flip-flop, the next window drawn directly.
+    pend_from: u8,
+    pend_to: u8,
+    pend_line: u16,
+    pend_g: [GData; 64],
+    /// A register was written in this cycle: its window is drawn directly.
+    dirty: bool,
+    /// Draw every window directly (equivalence tests).
+    pub no_defer: bool,
+
     /// Value read in the last φ1 access (seen by the CPU as open bus).
     pub phi1_data: u8,
     /// Frames completed (incremented when line 0 starts).
@@ -456,6 +471,12 @@ impl Vic {
             pen_min_luma: 0,
             pen_off: (0, 0),
             pen_hold: 0,
+            pend_from: 0,
+            pend_to: 0,
+            pend_line: 0,
+            pend_g: [GData::NONE; 64],
+            dirty: false,
+            no_defer: false,
             phi1_data: 0xFF,
             frame: 0,
             fb: Box::new([0; FB_WIDTH * FB_HEIGHT]),
@@ -521,6 +542,8 @@ impl Vic {
     }
 
     pub fn write(&mut self, reg: u8, value: u8) {
+        self.flush();
+        self.dirty = true;
         let r = (reg & 0x3F) as usize;
         match r {
             0x11 => {
@@ -725,7 +748,21 @@ impl Vic {
             self.s_access(mem, n, 0);
             self.sp_armed |= self.sp_display & (1 << n);
         }
-        self.draw();
+        if c != 1
+            && !self.dirty
+            && self.sp_armed | self.sp_shifting == 0
+            && c != self.pen_cycle
+            && !self.no_defer
+        {
+            if self.pend_from == 0 {
+                self.pend_from = c;
+                self.pend_line = self.line;
+            }
+            self.pend_to = c;
+            self.pend_g[c as usize] = std::mem::replace(&mut self.gfetch, GData::NONE);
+        } else {
+            self.draw();
+        }
         if c == self.pen_cycle && self.line == self.pen_draw_line {
             self.pen_sense();
         }
@@ -861,10 +898,16 @@ impl Vic {
     fn vertical_border_check(&mut self) {
         let rsel = self.ctrl1() & 0x08 != 0;
         let (top, bottom) = if rsel { (0x33, 0xFB) } else { (0x37, 0xF7) };
-        if self.raster_y == bottom {
-            self.vert_border = true;
+        let vb = if self.raster_y == bottom {
+            true
         } else if self.raster_y == top && self.den() {
-            self.vert_border = false;
+            false
+        } else {
+            return;
+        };
+        if vb != self.vert_border {
+            self.flush();
+            self.vert_border = vb;
         }
     }
 
@@ -975,6 +1018,8 @@ impl Vic {
     /// shift register at pixel XSCROLL. The window is shifted out in two runs around
     /// that load; sprites and the border are laid over the result.
     fn draw(&mut self) {
+        self.flush();
+        self.dirty = false;
         let ctrl1 = self.ctrl1();
         let ctrl2 = self.ctrl2();
         // The shift register loads at the pixel whose X & 7 equals XSCROLL (an XSCROLL
@@ -1030,21 +1075,7 @@ impl Vic {
             if sprites {
                 out = self.draw_sprites(out, fg, sp_starts, load_p, load_s, &cols);
             }
-            // Border flip-flops.
-            if left_at < 8 || right_at < 8 || self.main_border {
-                let mut mask = 0u64;
-                for i in 0..8 {
-                    if i == right_at {
-                        self.main_border = true;
-                    } else if i == left_at && !self.vert_border {
-                        self.main_border = false;
-                    }
-                    if self.main_border {
-                        mask |= 0xFF << (8 * i);
-                    }
-                }
-                out = (out & !mask) | (border & mask);
-            }
+            out = self.border_overlay(out, left_at, right_at, border);
         }
         if self.col_split {
             out = self.resolve_colors(out);
@@ -1063,6 +1094,107 @@ impl Vic {
         }
         if self.sp_reg_pend {
             self.sprite_reg_step();
+        }
+    }
+
+    /// Main border flip-flop over the window: pixels in the border get `border`.
+    #[inline]
+    fn border_overlay(&mut self, out: u64, left_at: usize, right_at: usize, border: u64) -> u64 {
+        if left_at < 8 || right_at < 8 || self.main_border {
+            let mut mask = 0u64;
+            for i in 0..8 {
+                if i == right_at {
+                    self.main_border = true;
+                } else if i == left_at && !self.vert_border {
+                    self.main_border = false;
+                }
+                if self.main_border {
+                    mask |= 0xFF << (8 * i);
+                }
+            }
+            (out & !mask) | (border & mask)
+        } else {
+            out
+        }
+    }
+
+    /// Render the deferred windows (see [`Self::pend_from`]). Must run before anything
+    /// that reads the framebuffer of the current frame directly.
+    #[inline]
+    pub fn flush(&mut self) {
+        if self.pend_from != 0 {
+            self.flush_pending();
+        }
+    }
+
+    /// The deferred windows, like [`Self::draw`] without sprites, color splits or
+    /// pending register steps: registers are the same for all of them (a write
+    /// flushes first) and so is the vertical border flip-flop.
+    #[inline(never)]
+    fn flush_pending(&mut self) {
+        let (from, to) = (self.pend_from as usize, self.pend_to as usize);
+        self.pend_from = 0;
+        let ctrl1 = self.ctrl1();
+        let ctrl2 = self.ctrl2();
+        let load_at = self.xscroll as usize;
+        let mode = ((ctrl1 >> 4) & 0x06) | ((ctrl2 >> 4) & 0x01);
+        let cols = self.col_b;
+        let border = cols[0] as u64 * 0x0101_0101_0101_0101;
+        let edges = &BORDER_EDGES[(ctrl2 >> 3) as usize & 1];
+        let row = self.pend_line as usize * FB_WIDTH;
+        // XSCROLL 0 in a valid non-ECM mode: a window inside the display shows exactly
+        // the byte armed for it.
+        let whole = load_at == 0 && mode & 0b100 == 0;
+        let bg = [cols[1], cols[2], cols[3], cols[4]];
+        for (cycle, &(left_at, right_at)) in edges.iter().enumerate().take(to + 1).skip(from) {
+            let (left_at, right_at) = (left_at as usize, right_at as usize);
+            let out = if whole
+                && !self.main_border
+                && left_at == 8
+                && right_at == 8
+                && !self.gfx_blank
+                && !self.glatch.is_none()
+            {
+                self.whole_byte(mode, &bg)
+            } else if self.main_border && left_at == 8 {
+                self.advance_hidden(mode, load_at);
+                border
+            } else {
+                let (out, _) = self.draw_gfx(mode, load_at, left_at, &cols);
+                self.border_overlay(out, left_at, right_at, border)
+            };
+            // Deferred windows never include cycle 1: no line or frame straddle.
+            let base = row + (cycle - 1) * 8;
+            self.fb[base - 4..base + 4].copy_from_slice(&out.to_le_bytes());
+            let g = self.pend_g[cycle];
+            if !g.is_none() {
+                self.glatch = g;
+            }
+        }
+    }
+
+    /// [`Self::draw_gfx`] for a window that loads the armed byte at pixel 0 (XSCROLL 0)
+    /// in a valid mode without ECM, outside the border: the output is that byte alone.
+    #[inline]
+    fn whole_byte(&mut self, mode: u8, bg: &[u8; 4]) -> u64 {
+        let g = self.glatch.0 as u8;
+        let c = (self.glatch.0 >> 8) as u16;
+        self.glatch = GData::NONE;
+        self.shift_c = c;
+        self.shifter = 0;
+        self.mc_phase = false;
+        let (pal, mc) = Self::colors(mode, c, bg);
+        if mc {
+            self.mc_pair = g & 3;
+            let mut out = 0u64;
+            for k in 0..4 {
+                let p = pal[((g >> (6 - 2 * k)) & 3) as usize] as u64;
+                out |= (p * 0x0101) << (16 * k);
+            }
+            out
+        } else {
+            (SPREAD_REV[g as usize] * (pal[0] ^ pal[1]) as u64)
+                ^ (pal[0] as u64 * 0x0101_0101_0101_0101)
         }
     }
 
@@ -1792,6 +1924,7 @@ mod tests {
         // DEN is cleared by the CPU in cycle 1 and stays off for the rest of the line.
         cycle_with_write(&mut v, &m, 0x11, 0x0B);
         to(&mut v, &m, 0x33, 40);
+        v.flush();
         assert!(!v.vert_border && !v.main_border);
     }
 
@@ -2019,6 +2152,74 @@ mod tests {
         assert_eq!(extent(&v, 1), Some(((61, 102), (100, 147))));
     }
 
+    /// Deferred windows (line batching) render exactly like windows drawn directly,
+    /// under random register writes at random cycles and random memory.
+    #[test]
+    fn deferred_windows_match_direct_drawing() {
+        let mut m = Mem::new();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for b in m.ram.iter_mut() {
+            *b = rnd() as u8;
+        }
+        for b in m.chargen.iter_mut() {
+            *b = rnd() as u8;
+        }
+        for b in m.color.iter_mut() {
+            *b = rnd() as u8;
+        }
+        let mut a = Vic::new();
+        let mut b = Vic::new();
+        b.no_defer = true;
+        for v in [&mut a, &mut b] {
+            v.write(0x11, 0x1B);
+            v.write(0x16, 0x08);
+            v.write(0x18, 0x14);
+        }
+        // Phases: quiet stretches (long deferred runs) alternating with write bursts.
+        for frame in 0..40u32 {
+            let density = [0u64, 2000, 200, 20][(frame % 4) as usize];
+            let regs: &[u8] = if frame % 8 < 4 {
+                &[0x11, 0x16, 0x20, 0x21, 0x22, 0x23, 0x24]
+            } else {
+                &[
+                    0x00, 0x01, 0x10, 0x11, 0x15, 0x16, 0x17, 0x1B, 0x1C, 0x1D, 0x20, 0x21, 0x27,
+                ]
+            };
+            for _ in 0..63 * 312 {
+                a.phi1(&m.view());
+                b.phi1(&m.view());
+                if density != 0 && rnd() % density == 0 {
+                    let r = regs[(rnd() % regs.len() as u64) as usize];
+                    let mut val = rnd() as u8;
+                    if r == 0x11 {
+                        // Keep bit 7 clear (raster compare) and mostly keep DEN.
+                        val = (val & 0x7F) | if rnd() % 4 != 0 { 0x10 } else { 0 };
+                    }
+                    a.write(r, val);
+                    b.write(r, val);
+                }
+                a.phi2(&m.view());
+                b.phi2(&m.view());
+                if rnd() % 5000 == 0 {
+                    a.flush();
+                    assert!(
+                        a.fb[..] == b.fb[..],
+                        "frame {frame} line {} cycle {}",
+                        a.line,
+                        a.cycle
+                    );
+                }
+            }
+            assert!(a.last_frame[..] == b.last_frame[..], "frame {frame}");
+        }
+    }
+
     #[test]
     fn sprite_x_expansion_cleared_mid_sprite() {
         let (mut v, m) = sprite_setup(0xFF);
@@ -2030,6 +2231,7 @@ mod tests {
         to(&mut v, &m, 70, c);
         cycle_with_write(&mut v, &m, 0x1D, 0x00);
         to(&mut v, &m, 71, 1);
+        v.flush();
         let row = &v.fb[70 * FB_WIDTH..];
         let lit: Vec<u16> = (90..160u16).filter(|&x| row[column_of_x(x)] == 1).collect();
         assert_eq!(lit, (100..=132).collect::<Vec<_>>());
