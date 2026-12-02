@@ -486,6 +486,27 @@ pub fn save(kind: MachineKind, body: impl FnOnce(&mut Snap)) -> Vec<u8> {
     out
 }
 
+/// The machine kind a state file holds (header check only: magic and format version).
+pub fn kind(data: &[u8]) -> Result<MachineKind, StateError> {
+    if data.len() < 14 || data[..8] != MAGIC {
+        return Err(StateError::BadMagic);
+    }
+    let found = u32::from_le_bytes(data[8..12].try_into().unwrap());
+    if found != FORMAT_VERSION {
+        let vlen = data[13] as usize;
+        let saved_by = data
+            .get(14..14 + vlen)
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .unwrap_or_default();
+        return Err(StateError::Version { found, saved_by });
+    }
+    match data[12] {
+        0 => Ok(MachineKind::C64),
+        1 => Ok(MachineKind::Bare),
+        k => Err(StateError::Machine { found: k }),
+    }
+}
+
 /// Load a state file into a machine prepared by the caller.
 pub fn load(
     data: &[u8],
@@ -594,8 +615,14 @@ mod tests {
             load(b"nope", MachineKind::Bare, |_| {}),
             Err(StateError::BadMagic)
         );
+        assert_eq!(kind(&bytes), Ok(MachineKind::Bare));
+        assert_eq!(kind(b"nope"), Err(StateError::BadMagic));
         let mut old = bytes.clone();
         old[8] = 0;
+        assert!(matches!(
+            kind(&old),
+            Err(StateError::Version { found: 0, .. })
+        ));
         assert!(matches!(
             load(&old, MachineKind::Bare, |_| {}),
             Err(StateError::Version { found: 0, .. })

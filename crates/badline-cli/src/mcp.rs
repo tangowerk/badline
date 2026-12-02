@@ -41,6 +41,7 @@ pub fn serve(listen: &str, roms_dir: PathBuf) -> Result<(), String> {
         roms_dir,
         session: format!("badline-{}", std::process::id()),
         host_dirs: [None, None],
+        slots: std::collections::BTreeMap::new(),
     };
 
     for mut req in server.incoming_requests() {
@@ -122,6 +123,15 @@ struct State {
     session: String,
     /// Host directories on virtual drives 8/9 (changes are written back after each call).
     host_dirs: [Option<PathBuf>; 2],
+    /// Named in-memory savestates (tool `state`).
+    slots: std::collections::BTreeMap<String, Slot>,
+}
+
+/// An in-memory savestate with the host directories its virtual drives write back to.
+struct Slot {
+    data: Vec<u8>,
+    host_dirs: [Option<PathBuf>; 2],
+    cycles: u64,
 }
 
 fn header(k: &str, v: &str) -> Header {
@@ -173,8 +183,8 @@ impl State {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": "badline M8: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
-                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581/8580 digital part + 6581 filter (8580 filter bypassed) – tools audio, sid_state; true-drive 1541 with D64/G64/SCP read+write, motor/head inertia, seeded RPM wobble and read noise – tool disk, load_file .d64; cartridges – load_file .crt, tool cart; datasette with TAP playback/recording – load_file .tap, tool tape) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                    "instructions": "badline M9: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
+                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581/8580 digital part + 6581 filter (8580 filter bypassed) – tools audio, sid_state; true-drive 1541 with D64/G64/SCP read+write, motor/head inertia, seeded RPM wobble and read noise – tool disk, load_file .d64; cartridges – load_file .crt, tool cart; datasette with TAP playback/recording – load_file .tap, tool tape; savestates to .bls files or named slots – tool state) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
                 C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick/lightpen for direct input; load_file(tune.sid, song) -> audio(seconds, path) records the SID as WAV. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
@@ -272,6 +282,140 @@ impl State {
         // DOS boot (RAM test, init) takes ~1.2 s; until then the drive ignores ATN.
         m.run_cycles(1_500_000);
         Ok(())
+    }
+
+    /// Tool `state`: save/load the whole machine to a file or a named in-memory slot.
+    fn state_tool(&mut self, a: &Value) -> Result<String, String> {
+        use badline_core::state::{self, MachineKind};
+        let action = a.get("action").and_then(Value::as_str).unwrap_or("list");
+        let path = a.get("path").and_then(Value::as_str);
+        let slot = a.get("slot").and_then(Value::as_str);
+        let overwrite = a.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+        let target = || match (path, slot) {
+            (Some(_), Some(_)) => Err("give either path or slot, not both".to_string()),
+            (None, None) => Err(format!("{action} needs path or slot")),
+            _ => Ok(()),
+        };
+        let kb = |n: usize| n.div_ceil(1024);
+        match action {
+            "list" => {
+                if self.slots.is_empty() {
+                    return Ok("no slots\n".into());
+                }
+                Ok(self
+                    .slots
+                    .iter()
+                    .map(|(name, s)| {
+                        let kind = match state::kind(&s.data) {
+                            Ok(MachineKind::Bare) => "bare",
+                            _ => "c64",
+                        };
+                        format!(
+                            "{name}: {kind}, cycle {}, {} KB\n",
+                            s.cycles,
+                            kb(s.data.len())
+                        )
+                    })
+                    .collect())
+            }
+            "delete" => {
+                let name = slot.ok_or("delete needs slot")?;
+                self.slots
+                    .remove(name)
+                    .map(|_| format!("slot {name} deleted\n"))
+                    .ok_or(format!("no slot {name}"))
+            }
+            "save" => {
+                target()?;
+                self.sync_host_dirs()?;
+                let (data, cycles) = match &mut self.m {
+                    Mach::C64(m) => (m.save_state(), m.cpu.cycles),
+                    Mach::Bare(m) => (m.save_state(), m.cpu.cycles),
+                };
+                let size = kb(data.len());
+                if let Some(p) = path {
+                    let p = std::path::Path::new(p);
+                    if p.exists() && !overwrite {
+                        return Err(format!(
+                            "{} exists – pick a new file or pass overwrite=true",
+                            p.display()
+                        ));
+                    }
+                    std::fs::write(p, &data).map_err(|e| format!("{}: {e}", p.display()))?;
+                    Ok(format!(
+                        "{} state saved to {} (cycle {cycles}, {size} KB)\n",
+                        self.m.name(),
+                        p.display()
+                    ))
+                } else {
+                    let name = slot.unwrap().to_string();
+                    let host_dirs = self.host_dirs.clone();
+                    self.slots.insert(
+                        name.clone(),
+                        Slot {
+                            data,
+                            host_dirs,
+                            cycles,
+                        },
+                    );
+                    Ok(format!(
+                        "{} state saved to slot {name} (cycle {cycles}, {size} KB)\n",
+                        self.m.name()
+                    ))
+                }
+            }
+            "load" => {
+                target()?;
+                let (data, host_dirs, from) = match (path, slot) {
+                    (Some(p), _) => (
+                        std::fs::read(p).map_err(|e| format!("{p}: {e}"))?,
+                        [None, None],
+                        p.to_string(),
+                    ),
+                    (_, Some(name)) => {
+                        let s = self.slots.get(name).ok_or(format!("no slot {name}"))?;
+                        (s.data.clone(), s.host_dirs.clone(), format!("slot {name}"))
+                    }
+                    _ => unreachable!(),
+                };
+                let err = |e: state::StateError| format!("{from}: {e}");
+                let fresh = match state::kind(&data).map_err(err)? {
+                    MachineKind::C64 => Mach::C64(Box::new(C64::from_state(&data).map_err(err)?)),
+                    MachineKind::Bare => Mach::Bare(BareMachine::from_state(&data).map_err(err)?),
+                };
+                // The old machine's host-directory changes go out before it is replaced.
+                self.sync_host_dirs()?;
+                let bps = self.m.dynm().breakpoints().to_vec();
+                self.m = fresh;
+                *self.m.dynm().breakpoints_mut() = bps;
+                self.host_dirs = host_dirs;
+                let mut out = format!("{} state loaded from {from}\n", self.m.name());
+                if let Mach::C64(m) = &self.m {
+                    for (i, dir) in self.host_dirs.iter().enumerate() {
+                        let dev = 8 + i as u8;
+                        if dir.is_none()
+                            && let Some(badline_core::vdrive::Storage::Host(_)) =
+                                m.vdrive(dev).map(|v| &v.dos.storage)
+                        {
+                            out.push_str(&format!(
+                                "note: virtual drive {dev} holds a host directory from the state – \
+                                 its writes stay in the machine (attach a directory with tool disk to write back)\n"
+                            ));
+                        }
+                    }
+                }
+                let cpu = match &self.m {
+                    Mach::C64(m) => &m.cpu,
+                    Mach::Bare(m) => &m.cpu,
+                };
+                out.push_str(&util::regs_line(cpu));
+                out.push('\n');
+                Ok(out)
+            }
+            other => Err(format!(
+                "unknown action: {other} (save, load, list or delete)"
+            )),
+        }
     }
 
     /// Write pending host-directory changes of the virtual drives back to disk.
@@ -740,6 +884,7 @@ impl State {
                 });
                 return Ok(out);
             }
+            "state" => return self.state_tool(a),
             "tape" => {
                 use badline_core::c64::datasette::{Button, TapeConfig};
                 let m = self.m.c64()?;
@@ -1448,6 +1593,8 @@ fn tool_list() -> Value {
          "inputSchema":{"type":"object","properties":{"address":addr,"length":{"type":["string","integer"]},"view":{"type":"string","enum":["cpu","ram","drive8","drive9"]}},"required":["address"]}},
         {"name":"disk","description":"C64 disk drives (devices 8/9): true-drive 1541 emulation or a virtual drive. vdrive=true (or a directory as path) attaches a virtual drive instead: DOS simulated at IEC byte level on a D64 (G64/SCP/P64 decoded to sectors) or a host directory (PRG/SEQ/USR files, written back after every call), KERNAL LOAD/SAVE trapped (instant) unless traps=false; no fast loaders. True drive: path = insert a .d64/.g64/.scp/.p64 (attaches a drive and boots its DOS if needed; path \"blank\" = unformatted disk; write_protect=true covers the notch); save = write the disk incl. everything the drive wrote to a new file (.d64 if every sector decodes cleanly, else .g64, or .scp/.p64 for the exact flux; existing files only with overwrite=true); eject=true removes the disk; remove_drive=true unplugs the drive; dos 'ii' (1541-II, default) or 'original' attaches with that ROM; autoload=true types LOAD\"*\",<device>,1, waits for it and types RUN (programs that start themselves are fine). Mechanics: rpm (250-350, default 300), wobble/noise (seeded speed wobble and read noise, both on by default), seed. Always returns the drive state (disk, head track, motor, LED, drive PC).",
          "inputSchema":{"type":"object","properties":{"device":{"type":"integer","enum":[8,9]},"path":{"type":"string"},"eject":{"type":"boolean"},"remove_drive":{"type":"boolean"},"dos":{"type":"string","enum":["ii","original"]},"autoload":{"type":"boolean"},"write_protect":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"},"rpm":{"type":"number"},"wobble":{"type":"boolean"},"noise":{"type":"boolean"},"seed":{"type":"integer"},"vdrive":{"type":"boolean"},"traps":{"type":"boolean"}}}},
+        {"name":"state","description":"Savestates: action 'save' writes the whole machine (C64 incl. ROMs, RAM, all chips, drives with their disks, cartridge incl. flash, tape, virtual drives; or the bare 6510) to a .bls file (`path`, overwrite=true to replace) or a named in-memory slot (`slot`, lost when the server stops); 'load' restores one (the machine kind comes from the state, breakpoints are kept); 'list' (default) shows the slots; 'delete' drops a slot. Saving never changes the running machine; a loaded state continues bit-identically.",
+         "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["save","load","list","delete"]},"path":{"type":"string"},"slot":{"type":"string"},"overwrite":{"type":"boolean"}}}},
         {"name":"get_registers","description":"CPU registers, flags and cycle counter.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"set_registers","description":"Set CPU registers (a,x,y,s,p,pc) and input lines (irq,nmi,rdy booleans; irq/nmi true = asserted). Setting pc puts the CPU at an instruction boundary.",
