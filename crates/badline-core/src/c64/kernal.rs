@@ -3,7 +3,7 @@
 //! tests. `type_text_buffered` bypasses the keyboard matrix; `type_text` goes through it.
 
 use super::C64;
-use super::input::{Typer, keys_for_char};
+use super::input::{Typer, keys_for_char, keys_for_paste};
 
 /// Keyboard buffer ($0277) and its fill count.
 const KEYD: u16 = 0x0277;
@@ -89,6 +89,26 @@ impl C64 {
     /// without a key are skipped. Returns the number of characters queued.
     pub fn type_keys(&mut self, text: &str) -> usize {
         let chords: Vec<_> = text.chars().filter_map(keys_for_char).collect();
+        let n = chords.len();
+        match &mut self.typer {
+            Some(t) => t.extend(chords),
+            None => self.typer = Some(Typer::new(chords)),
+        }
+        n
+    }
+
+    /// Queue pasted host text for typing through the matrix: CR LF and lone CR become
+    /// one RETURN, letter case follows the character set the VIC shows (see
+    /// [`keys_for_paste`]), characters without a key are skipped. Returns the number
+    /// of keys queued.
+    pub fn paste_text(&mut self, text: &str) -> usize {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // $D018 bit 1 selects the lower/upper case half of the character ROM.
+        let lower = self.bus.vic.regs[0x18] & 2 != 0;
+        let chords: Vec<_> = text
+            .chars()
+            .filter_map(|c| keys_for_paste(c, lower))
+            .collect();
         let n = chords.len();
         match &mut self.typer {
             Some(t) => t.extend(chords),

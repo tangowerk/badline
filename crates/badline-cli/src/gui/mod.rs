@@ -357,6 +357,16 @@ impl App {
         if ev.repeat {
             return;
         }
+        // Ctrl+V types the clipboard text (CTRL+V does nothing on the C64).
+        if down && code == KeyCode::KeyV && self.mods.control_key() {
+            if let Some(text) = self.egui.as_mut().and_then(|e| e.clipboard_text()) {
+                // Release CTRL first, or every pasted key would be a CTRL chord.
+                self.keyboard.clear();
+                self.send_keys();
+                self.send(Cmd::Paste(text));
+            }
+            return;
+        }
         let changed = if down {
             let ch = match &ev.logical_key {
                 Key::Character(s) => s.chars().next(),

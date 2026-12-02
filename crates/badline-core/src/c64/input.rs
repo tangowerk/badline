@@ -137,6 +137,16 @@ pub fn keys_for_char(c: char) -> Option<Vec<Key>> {
     }
 }
 
+/// Like [`keys_for_char`] for pasted text: with the lower/upper case character set
+/// active, ASCII capitals are typed shifted (they show as capitals there); in the
+/// upper case/graphics set every letter is typed unshifted.
+pub fn keys_for_paste(c: char, lower_case_set: bool) -> Option<Vec<Key>> {
+    if lower_case_set && c.is_ascii_uppercase() {
+        return Some(vec![LSHIFT, key_by_name(&c.to_string())?]);
+    }
+    keys_for_char(c)
+}
+
 /// Joystick bits (active high here; the port sees them inverted).
 pub const JOY_UP: u8 = 0x01;
 pub const JOY_DOWN: u8 = 0x02;
@@ -656,5 +666,8 @@ mod tests {
         assert_eq!(keys_for_char('"').unwrap(), vec![LSHIFT, k(7, 3)]);
         assert_eq!(keys_for_char('r').unwrap(), vec![k(2, 1)]);
         assert!(keys_for_char('~').is_none());
+        assert_eq!(keys_for_paste('R', false).unwrap(), vec![k(2, 1)]);
+        assert_eq!(keys_for_paste('R', true).unwrap(), vec![LSHIFT, k(2, 1)]);
+        assert_eq!(keys_for_paste('r', true).unwrap(), vec![k(2, 1)]);
     }
 }

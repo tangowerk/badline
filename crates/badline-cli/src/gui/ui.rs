@@ -1235,6 +1235,7 @@ fn keys_page(ui: &mut egui::Ui, cfg: &Config) {
         ("F12 / Esc", "overlay on / off"),
         ("Ctrl+F12", "reset"),
         ("Ctrl+Shift+F12", "power cycle"),
+        ("Ctrl+V", "type the clipboard text"),
     ];
     table(ui, "hot", rows);
     ui.add_space(10.0);

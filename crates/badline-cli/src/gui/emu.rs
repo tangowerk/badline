@@ -179,6 +179,8 @@ impl Default for Shared {
 pub enum Cmd {
     /// Keyboard matrix (`[col]` = row bits) and RESTORE.
     Keys([u8; 8], bool),
+    /// Type host text through the keyboard matrix (clipboard paste).
+    Paste(String),
     /// Joystick bits for ports 1 and 2.
     Joy([u8; 2]),
     /// Autostart a file (hard reset, then load/run it). Disks in the drives stay.
@@ -551,11 +553,17 @@ impl Emu {
         let result = match cmd {
             Cmd::Keys(matrix, restore) => {
                 self.keys = (matrix, restore);
-                // An autostart types into the keyboard buffer; held keys wait.
-                if self.autostart.is_none() {
+                // An autostart types into the keyboard buffer and a paste owns the
+                // matrix until it is done; held keys wait.
+                if self.autostart.is_none() && self.c64.typer.is_none() {
                     self.c64.bus.input.matrix = matrix;
                     self.c64.bus.input.restore = restore;
                 }
+                Ok(())
+            }
+            Cmd::Paste(text) => {
+                let n = self.c64.paste_text(&text);
+                self.shared.notice(format!("pasting {n} keys"));
                 Ok(())
             }
             Cmd::Joy(joy) => {
