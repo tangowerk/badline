@@ -156,6 +156,10 @@ impl DisplaySync {
         self.pacer.decision()
     }
 
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
     pub fn facts(&self) -> &Facts {
         &self.facts
     }

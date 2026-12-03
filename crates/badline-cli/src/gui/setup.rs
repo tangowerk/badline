@@ -94,6 +94,48 @@ pub enum SetupKey {
     Export,
     /// Open the folder of the last report.
     OpenFolder,
+    /// Accept system-change proposal n (M13 S4) with this scope.
+    Accept(u8, Scope),
+    /// Decline proposal n (remembered for this environment).
+    Decline(u8),
+    /// Undo the permanent system change with this journal id.
+    ResetChange(u64),
+}
+
+/// How long an accepted system change lasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Mode: switch whenever badline goes fullscreen here (consent), back after.
+    Fullscreen,
+    /// Now, until badline quits.
+    Session,
+    /// Into the desktop's own settings (Reset button undoes it).
+    Permanent,
+}
+
+impl Scope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Scope::Fullscreen => "In fullscreen",
+            Scope::Session => "Until quit",
+            Scope::Permanent => "Permanently",
+        }
+    }
+}
+
+/// A system change proposal as the panel shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProposalRow {
+    pub text: String,
+    pub scopes: Vec<Scope>,
+}
+
+/// System changes for the panel (filled by the GUI, M13 S4).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SystemInfo {
+    pub proposals: Vec<ProposalRow>,
+    /// Permanent changes (journal id, label).
+    pub changes: Vec<(u64, String)>,
 }
 
 /// The user's verdict on one strategy in the test assistant.
@@ -186,7 +228,27 @@ fn parse_script(s: &str) -> Vec<(f64, SetupKey)> {
                 "flickers" => SetupKey::Seen(Seen::Flickers),
                 "skip" => SetupKey::Skip,
                 "export" => SetupKey::Export,
-                _ => return None,
+                // System-change proposals: accept-<n>-<fullscreen|session|permanent>,
+                // decline-<n>, resetchange-<journal id>.
+                n => {
+                    let mut it = n.split('-');
+                    match (it.next(), it.next(), it.next()) {
+                        (Some("accept"), Some(i), Some(sc)) => SetupKey::Accept(
+                            i.parse().ok()?,
+                            match sc {
+                                "fullscreen" => Scope::Fullscreen,
+                                "session" => Scope::Session,
+                                "permanent" => Scope::Permanent,
+                                _ => return None,
+                            },
+                        ),
+                        (Some("decline"), Some(i), None) => SetupKey::Decline(i.parse().ok()?),
+                        (Some("resetchange"), Some(i), None) => {
+                            SetupKey::ResetChange(i.parse().ok()?)
+                        }
+                        _ => return None,
+                    }
+                }
             };
             Some((t.parse().ok()?, k))
         })
@@ -334,6 +396,7 @@ pub struct Info {
     pub progress: f32,
     /// Test assistant: progress of the running step 0..1.
     pub step_progress: f32,
+    pub system: SystemInfo,
 }
 
 impl SetupMode {
@@ -456,7 +519,12 @@ impl SetupMode {
             }
             SetupKey::Assistant => self.start_assistant(s, log, now),
             SetupKey::Export => Outcome::Export,
-            SetupKey::Seen(_) | SetupKey::Skip | SetupKey::OpenFolder => Outcome::None,
+            SetupKey::Seen(_)
+            | SetupKey::Skip
+            | SetupKey::OpenFolder
+            | SetupKey::Accept(..)
+            | SetupKey::Decline(_)
+            | SetupKey::ResetChange(_) => Outcome::None,
         }
     }
 
@@ -733,6 +801,7 @@ impl SetupMode {
                 Some(Phase::Running { since }) => ((now - since) / STEP).clamp(0.0, 1.0) as f32,
                 _ => 0.0,
             },
+            system: SystemInfo::default(),
         }
     }
 }
@@ -778,7 +847,10 @@ pub fn panel(ctx: &egui::Context, m: &SetupMode, i: &Info) -> (Vec<SetupKey>, f3
                     ui.separator();
                     match &m.assistant {
                         Some(a) => assistant_ui(ui, a, i, &mut out),
-                        None => strategies_ui(ui, m, i, &mut out),
+                        None => {
+                            strategies_ui(ui, m, i, &mut out);
+                            system_ui(ui, &i.system, &mut out);
+                        }
                     }
                     if m.pro {
                         ui.separator();
@@ -882,6 +954,39 @@ fn strategies_ui(ui: &mut egui::Ui, m: &SetupMode, i: &Info, out: &mut Vec<Setup
     });
     if m.tuning == Tuning::Measuring {
         ui.add(egui::ProgressBar::new(i.progress).desired_height(6.0));
+    }
+}
+
+/// Proposed system changes and the permanent ones badline made (M13 S4).
+fn system_ui(ui: &mut egui::Ui, sys: &SystemInfo, out: &mut Vec<SetupKey>) {
+    if sys.proposals.is_empty() && sys.changes.is_empty() {
+        return;
+    }
+    ui.separator();
+    for (n, p) in sys.proposals.iter().enumerate() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&p.text).color(ACCENT));
+            for &sc in &p.scopes {
+                if ui.small_button(sc.label()).clicked() {
+                    out.push(SetupKey::Accept(n as u8, sc));
+                }
+            }
+            if ui.small_button("No").clicked() {
+                out.push(SetupKey::Decline(n as u8));
+            }
+        });
+    }
+    for (id, label) in &sys.changes {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("changed permanently: {label}")).color(DIM));
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Put the desktop's setting back")
+                .clicked()
+            {
+                out.push(SetupKey::ResetChange(*id));
+            }
+        });
     }
 }
 
@@ -1333,6 +1438,18 @@ mod tests {
         assert!(m.assistant.is_none());
         assert!(!log.active(), "capture ended");
         assert!(s.take_learned().is_none());
+    }
+
+    #[test]
+    fn script_parses_system_keys() {
+        assert_eq!(
+            parse_script("1:accept-0-session,2:decline-1,3:resetchange-7,4:accept-0-bogus"),
+            vec![
+                (1.0, SetupKey::Accept(0, Scope::Session)),
+                (2.0, SetupKey::Decline(1)),
+                (3.0, SetupKey::ResetChange(7)),
+            ]
+        );
     }
 
     #[test]

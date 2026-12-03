@@ -217,8 +217,9 @@ pub struct DisplayConfig {
     /// "auto", or a strategy to use whenever possible: "vrr", "lock", "cadence",
     /// "blend".
     pub sync: String,
-    /// Fullscreen may switch the display to a matching mode (50/100 Hz …) on
-    /// Windows/macOS; the desktop mode comes back when fullscreen ends.
+    /// Fullscreen may switch the display to a matching mode (50/100 Hz …); the
+    /// desktop mode comes back when fullscreen ends. On Wayland desktops only where
+    /// the user allowed it in the display setup (profile `allow`).
     pub match_refresh: bool,
     /// Per environment (`<connector> <monitor>|<mode>|window|fullscreen`).
     pub profiles: std::collections::BTreeMap<String, DisplayProfile>,
@@ -262,6 +263,13 @@ pub struct DisplayProfile {
     pub margin_ms: Option<f64>,
     /// Strategies judged as judder/tearing in the display setup's test assistant.
     pub excluded: Vec<String>,
+    /// System changes the user allowed here ("mode": switch the display mode on
+    /// entering fullscreen; M13 S4).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// Proposed system changes the user declined here ("mode", "vrr").
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub decline: Vec<String>,
 }
 
 impl DisplayProfile {
@@ -291,6 +299,7 @@ impl DisplayProfile {
             force: l.force.map(|k| k.name().to_string()),
             margin_ms: l.margin.map(|m| (m * 1e4).round() / 10.0),
             excluded: l.excluded.iter().map(|k| k.name().to_string()).collect(),
+            ..DisplayProfile::default()
         }
     }
 }

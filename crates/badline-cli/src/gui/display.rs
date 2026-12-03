@@ -115,11 +115,56 @@ fn compositor_output(name: &str) -> Option<Output> {
         return Some(o);
     }
     if let Some(sock) = std::env::var_os("SWAYSOCK") {
-        let json = sway_request(std::path::Path::new(&sock), 3)?;
+        let json = sway_request(std::path::Path::new(&sock), 3, "")?;
         return host::sway_outputs(&json)
             .into_iter()
             .find(|o| o.name == name);
     }
+    // KDE and GNOME (M13 S4): their own tools, only when the desktop is known.
+    match crate::timing::system::backend(|k| std::env::var(k).ok(), false) {
+        Some(crate::timing::system::Backend::Kde) => {
+            let j = super::system::run_argv(&["kscreen-doctor".into(), "-j".into()]).ok()?;
+            crate::timing::system::kde_outputs(&j)
+                .into_iter()
+                .find(|o| o.name == name)
+                .map(|o| o.output())
+        }
+        Some(crate::timing::system::Backend::Gnome) => super::system::gnome_state()
+            .ok()?
+            .monitors
+            .iter()
+            .find(|m| m.connector == name)
+            .map(|m| m.output()),
+        _ => None,
+    }
+}
+
+/// Hyprland socket request (`j/monitors`, `eval …`); `None` if not on Hyprland.
+#[cfg(target_os = "linux")]
+pub fn hypr_socket_request(request: &str) -> Option<String> {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+    let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let sock = std::path::Path::new(&runtime)
+        .join("hypr")
+        .join(sig)
+        .join(".socket.sock");
+    hypr_request(&sock, request)
+}
+
+/// Sway IPC message `kind` with `payload`; `None` if not on Sway.
+#[cfg(target_os = "linux")]
+pub fn sway_socket_request(kind: u32, payload: &str) -> Option<String> {
+    let sock = std::env::var_os("SWAYSOCK")?;
+    sway_request(std::path::Path::new(&sock), kind, payload)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn hypr_socket_request(_request: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn sway_socket_request(_kind: u32, _payload: &str) -> Option<String> {
     None
 }
 
@@ -141,13 +186,14 @@ fn hypr_request(sock: &std::path::Path, cmd: &str) -> Option<String> {
 
 /// i3/Sway IPC: magic, length, type, payload; answer in the same framing.
 #[cfg(target_os = "linux")]
-fn sway_request(sock: &std::path::Path, kind: u32) -> Option<String> {
+fn sway_request(sock: &std::path::Path, kind: u32, payload: &str) -> Option<String> {
     let mut s = std::os::unix::net::UnixStream::connect(sock).ok()?;
     s.set_read_timeout(Some(IPC_TIMEOUT)).ok()?;
     s.set_write_timeout(Some(IPC_TIMEOUT)).ok()?;
     let mut msg = b"i3-ipc".to_vec();
-    msg.extend_from_slice(&0u32.to_ne_bytes());
+    msg.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
     msg.extend_from_slice(&kind.to_ne_bytes());
+    msg.extend_from_slice(payload.as_bytes());
     s.write_all(&msg).ok()?;
     let mut head = [0u8; 14];
     s.read_exact(&mut head).ok()?;
@@ -177,10 +223,15 @@ fn read_edid(_monitor: &MonitorHandle, name: &str) -> Option<Vec<u8>> {
         .find_map(|p| std::fs::read(p.join("edid")).ok().filter(|d| !d.is_empty()))
 }
 
-/// Can the frontend switch display modes itself here? Windows and macOS (S2b);
-/// Wayland needs the compositor (a system change, S4).
-pub fn mode_switch_ok() -> bool {
-    cfg!(any(windows, target_os = "macos"))
+/// Can the frontend switch display modes here? Windows and macOS per process (S2b);
+/// Linux through the desktop (S4) – on Wayland only with the user's consent for the
+/// environment (`consent`), on X11 like Windows.
+pub fn mode_switch_ok(sys: &super::system::SystemRef, consent: bool) -> bool {
+    if cfg!(any(windows, target_os = "macos")) {
+        return true;
+    }
+    let s = sys.lock().unwrap();
+    s.can_mode() && (consent || !s.backend.is_some_and(|b| b.needs_consent()))
 }
 
 /// A switched display mode; dropping it restores the previous one.
@@ -193,10 +244,15 @@ pub struct ModeGuard {
     inner: os::Restore,
 }
 
-/// Switch `monitor` to `refresh` Hz at its current resolution (for this process
-/// only; restored on drop and by the OS when the process ends).
-pub fn switch_mode(monitor: &MonitorHandle, refresh: f64) -> Result<ModeGuard, String> {
-    let inner = os::switch(monitor, refresh)?;
+/// Switch `monitor` to `refresh` Hz at its current resolution for this session
+/// (restored on drop; on Windows/macOS also by the OS when the process ends, on
+/// Linux by the journal at the next start).
+pub fn switch_mode(
+    monitor: &MonitorHandle,
+    refresh: f64,
+    sys: &super::system::SystemRef,
+) -> Result<ModeGuard, String> {
+    let inner = os::switch(monitor, refresh, sys)?;
     Ok(ModeGuard {
         monitor: monitor.name().unwrap_or_default(),
         refresh,
@@ -204,15 +260,57 @@ pub fn switch_mode(monitor: &MonitorHandle, refresh: f64) -> Result<ModeGuard, S
     })
 }
 
+/// Linux: through the desktop, journaled (`super::system`).
 #[cfg(not(any(windows, target_os = "macos")))]
 mod os {
     use super::MonitorHandle;
+    use crate::gui::system::SystemRef;
 
-    pub struct Restore;
+    /// Undoes the journaled switch on drop.
+    pub struct Restore(SystemRef, u64);
 
-    pub fn switch(_monitor: &MonitorHandle, _refresh: f64) -> Result<Restore, String> {
-        Err("mode switching is not supported here".into())
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Ok(mut s) = self.0.lock() {
+                let _ = s.undo(self.1);
+            }
+        }
     }
+
+    pub fn switch(
+        monitor: &MonitorHandle,
+        refresh: f64,
+        sys: &SystemRef,
+    ) -> Result<Restore, String> {
+        let name = monitor.name().ok_or("monitor has no name")?;
+        let id = sys
+            .lock()
+            .unwrap()
+            .switch_mode(&name, refresh, false, None)?;
+        Ok(Restore(sys.clone(), id))
+    }
+}
+
+/// (device, w, h, Hz) of `monitor`'s current mode – Windows/macOS, for permanent
+/// switches through the journal.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn current_mode(_monitor: &MonitorHandle) -> Option<(String, u32, u32, f64)> {
+    None
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn set_mode_permanent(_device: &str, _w: u32, _h: u32, _refresh: f64) -> Result<(), String> {
+    Err("not supported here".into())
+}
+
+#[cfg(not(windows))]
+pub fn windows_vrr_get() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn windows_vrr_set(_value: Option<&str>) -> Result<(), String> {
+    Err("not supported here".into())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -233,6 +331,8 @@ fn read_edid(_monitor: &MonitorHandle, _name: &str) -> Option<Vec<u8>> {
 #[cfg(windows)]
 use win as os;
 #[cfg(windows)]
+pub use win::{current_mode, set_mode_permanent, windows_vrr_get, windows_vrr_set};
+#[cfg(windows)]
 use win::{os_output, read_edid};
 
 /// Windows: DXGI for exact (rational) refresh rates, GDI for the current mode and the
@@ -245,12 +345,14 @@ mod win {
         CreateDXGIFactory1, DXGI_ENUM_MODES, IDXGIFactory1, IDXGIOutput,
     };
     use windows::Win32::Graphics::Gdi::{
-        CDS_FULLSCREEN, CDS_TYPE, ChangeDisplaySettingsExW, DEVMODEW, DISP_CHANGE_SUCCESSFUL,
-        DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS,
-        ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW, EnumDisplaySettingsW,
+        CDS_FULLSCREEN, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
+        DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICEW, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH,
+        ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW,
+        EnumDisplaySettingsW,
     };
     use windows::Win32::System::Registry::{
-        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegGetValueW,
+        HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ,
+        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
     };
     use windows::Win32::UI::WindowsAndMessaging::EDD_GET_DEVICE_INTERFACE_NAME;
     use windows::core::{HSTRING, PCWSTR};
@@ -495,7 +597,11 @@ mod win {
         }
     }
 
-    pub fn switch(monitor: &MonitorHandle, refresh: f64) -> Result<Restore, String> {
+    pub fn switch(
+        monitor: &MonitorHandle,
+        refresh: f64,
+        _sys: &crate::gui::system::SystemRef,
+    ) -> Result<Restore, String> {
         let name = wide(&monitor.native_id());
         let mut cur = devmode();
         // SAFETY: as in `gdi_modes`.
@@ -520,10 +626,90 @@ mod win {
         }
         Ok(Restore(name))
     }
+
+    /// (device, w, h, Hz) of the current mode.
+    pub fn current_mode(monitor: &MonitorHandle) -> Option<(String, u32, u32, f64)> {
+        let name = monitor.native_id();
+        let mut cur = devmode();
+        // SAFETY: as in `gdi_modes`.
+        let ok = unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(wide(&name).as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut cur,
+            )
+        };
+        ok.as_bool().then(|| {
+            (
+                name,
+                cur.dmPelsWidth,
+                cur.dmPelsHeight,
+                cur.dmDisplayFrequency as f64,
+            )
+        })
+    }
+
+    /// Switch `device` to w×h@refresh and store it in the registry (survives
+    /// badline; undone through the journal).
+    pub fn set_mode_permanent(device: &str, w: u32, h: u32, refresh: f64) -> Result<(), String> {
+        let name = wide(device);
+        let gdi = gdi_modes(&name);
+        let list: Vec<(u32, u32, f64)> = gdi.iter().map(|m| (m.0, m.1, m.2 as f64)).collect();
+        let i = host::mode_for(&list, w, h, refresh.round())
+            .ok_or_else(|| format!("no {refresh:.2} Hz mode"))?;
+        let mut dm = gdi[i].3;
+        dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        // SAFETY: a mode from the device's own list.
+        let r = unsafe {
+            ChangeDisplaySettingsExW(
+                PCWSTR(name.as_ptr()),
+                Some(&dm),
+                None,
+                CDS_UPDATEREGISTRY,
+                None,
+            )
+        };
+        if r != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!("mode switch refused ({})", r.0));
+        }
+        Ok(())
+    }
+
+    const GPU_PREFS: &str = "Software\\Microsoft\\DirectX\\UserGpuPreferences";
+    const GPU_GLOBAL: &str = "DirectXUserGlobalSettings";
+
+    pub fn windows_vrr_get() -> Option<String> {
+        reg_string(HKEY_CURRENT_USER, GPU_PREFS, GPU_GLOBAL)
+    }
+
+    /// Write (or delete, `None`) the user's global DirectX settings string.
+    pub fn windows_vrr_set(value: Option<&str>) -> Result<(), String> {
+        let (k, v) = (HSTRING::from(GPU_PREFS), HSTRING::from(GPU_GLOBAL));
+        // SAFETY: NUL-terminated UTF-16 data with its byte length.
+        let r = unsafe {
+            match value {
+                Some(val) => {
+                    let data = wide(val);
+                    RegSetKeyValueW(
+                        HKEY_CURRENT_USER,
+                        &k,
+                        &v,
+                        REG_SZ.0,
+                        Some(data.as_ptr().cast()),
+                        (data.len() * 2) as u32,
+                    )
+                }
+                None => RegDeleteKeyValueW(HKEY_CURRENT_USER, &k, &v),
+            }
+        };
+        r.ok().map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(target_os = "macos")]
 use mac as os;
+#[cfg(target_os = "macos")]
+pub use mac::{current_mode, set_mode_permanent};
 #[cfg(target_os = "macos")]
 use mac::{os_output, os_vrr};
 
@@ -614,6 +800,14 @@ mod mac {
     }
 
     fn configure(display: u32, mode: &CGDisplayMode) -> Result<(), String> {
+        configure_with(display, mode, CGConfigureOption::ForAppOnly)
+    }
+
+    fn configure_with(
+        display: u32,
+        mode: &CGDisplayMode,
+        option: CGConfigureOption,
+    ) -> Result<(), String> {
         let mut cfg: CGDisplayConfigRef = std::ptr::null_mut();
         // SAFETY: standard begin/configure/complete sequence; ForAppOnly = reverted
         // when the process ends.
@@ -622,9 +816,7 @@ mod mac {
                 return Err("display configuration refused".into());
             }
             CGConfigureDisplayWithDisplayMode(cfg, display, Some(mode), None);
-            if CGCompleteDisplayConfiguration(cfg, CGConfigureOption::ForAppOnly)
-                != CGError::Success
-            {
+            if CGCompleteDisplayConfiguration(cfg, option) != CGError::Success {
                 return Err("mode switch refused".into());
             }
         }
@@ -640,7 +832,11 @@ mod mac {
         }
     }
 
-    pub fn switch(monitor: &MonitorHandle, refresh: f64) -> Result<Restore, String> {
+    pub fn switch(
+        monitor: &MonitorHandle,
+        refresh: f64,
+        _sys: &crate::gui::system::SystemRef,
+    ) -> Result<Restore, String> {
         let id = monitor.native_id();
         let cur = CGDisplayCopyDisplayMode(id).ok_or("current display mode unknown")?;
         let (w, h) = (
@@ -653,5 +849,26 @@ mod mac {
             .ok_or_else(|| format!("no {refresh:.2} Hz mode"))?;
         configure(id, &all[i].3)?;
         Ok(Restore(id, cur))
+    }
+    /// (display id, w, h, Hz) of the current mode.
+    pub fn current_mode(monitor: &MonitorHandle) -> Option<(String, u32, u32, f64)> {
+        let id = monitor.native_id();
+        let cur = CGDisplayCopyDisplayMode(id)?;
+        Some((
+            id.to_string(),
+            CGDisplayMode::pixel_width(Some(&cur)) as u32,
+            CGDisplayMode::pixel_height(Some(&cur)) as u32,
+            CGDisplayMode::refresh_rate(Some(&cur)),
+        ))
+    }
+
+    /// Switch display `device` (id) permanently (undone through the journal).
+    pub fn set_mode_permanent(device: &str, w: u32, h: u32, refresh: f64) -> Result<(), String> {
+        let id: u32 = device.parse().map_err(|_| "bad display id")?;
+        let all = modes(id, 0.0);
+        let list: Vec<(u32, u32, f64)> = all.iter().map(|m| (m.0, m.1, m.2)).collect();
+        let i = host::mode_for(&list, w, h, refresh)
+            .ok_or_else(|| format!("no {refresh:.2} Hz mode"))?;
+        configure_with(id, &all[i].3, CGConfigureOption::Permanently)
     }
 }
