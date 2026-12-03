@@ -261,6 +261,8 @@ pub enum Cmd {
     /// Insert an empty tape that will be saved as this file.
     BlankTape(PathBuf),
     EjectTape,
+    /// Forget the tape's unsaved recording (the write-back prompt's Discard).
+    DiscardTape,
     /// Press a datasette key.
     TapeKey(badline_core::c64::datasette::Button),
     /// Wind the tape back to its start at once.
@@ -776,7 +778,7 @@ impl Emu {
                     seconds: t.seconds(),
                     length: t.length_seconds(),
                     counter: t.counter(),
-                    modified: t.modified,
+                    modified: t.unsaved(),
                 }
             }),
             states_gen: self.states_gen,
@@ -1004,6 +1006,10 @@ impl Emu {
                 Ok(())
             }
             Cmd::SaveTape => self.save_tape(),
+            Cmd::DiscardTape => {
+                self.c64.bus.tape.modified = false;
+                Ok(())
+            }
             Cmd::Save(dev) => self.save(dev),
             Cmd::Discard(dev) => {
                 self.discard(dev);

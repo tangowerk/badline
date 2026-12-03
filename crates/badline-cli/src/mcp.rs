@@ -1618,7 +1618,7 @@ fn tape_state(m: &C64) -> String {
         t.seconds(),
         t.length_seconds(),
         t.counter(),
-        if t.modified {
+        if t.unsaved() {
             ", recorded (unsaved)"
         } else {
             ""

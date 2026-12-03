@@ -166,6 +166,12 @@ impl Datasette {
         self.inserted
     }
 
+    /// Recorded since insert or the last save, including a recording that is not
+    /// spliced into the tape yet (RECORD still down).
+    pub fn unsaved(&self) -> bool {
+        self.modified || self.rec.as_ref().is_some_and(|r| !r.pulses.is_empty())
+    }
+
     pub fn button(&self) -> Button {
         self.button
     }
@@ -710,6 +716,10 @@ mod tests {
             t += len;
         }
         d.port_pins(0x08, t);
+        assert!(
+            !d.modified && d.unsaved(),
+            "pending recording counts as unsaved"
+        );
         d.press(Button::Stop, t + 50);
         let tap = d.to_tap(t + 50);
         assert_eq!(tap.pulses, vec![100, 256, 512, 768, 512, 49]);
