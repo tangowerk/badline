@@ -63,6 +63,8 @@ pub struct Renderer {
     pub software: bool,
     /// Presentation feedback (Wayland), set by the app after creation.
     pub feedback: Option<super::presented::PresentFeedback>,
+    /// The surface supports mailbox presentation (used for VRR).
+    mailbox: bool,
     /// Number of the last presented image (counts every present; feedback and the
     /// presentation log refer to it).
     pub presents: u64,
@@ -103,6 +105,10 @@ impl Renderer {
         config.present_mode = wgpu::PresentMode::AutoVsync;
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
+        let mailbox = surface
+            .get_capabilities(&adapter)
+            .present_modes
+            .contains(&wgpu::PresentMode::Mailbox);
 
         let srgb = config.format.is_srgb();
         let palette = shader_palette(colodore(PaletteParams::default()), srgb);
@@ -183,6 +189,7 @@ impl Renderer {
             software: info.device_type == wgpu::DeviceType::Cpu,
             feedback: None,
             presents: 0,
+            mailbox,
             window,
             egui,
             surface,
@@ -209,6 +216,22 @@ impl Renderer {
         if w > 0 && h > 0 {
             self.config.width = w;
             self.config.height = h;
+            self.surface.configure(&self.device, &self.config);
+        }
+    }
+
+    /// Mailbox instead of FIFO presentation (VRR with our own present pacing: FIFO
+    /// holds each commit until the previous image's frame callback, so the flips
+    /// lag ~one refresh behind the presents and drift against their grid).
+    /// Reconfigures only on a change; ignored without mailbox support.
+    pub fn set_mailbox(&mut self, on: bool) {
+        let mode = if on && self.mailbox {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        };
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
             self.surface.configure(&self.device, &self.config);
         }
     }
