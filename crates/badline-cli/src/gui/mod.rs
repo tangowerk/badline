@@ -887,6 +887,26 @@ impl App {
                 self.shared.notice(format!("picture: {next}"));
             }
             Hot::SaveState => self.send(Cmd::SaveState),
+            Hot::VolumeUp | Hot::VolumeDown => {
+                let v = self.cfg.audio.volume.min(100) as i32;
+                let step = if h == Hot::VolumeUp { 10 } else { -10 };
+                self.cfg.audio.volume = (v + step).clamp(0, 100) as u8;
+                self.cfg.audio.mute = false;
+                self.send(Cmd::Volume(ui::volume(&self.cfg)));
+                self.save_config();
+                self.shared
+                    .notice(format!("volume {} %", self.cfg.audio.volume));
+            }
+            Hot::Mute => {
+                self.cfg.audio.mute = !self.cfg.audio.mute;
+                self.send(Cmd::Volume(ui::volume(&self.cfg)));
+                self.save_config();
+                self.shared.notice(if self.cfg.audio.mute {
+                    "sound off".into()
+                } else {
+                    format!("sound on ({} %)", self.cfg.audio.volume)
+                });
+            }
             Hot::LoadState(n) => {
                 let st = self.status();
                 self.ui
