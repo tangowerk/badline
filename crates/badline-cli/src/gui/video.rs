@@ -58,6 +58,9 @@ pub struct Renderer {
     palette: [[f32; 4]; 16],
     pub crop: Crop,
     pub integer: bool,
+    /// GPU adapter (name, backend) and whether it is a software rasterizer.
+    pub adapter: String,
+    pub software: bool,
 }
 
 impl Renderer {
@@ -175,7 +178,10 @@ impl Renderer {
             ],
         });
         let egui = egui_wgpu::Renderer::new(&device, config.format, Default::default());
+        let info = adapter.get_info();
         Ok(Renderer {
+            adapter: format!("{} ({:?})", info.name, info.backend),
+            software: info.device_type == wgpu::DeviceType::Cpu,
             window,
             egui,
             surface,
