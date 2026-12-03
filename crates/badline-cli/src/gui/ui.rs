@@ -138,6 +138,8 @@ struct Prompt {
     devs: Vec<(u8, Option<PathBuf>)>,
     /// The cartridge's flash changed: its file (if any).
     cart: Option<Option<PathBuf>>,
+    /// The datasette recorded since the last save: its file (if any).
+    tape: Option<Option<PathBuf>>,
     then: Pending,
 }
 
@@ -232,21 +234,27 @@ impl Ui {
     }
 
     /// Send `cmd`, or first ask about unsaved disks in `devs` (and the cartridge's
-    /// flash if `cart`).
-    fn guarded(&mut self, st: &Status, devs: &[u8], cart: bool, then: Pending) {
+    /// flash if `cart`, the tape's recording if `tape`).
+    fn guarded(&mut self, st: &Status, devs: &[u8], cart: bool, tape: bool, then: Pending) {
         let dirty: Vec<(u8, Option<PathBuf>)> = devs
             .iter()
             .filter(|&&d| st.drives[(d - 8) as usize].modified)
             .map(|&d| (d, st.drives[(d - 8) as usize].media.clone()))
             .collect();
         let cart = (cart && st.cart_modified).then(|| st.cart_path.clone());
-        if dirty.is_empty() && cart.is_none() {
+        let tape = st
+            .tape
+            .as_ref()
+            .filter(|t| tape && t.modified)
+            .map(|t| t.path.clone());
+        if dirty.is_empty() && cart.is_none() && tape.is_none() {
             self.release(then);
         } else {
             self.open = true;
             self.prompt = Some(Prompt {
                 devs: dirty,
                 cart,
+                tape,
                 then,
             });
         }
@@ -265,7 +273,7 @@ impl Ui {
 
     /// Ask before quitting when disks have unsaved changes.
     pub fn request_quit(&mut self, st: &Status) {
-        self.guarded(st, &[8, 9], true, Pending::Quit);
+        self.guarded(st, &[8, 9], true, true, Pending::Quit);
     }
 
     /// Autostart `path` (asks first if it replaces a changed disk in #8).
@@ -290,7 +298,7 @@ impl Ui {
 
     /// Load a saved state (asks first about changed disks and flash it replaces).
     pub fn request_load_state(&mut self, st: &Status, which: super::states::Which) {
-        self.guarded(st, &[8, 9], true, Pending::Emu(Cmd::LoadState(which)));
+        self.guarded(st, &[8, 9], true, true, Pending::Emu(Cmd::LoadState(which)));
     }
 
     pub fn request_open(&mut self, st: &Status, path: PathBuf) {
@@ -299,7 +307,8 @@ impl Ui {
         };
         let devs: &[u8] = if has_ext(&path, &DISK_EXT) { &[8] } else { &[] };
         let cart = has_ext(&path, &["crt"]);
-        self.guarded(st, devs, cart, Pending::Emu(Cmd::Open(path)));
+        let tape = has_ext(&path, &["tap"]);
+        self.guarded(st, devs, cart, tape, Pending::Emu(Cmd::Open(path)));
     }
 
     /// Draw everything for one frame; returns the actions taken.
@@ -570,10 +579,14 @@ impl Ui {
             if let Some(path) = &p.cart {
                 ui.label(format!("Cartridge flash: {}", name(path)));
             }
+            if let Some(path) = &p.tape {
+                ui.label(format!("Tape recording: {}", name(path)));
+            }
             ui.label(
                 RichText::new(
                     "Save writes the files back (a D64 that is no longer clean becomes a G64 \
-                     next to it; the cartridge's flash goes into its CRT).",
+                     next to it; the cartridge's flash goes into its CRT, a recording into \
+                     its TAP).",
                 )
                 .color(MUTED)
                 .small(),
@@ -581,7 +594,8 @@ impl Ui {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let can_save = p.devs.iter().all(|(_, p)| p.is_some())
-                    && p.cart.as_ref().is_none_or(|c| c.is_some());
+                    && p.cart.as_ref().is_none_or(|c| c.is_some())
+                    && p.tape.as_ref().is_none_or(|t| t.is_some());
                 if ui
                     .add_enabled(can_save, egui::Button::new(px("Save", 15.0)).fill(LBLUE))
                     .clicked()
@@ -614,6 +628,13 @@ impl Ui {
                     Cmd::SaveCart
                 } else {
                     Cmd::DiscardCart
+                });
+            }
+            if p.tape.is_some() {
+                self.emu(if save {
+                    Cmd::SaveTape
+                } else {
+                    Cmd::DiscardTape
                 });
             }
             self.release(p.then);
@@ -820,7 +841,7 @@ impl Ui {
                 {
                     cfg.add_recent(&p);
                     self.actions.push(Action::Config);
-                    self.emu(Cmd::InsertTape(p));
+                    self.guarded(st, &[], false, true, Pending::Emu(Cmd::InsertTape(p)));
                     self.page = Page::Drives;
                 }
                 for dev in [8u8, 9] {
@@ -892,7 +913,7 @@ impl Ui {
                     }
                 }
                 if ui.button(px("Eject (power cycle)", 14.0)).clicked() {
-                    self.guarded(st, &[], true, Pending::Emu(Cmd::EjectCart));
+                    self.guarded(st, &[], true, false, Pending::Emu(Cmd::EjectCart));
                 }
             });
         }
@@ -920,7 +941,7 @@ impl Ui {
             });
             if let Some(i) = pick {
                 let p = path.clone();
-                self.guarded(st, &[8, 9], false, Pending::Emu(Cmd::OpenT64(p, i)));
+                self.guarded(st, &[8, 9], false, false, Pending::Emu(Cmd::OpenT64(p, i)));
             }
         }
     }
@@ -940,7 +961,7 @@ impl Ui {
         self.pick_for = None;
         self.page = Page::Drives;
         self.list_dev = dev;
-        self.guarded(st, &[dev], false, Pending::Emu(Cmd::Insert(dev, p)));
+        self.guarded(st, &[dev], false, false, Pending::Emu(Cmd::Insert(dev, p)));
     }
 
     fn drives_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
@@ -1121,7 +1142,13 @@ impl Ui {
                         if r.clicked() && d.mode != mode {
                             cfg.drives.set_mode(dev, mode);
                             self.actions.push(Action::Config);
-                            self.guarded(st, &[dev], false, Pending::Emu(Cmd::SetDrive(dev, mode)));
+                            self.guarded(
+                                st,
+                                &[dev],
+                                false,
+                                false,
+                                Pending::Emu(Cmd::SetDrive(dev, mode)),
+                            );
                         }
                     }
                 });
@@ -1188,7 +1215,7 @@ impl Ui {
                         .add_enabled(d.has_disk, egui::Button::new(px("Eject", 14.0)))
                         .clicked()
                     {
-                        self.guarded(st, &[dev], false, Pending::Emu(Cmd::Eject(dev)));
+                        self.guarded(st, &[dev], false, false, Pending::Emu(Cmd::Eject(dev)));
                     }
                     let can_protect = d.has_disk && d.media.as_ref().is_none_or(|p| p.is_file());
                     if ui
