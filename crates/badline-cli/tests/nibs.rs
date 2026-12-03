@@ -70,6 +70,12 @@ const NIBS: &[(&str, &str, &str, u64)] = &[
         "Rainbow Arts",
         150 * M,
     ),
+    (
+        "color-me",
+        "color_memindscape_1985.nbz",
+        "sync lengths",
+        150 * M,
+    ),
 ];
 
 #[test]
