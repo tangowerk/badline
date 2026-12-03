@@ -46,7 +46,8 @@ badline game.d64           # autostart a disk (.d64/.g64/.scp/.p64/.nib/.nbz), a
 ```
 
 Files can also be dropped onto the window; zip and 7z archives are browsed like
-folders (an archive with a single C64 medium starts it right away). The picture is
+folders (an archive with a single C64 medium starts it right away; on the command
+line `game.zip/disk2.d64` picks one of several). The picture is
 scaled sharply at the PAL pixel aspect (`--integer-scale`,
 `--crop visible|full|window`). badline measures the display and picks the smoothest
 way to show 50 Hz frames on it: on a display running at about 100 Hz (or 50, 150 …)
