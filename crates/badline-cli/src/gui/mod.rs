@@ -613,6 +613,10 @@ impl App {
             self.under_base = status.underruns;
         }
         let steady = self.steady_since.elapsed() > Duration::from_secs(3);
+        if !steady {
+            // Dropouts while the device starts up or speed settles don't count.
+            self.under_base = status.underruns;
+        }
         let facts = syscheck::Facts {
             dos_rom: status.dos_rom,
             has_audio: status.has_audio,

@@ -92,7 +92,7 @@ impl Hot {
             Hot::PowerCycle => (&["Ctrl+Shift+F12"], ""),
             Hot::Pause => (&["Pause", "Alt+P"], ""),
             Hot::Screenshot => (&["Ctrl+F11"], ""),
-            Hot::Paste => (&["Ctrl+V"], ""),
+            Hot::Paste => (&["Shift+Insert"], ""),
             Hot::TapePlay => (&["Ctrl+F9"], ""),
             Hot::TapeStop => (&["Ctrl+F10"], ""),
             Hot::CycleCrop => (&["Alt+F11"], ""),
@@ -107,6 +107,8 @@ pub struct Chord {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
+    /// Super / Windows / Command key.
+    pub logo: bool,
     pub key: KeyCode,
 }
 
@@ -116,6 +118,7 @@ impl Chord {
             ctrl: mods.control_key(),
             shift: mods.shift_key(),
             alt: mods.alt_key(),
+            logo: mods.super_key(),
             key,
         }
     }
@@ -125,6 +128,7 @@ impl Chord {
             ctrl: false,
             shift: false,
             alt: false,
+            logo: false,
             key: KeyCode::F12,
         };
         let mut key = None;
@@ -133,6 +137,7 @@ impl Chord {
                 "ctrl" => c.ctrl = true,
                 "shift" => c.shift = true,
                 "alt" => c.alt = true,
+                "super" | "win" | "cmd" | "meta" | "logo" => c.logo = true,
                 _ => key = Some(key_by_name(part)?),
             }
         }
@@ -143,6 +148,7 @@ impl Chord {
     pub fn text(&self) -> String {
         let mut s = String::new();
         for (on, m) in [
+            (self.logo, "Super+"),
             (self.ctrl, "Ctrl+"),
             (self.alt, "Alt+"),
             (self.shift, "Shift+"),
@@ -345,6 +351,8 @@ mod tests {
             "Pause",
             "Alt+F11",
             "Ctrl+0",
+            "Super+V",
+            "Super+Ctrl+X",
         ] {
             assert_eq!(Chord::parse(s).unwrap().text(), s);
         }
@@ -352,6 +360,7 @@ mod tests {
             Chord::parse("shift+ctrl+f12").unwrap().text(),
             "Ctrl+Shift+F12"
         );
+        assert_eq!(Chord::parse("cmd+v").unwrap().text(), "Super+V");
         assert!(Chord::parse("Ctrl+").is_none());
         assert!(Chord::parse("Hyper+X").is_none());
     }
@@ -367,6 +376,8 @@ mod tests {
             Some(Hot::PowerCycle)
         );
         assert_eq!(c.action_for_key(ch("Alt+P")), Some(Hot::Pause));
+        assert_eq!(c.action_for_key(ch("Shift+Insert")), Some(Hot::Paste));
+        assert_eq!(c.action_for_key(ch("Ctrl+V")), None);
         assert_eq!(c.action_for_key(ch("Ctrl+P")), None);
         assert_eq!(c.action_for_key(ch("F1")), None);
         c.set_chords(Hot::Warp, vec!["Ctrl+W".into()]);
