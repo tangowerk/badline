@@ -799,7 +799,13 @@ impl State {
                 return Ok(m.screen_text().join("\n"));
             }
             "load_file" => {
-                let path = str_arg(a, "path")?;
+                // A medium inside a zip/7z (`game.zip`, `game.zip/disk2.d64`) is extracted first.
+                let path = crate::archive::resolve(
+                    std::path::Path::new(&str_arg(a, "path")?),
+                    &crate::archive::MEDIA_EXT,
+                )?
+                .to_string_lossy()
+                .into_owned();
                 let addr = opt_addr(a, "address")?;
                 let is_prg = path.to_ascii_lowercase().ends_with(".prg");
                 let mut out = String::new();
@@ -1293,7 +1299,18 @@ impl State {
                     return Err("device must be 8 or 9".into());
                 }
                 let mut out = String::new();
-                let path = a.get("path").and_then(Value::as_str);
+                let resolved = a
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(|p| {
+                        crate::archive::resolve(
+                            std::path::Path::new(p),
+                            &["d64", "g64", "scp", "p64", "nib", "nbz"],
+                        )
+                    })
+                    .transpose()?
+                    .map(|p| p.to_string_lossy().into_owned());
+                let path = resolved.as_deref();
                 let traps = a.get("traps").and_then(Value::as_bool);
                 let want_vdrive = flag("vdrive")
                     || path.is_some_and(|p| std::path::Path::new(p).is_dir())
@@ -1643,7 +1660,7 @@ fn all_tools() -> Value {
     json!([
         {"name":"machine_reset","description":"Reset or switch the machine (breakpoints are kept). machine: 'c64' (default if ROMs present) or 'bare'. C64: reset button (RAM kept), power_on=true for a cold start, boot=true runs to READY. and returns the screen. Bare: CPU registers cleared, PC=$0000; clear_memory; hardware_reset runs the 7-cycle reset sequence via $FFFC.",
          "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"sid":{"type":"string","enum":["6581","8580"],"description":"SID chip revision: 6581 (default at power-on) or 8580"},"board":{"type":"string","enum":["auto","250407","250469","off"],"description":"Board audio output stage: auto (default; 6581 → 250407, 8580 → 250469) or off (chip output, AC coupled only)"},"digiboost":{"type":"boolean","description":"8580 digi boost (mixer DC hardware mod: $D418 sample playback audible); default off"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
-        {"name":"load_file","description":"Load a binary, .prg, .t64, .tap, .crt, .sid, .d64, .g64, .scp, .p64, .nib or .nbz from the local filesystem. A .tap goes into the datasette at its start; run=true types LOAD, presses PLAY and returns once the load runs (turbo loaders included; plain KERNAL tapes get RUN typed) – tool tape for keys/state. A .crt cartridge is plugged in and the machine reset (it stays in across machine_reset power_on; tool cart shows/ejects it). A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). Optionally set PC.",
+        {"name":"load_file","description":"Load a binary, .prg, .t64, .tap, .crt, .sid, .d64, .g64, .scp, .p64, .nib or .nbz from the local filesystem. A .tap goes into the datasette at its start; run=true types LOAD, presses PLAY and returns once the load runs (turbo loaders included; plain KERNAL tapes get RUN typed) – tool tape for keys/state. A .crt cartridge is plugged in and the machine reset (it stays in across machine_reset power_on; tool cart shows/ejects it). A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). A zip/7z holding exactly one medium, or `archive.zip/member` for one of several, is extracted first. Optionally set PC.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"entry":{"type":"integer"},"device":{"type":"integer","enum":[8,9]}},"required":["path"]}},
         {"name":"cart","description":"C64 expansion-port cartridge: shows the plugged cartridge (type, banks, current bank, GAME/EXROM lines, unsaved flash changes); save=path writes EasyFlash/Retro Replay flash contents as a CRT (overwrite=true to replace an existing file, e.g. the loaded image); eject=true pulls it out and resets. Plug one in with load_file(.crt).",
          "inputSchema":{"type":"object","properties":{"eject":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"}}}},

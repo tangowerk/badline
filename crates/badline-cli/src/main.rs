@@ -418,46 +418,58 @@ fn main() -> ExitCode {
             save_tap,
             load_state,
             save_state,
-        } => c64(
-            (prg.as_deref().map(|p| (p, t64_entry)), cart.as_deref()),
-            text.as_deref(),
-            cycles,
-            roms.as_deref(),
-            ((sid, board, digiboost), [port1, port2]),
-            wav.as_deref().map(|p| (p, rate)),
-            &DiskOpts {
-                disk,
-                vdrive,
-                no_traps,
-                drive,
-                autoload,
-                dos,
-                write_protect,
-                save_disk,
-                save_cart,
-                rpm,
-                ideal_drive,
-                drive_seed,
-                tap,
-                ideal_tape,
-                save_tap,
-                load_state,
-                save_state,
-            },
-        )
-        .and_then(|m| match screenshot {
-            Some(path) => {
-                let png = screenshot::png(
-                    &m.bus.vic.last_frame[..],
-                    screenshot::Crop::by_name(&crop)?,
-                    scale,
-                )?;
-                std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
-                eprintln!("screenshot: {}", path.display());
-                Ok(())
-            }
-            None => Ok(()),
-        }),
+        } => (|| {
+            // Media may sit inside zip/7z archives (`game.zip` or `game.zip/disk2.d64`).
+            let arc = |p: Option<PathBuf>, exts: &[&str]| {
+                p.map(|p| badline_cli::archive::resolve(&p, exts))
+                    .transpose()
+            };
+            let prg = arc(prg.map(PathBuf::from), &["prg", "t64"])?
+                .map(|p| p.to_string_lossy().into_owned());
+            let cart = arc(cart, &["crt"])?;
+            let disk = arc(disk, &["d64", "g64", "scp", "p64", "nib", "nbz"])?;
+            let tap = arc(tap, &["tap"])?;
+            c64(
+                (prg.as_deref().map(|p| (p, t64_entry)), cart.as_deref()),
+                text.as_deref(),
+                cycles,
+                roms.as_deref(),
+                ((sid, board, digiboost), [port1, port2]),
+                wav.as_deref().map(|p| (p, rate)),
+                &DiskOpts {
+                    disk,
+                    vdrive,
+                    no_traps,
+                    drive,
+                    autoload,
+                    dos,
+                    write_protect,
+                    save_disk,
+                    save_cart,
+                    rpm,
+                    ideal_drive,
+                    drive_seed,
+                    tap,
+                    ideal_tape,
+                    save_tap,
+                    load_state,
+                    save_state,
+                },
+            )
+            .and_then(|m| match screenshot {
+                Some(path) => {
+                    let png = screenshot::png(
+                        &m.bus.vic.last_frame[..],
+                        screenshot::Crop::by_name(&crop)?,
+                        scale,
+                    )?;
+                    std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+                    eprintln!("screenshot: {}", path.display());
+                    Ok(())
+                }
+                None => Ok(()),
+            })
+        })(),
         Cmd::Sid {
             file,
             song,
@@ -468,15 +480,17 @@ fn main() -> ExitCode {
             wav,
             rate,
             roms,
-        } => sid(
-            &file,
-            song,
-            seconds,
-            (model, board, digiboost),
-            wav,
-            rate,
-            roms.as_deref(),
-        ),
+        } => badline_cli::archive::resolve(&file, &["sid"]).and_then(|file| {
+            sid(
+                &file,
+                song,
+                seconds,
+                (model, board, digiboost),
+                wav,
+                rate,
+                roms.as_deref(),
+            )
+        }),
         Cmd::Roms { action, dir } => {
             let dir = roms::resolve_dir(dir.as_deref());
             match action {
