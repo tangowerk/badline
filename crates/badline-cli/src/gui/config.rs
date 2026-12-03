@@ -237,8 +237,8 @@ pub struct DisplayConfig {
     /// Black frame insertion on fixed refresh rates with ≥ 2 refreshes per C64
     /// frame (100 Hz, 150 Hz …; flickers).
     pub bfi: bool,
-    /// How much of the brightness BFI loses is given back (0 = none … 1 = all;
-    /// very bright colours clip).
+    /// How much of the brightness BFI loses is given back (0 = none, 1 = all in
+    /// theory, up to 2 for slow panels; bright colours clip).
     pub bfi_compensation: f32,
     /// BFI with ≥ 4 refreshes per frame (200 Hz+) as a rolling scan (experimental).
     pub rolling_scan: bool,

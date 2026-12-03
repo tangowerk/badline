@@ -1408,8 +1408,12 @@ impl Ui {
                 ui.label("Brightness compensation");
                 changed |= ui
                     .add(
-                        egui::Slider::new(&mut cfg.display.bfi_compensation, 0.0..=1.0)
-                            .show_value(false),
+                        egui::Slider::new(&mut cfg.display.bfi_compensation, 0.0..=2.0)
+                            .custom_formatter(|v, _| format!("{:.0} %", v * 100.0)),
+                    )
+                    .on_hover_text(
+                        "100 % gives back what the black refreshes take. Slow (VA) panels \
+                         lose more – up to 200 % helps there; bright colours then clip.",
                     )
                     .changed();
             });
