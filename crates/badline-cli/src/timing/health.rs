@@ -150,11 +150,14 @@ impl Health {
             if off as f64 > VRR_MAX_OFF * iv.len() as f64 {
                 return Some(Verdict::Failed(kind, "display does not follow the frames"));
             }
-            // Snapped to the fixed grid: the intervals look even but run at the
-            // grid's rate (100 Hz grid: 20.00 ms instead of 19.95 ms per frame).
+            // Even intervals at another rate: snapped to a fixed grid (100 Hz grid:
+            // 20.00 ms instead of 19.95 ms per frame) or paced by someone else.
             let mean = self.span() / iv.len() as f64;
             if ((mean - want) / want).abs() > VRR_RATE_DEV {
-                return Some(Verdict::Failed(kind, "display stays on its fixed grid"));
+                return Some(Verdict::Failed(
+                    kind,
+                    "display does not run at the frame rate",
+                ));
             }
             return None;
         }
@@ -327,7 +330,7 @@ mod tests {
             v,
             Some(Verdict::Failed(
                 Kind::Vrr,
-                "display stays on its fixed grid"
+                "display does not run at the frame rate"
             ))
         );
     }

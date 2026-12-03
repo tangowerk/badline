@@ -231,19 +231,29 @@ impl Renderer {
         self.device.limits().max_texture_dimension_2d as usize
     }
 
-    /// Draw `older` blended towards `newer` by `w` (0 = older only) – or a black
-    /// window without frames – with the egui output on top. Returns false when
-    /// nothing was presented (window hidden, surface being rebuilt).
-    pub fn render(&mut self, frames: Option<(&Frame, &Frame, f32)>, ui: UiPaint) -> bool {
-        let tex = match self.surface.get_current_texture() {
+    /// Wait for the next swapchain image (with FIFO presentation this returns when
+    /// the display released the previous one – the VSync clock's observation point).
+    /// `None` when nothing can be drawn (window hidden, surface being rebuilt).
+    pub fn acquire(&mut self) -> Option<wgpu::SurfaceTexture> {
+        match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(t)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                return false;
+                None
             }
-            _ => return false,
-        };
+            _ => None,
+        }
+    }
+
+    /// Draw `older` blended towards `newer` by `w` (0 = older only) – or a black
+    /// picture without frames – with the egui output on top, into `tex`, and present.
+    pub fn render(
+        &mut self,
+        tex: wgpu::SurfaceTexture,
+        frames: Option<(&Frame, &Frame, f32)>,
+        ui: UiPaint,
+    ) {
         let (older, newer, w) = match frames {
             Some(f) => f,
             None => {
@@ -272,12 +282,10 @@ impl Renderer {
         self.queue
             .write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&u));
         self.draw(tex, true, ui);
-        true
     }
 
-    fn present_ui_only(&mut self, tex: wgpu::SurfaceTexture, ui: UiPaint) -> bool {
+    fn present_ui_only(&mut self, tex: wgpu::SurfaceTexture, ui: UiPaint) {
         self.draw(tex, false, ui);
-        true
     }
 
     fn draw(&mut self, tex: wgpu::SurfaceTexture, picture: bool, ui: UiPaint) {

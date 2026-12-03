@@ -210,6 +210,64 @@ impl Default for UiConfig {
     }
 }
 
+/// Display timing (M13): strategy override and what was measured per environment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayConfig {
+    /// "auto", or a strategy to use whenever possible: "vrr", "lock", "cadence",
+    /// "blend".
+    pub sync: String,
+    /// Per environment (`<connector> <monitor>|<mode>|window|fullscreen`).
+    pub profiles: std::collections::BTreeMap<String, DisplayProfile>,
+}
+
+impl Default for DisplayConfig {
+    fn default() -> Self {
+        DisplayConfig {
+            sync: "auto".into(),
+            profiles: Default::default(),
+        }
+    }
+}
+
+impl DisplayConfig {
+    pub fn force(&self) -> Option<crate::timing::Kind> {
+        crate::timing::Kind::by_name(&self.sync)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DisplayProfile {
+    /// Measured refresh rate (Hz).
+    pub refresh: Option<f64>,
+    /// Strategies that did not hold here ("vrr", "lock", …).
+    pub failed: Vec<String>,
+    /// The strategy last used (informational).
+    pub strategy: String,
+}
+
+impl DisplayProfile {
+    pub fn learned(&self) -> crate::timing::host::Learned {
+        crate::timing::host::Learned {
+            refresh: self.refresh,
+            failed: self
+                .failed
+                .iter()
+                .filter_map(|k| crate::timing::Kind::by_name(k))
+                .collect(),
+        }
+    }
+
+    pub fn from_learned(l: &crate::timing::host::Learned, strategy: String) -> Self {
+        DisplayProfile {
+            refresh: l.refresh,
+            failed: l.failed.iter().map(|k| k.name().to_string()).collect(),
+            strategy,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -218,6 +276,7 @@ pub struct Config {
     pub machine: MachineConfig,
     pub input: InputConfig,
     pub video: VideoConfig,
+    pub display: DisplayConfig,
     pub audio: AudioConfig,
     pub drives: DrivesConfig,
     /// ROM directory chosen in the ROM dialog (else the usual lookup).

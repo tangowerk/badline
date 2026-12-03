@@ -3,15 +3,18 @@
 //!
 //! Threads: the emulation thread ([`emu`]) runs the C64 at PAL speed and publishes
 //! frames and a status snapshot; the main thread runs the winit event loop, renders
-//! per VSync (picture + egui) and forwards input. 50 Hz frames on other refresh rates
-//! are blended by time ([`crate::timing`]).
+//! per VSync (picture + egui) and forwards input. Which frame each refresh shows and
+//! how fast the emulation runs is decided by the display sync ([`sync`],
+//! [`crate::timing`]): VSync lock, VRR, or blending by time as the fallback.
 
 pub mod config;
+pub mod display;
 pub mod emu;
 pub mod hotkeys;
 pub mod keymap;
 pub mod pads;
 pub mod sound;
+pub mod sync;
 pub mod syscheck;
 pub mod ui;
 pub mod video;
@@ -42,6 +45,9 @@ use ui::{Action, RomAction, RomDialog, Ui, View};
 const BLEND_DELAY: Duration = Duration::from_micros(19_950);
 /// How long a notice stays in the status line.
 const MESSAGE_TIME: Duration = Duration::from_secs(8);
+
+/// Display environment signature: monitor name, size, refresh (mHz), fullscreen.
+type EnvSig = (Option<String>, (u32, u32), Option<u32>, bool);
 
 /// Command-line options; given ones override the config for this session only.
 pub struct Options {
@@ -105,6 +111,12 @@ pub fn run(opts: Options) -> Result<(), String> {
         steady_since: Instant::now(),
         fps: 0.0,
         stat_t: Instant::now(),
+        env: None,
+        env_check: true,
+        was_running: false,
+        vrr_shown: None,
+        sync_label: String::new(),
+        sync_stats: std::env::var_os("BADLINE_GUI_STATS").is_some(),
         error: None,
         exit: false,
     };
@@ -165,6 +177,18 @@ struct App {
     stat_t: Instant,
     /// Display refresh rate (updated with the fps counter).
     refresh_hz: Option<f32>,
+    /// Display environment last given to the sync: monitor, size, mHz, fullscreen.
+    env: Option<EnvSig>,
+    /// Check the environment on the next redraw (resize, fullscreen toggle).
+    env_check: bool,
+    /// The last redraw ran the paced output (not paused/warp).
+    was_running: bool,
+    /// VRR: frame number last presented, when, and how often.
+    vrr_shown: Option<(u64, f64, u32)>,
+    /// Strategy and measured rate for the status line.
+    sync_label: String,
+    /// BADLINE_GUI_STATS: print display telemetry.
+    sync_stats: bool,
     /// Underrun count at the start of the current steady stretch, and when the
     /// emulation last ran at normal speed without interruption since.
     under_base: u64,
@@ -266,6 +290,13 @@ impl App {
             r.integer = self.cfg.video.integer_scale;
             r.set_palette(palette_rgb(&self.cfg.video.palette));
         }
+        let prefs = crate::timing::Prefs {
+            mode_switch: display::mode_switch_ok(),
+            bfi: false,
+            force: self.cfg.display.force(),
+        };
+        let now = self.shared.now();
+        self.shared.sync.lock().unwrap().set_prefs(prefs, now);
         self.keyboard.mode = self.cfg.input.keyboard;
         self.keyboard.numpad_joy = self.cfg.input.numpad_joystick;
         self.keyboard.numpad_port = pads::port_of_pad(0, self.cfg.input.swap_ports);
@@ -578,6 +609,104 @@ impl App {
         }
     }
 
+    /// Re-detect the display when the window moved to another monitor, changed
+    /// size/fullscreen or the monitor's rate changed; hand it to the sync.
+    fn check_environment(&mut self) {
+        let Some(r) = &self.renderer else {
+            return;
+        };
+        let mon = r.window.current_monitor();
+        let fullscreen = r.window.fullscreen().is_some();
+        let sig = (
+            mon.as_ref().and_then(|m| m.name()),
+            mon.as_ref()
+                .map_or((0, 0), |m| (m.size().width, m.size().height)),
+            mon.as_ref().and_then(|m| m.refresh_rate_millihertz()),
+            fullscreen,
+        );
+        if self.env.as_ref() == Some(&sig) {
+            return;
+        }
+        self.env = Some(sig);
+        let d = display::detect(mon.as_ref());
+        let learned = self
+            .cfg
+            .display
+            .profiles
+            .get(&d.key(fullscreen))
+            .map(config::DisplayProfile::learned);
+        if self.sync_stats {
+            eprintln!(
+                "display {} ({}, {}): {}x{} @ {:?} Hz, VRR setting {:?} active {:?}, EDID range {:?} FreeSync {:?}, profile {}",
+                d.output.name,
+                d.output.description,
+                d.output.source,
+                d.output.w,
+                d.output.h,
+                d.output.refresh,
+                d.output.vrr_setting,
+                d.output.vrr_active,
+                d.edid.as_ref().and_then(|e| e.range),
+                d.edid.as_ref().and_then(|e| e.freesync),
+                learned.is_some()
+            );
+        }
+        let now = self.shared.now();
+        let mut s = self.shared.sync.lock().unwrap();
+        s.set_environment(d, fullscreen, learned, display::mode_switch_ok(), now);
+        if self.sync_stats {
+            eprintln!("sync decision {} (facts {:?})", s.decision(), s.facts());
+        }
+    }
+
+    /// The frame(s) the next refresh shows for `plan`: (older, newer, blend weight).
+    #[allow(clippy::type_complexity)]
+    fn pick_frame(&mut self, plan: sync::Plan) -> Option<(Arc<emu::Frame>, Arc<emu::Frame>, f32)> {
+        let newest = || self.shared.frames.lock().unwrap().back().cloned();
+        let one = |f: Option<Arc<emu::Frame>>| f.map(|f| (Arc::clone(&f), f, 0.0));
+        match plan {
+            sync::Plan::Newest => one(newest()),
+            sync::Plan::Frame { n, until, .. } => one(self.shared.wait_frame(n, until)),
+            sync::Plan::Vrr { repeat, period } => {
+                let step = period / repeat as f64;
+                let now = self.shared.now();
+                let (want, until) = match self.vrr_shown {
+                    // LFC: show the frame again at its next slot unless a new one
+                    // arrives first.
+                    Some((n, at, c)) if c < repeat => (n + 1, at + c as f64 * step),
+                    Some((n, _, _)) => (n + 1, now + 1.5 * period),
+                    None => (0, now + 1.5 * period),
+                };
+                let f = self.shared.wait_frame(want, until).and(newest())?;
+                let now = self.shared.now();
+                self.vrr_shown = match self.vrr_shown {
+                    Some((n, at, c)) if f.n == n => Some((n, at, c + 1)),
+                    _ => Some((f.n, now, 1)),
+                };
+                one(Some(f))
+            }
+            sync::Plan::ByTime { cadence } => {
+                let frames: Vec<Arc<emu::Frame>> =
+                    self.shared.frames.lock().unwrap().iter().cloned().collect();
+                if frames.is_empty() {
+                    return None;
+                }
+                if !self.cfg.video.anti_stutter && !cadence {
+                    return one(frames.last().cloned());
+                }
+                let times: Vec<Duration> = frames.iter().map(|f| f.at).collect();
+                let t = self.shared.epoch.elapsed().saturating_sub(BLEND_DELAY);
+                let (a, b, w) = crate::timing::blend::blend_pair(&times, t).unwrap_or((0, 0, 0.0));
+                if cadence {
+                    // Whole frames: the one nearest to the display time.
+                    let f = if w >= 0.5 { b } else { a };
+                    return one(Some(Arc::clone(&frames[f])));
+                }
+                Some((Arc::clone(&frames[a]), Arc::clone(&frames[b]), w))
+            }
+        }
+    }
+
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         if self.pads.poll() {
             self.pad_names = self.pads.names();
@@ -587,9 +716,18 @@ impl App {
             self.send_joy(false);
         }
         self.poll_rom_fetch();
+        if self.env_check || self.stat_t.elapsed() >= Duration::from_millis(500) {
+            self.env_check = false;
+            self.check_environment();
+        }
         let (Some(r), Some(state)) = (&mut self.renderer, &mut self.egui) else {
             return;
         };
+        // Wait for the swapchain (≈ the VSync with FIFO) – the sync's clock tick.
+        let Some(tex) = r.acquire() else {
+            return;
+        };
+        let t_acquire = self.shared.now();
         let status = self.shared.status.lock().unwrap().clone();
         let message = self
             .shared
@@ -612,6 +750,26 @@ impl App {
             self.under_base = status.underruns;
         }
         let steady = self.steady_since.elapsed() > Duration::from_secs(3);
+        let running = !warp && !paused && !status.autostart;
+        let mut learned = None;
+        let plan = if running {
+            let mut s = self.shared.sync.lock().unwrap();
+            if !self.was_running {
+                s.resume(t_acquire);
+            }
+            let plan = s.on_acquire(t_acquire);
+            for n in s.take_notices() {
+                self.shared.notice(n);
+            }
+            learned = s.take_learned();
+            plan
+        } else {
+            sync::Plan::Newest
+        };
+        if !running {
+            self.vrr_shown = None;
+        }
+        self.was_running = running;
         if !steady {
             // Dropouts while the device starts up or speed settles don't count.
             self.under_base = status.underruns;
@@ -644,6 +802,7 @@ impl App {
             status: &status,
             speed,
             fps: self.fps,
+            sync: &self.sync_label,
             warp,
             paused,
             pads: &self.pad_names,
@@ -685,21 +844,21 @@ impl App {
             pixels_per_point: out.pixels_per_point,
         };
 
-        let frames: Vec<Arc<emu::Frame>> =
-            self.shared.frames.lock().unwrap().iter().cloned().collect();
-        let pick = if frames.is_empty() {
-            None
-        } else if self.cfg.video.anti_stutter && !warp {
-            let times: Vec<Duration> = frames.iter().map(|f| f.at).collect();
-            let t = self.shared.epoch.elapsed().saturating_sub(BLEND_DELAY);
-            Some(crate::timing::blend::blend_pair(&times, t).unwrap_or((0, 0, 0.0)))
-        } else {
-            Some((frames.len() - 1, frames.len() - 1, 0.0))
-        };
-        let shown = pick.map(|(a, b, w)| (&*frames[a], &*frames[b], w));
-        if r.render(shown, paint) {
+        let shown = self.pick_frame(plan);
+        if let Some(r) = &mut self.renderer {
+            r.render(tex, shown.as_ref().map(|(a, b, w)| (&**a, &**b, *w)), paint);
             self.presents += 1;
         }
+        if let Some((key, l, d)) = learned {
+            self.cfg
+                .display
+                .profiles
+                .insert(key, config::DisplayProfile::from_learned(&l, d.to_string()));
+            self.save_config();
+        }
+        let Some(r) = &self.renderer else {
+            return;
+        };
         let dt = self.stat_t.elapsed();
         if dt >= Duration::from_millis(500) {
             self.fps = self.presents as f32 / dt.as_secs_f32();
@@ -720,6 +879,26 @@ impl App {
             }
             r.window.set_title(&title);
             (self.presents, self.stat_t) = (0, Instant::now());
+            let tel = self.shared.sync.lock().unwrap().telemetry(status.fill);
+            self.sync_label = match tel.display_hz {
+                Some(hz) => format!("{} {hz:.2} Hz", tel.strategy),
+                None => tel.strategy.clone(),
+            };
+            if self.sync_stats {
+                eprintln!(
+                    "sync {} display {:?} Hz interval {:.3} ms jitter {:.3} ms speed {:+.3} % \
+                     margin {:.1} ms late {} slips {} fill {}",
+                    tel.strategy,
+                    tel.display_hz.map(|h| (h * 1000.0).round() / 1000.0),
+                    tel.interval_ms,
+                    tel.jitter_ms,
+                    tel.speed_dev * 100.0,
+                    tel.margin_ms,
+                    tel.late,
+                    tel.slips,
+                    tel.audio_fill
+                );
+            }
         }
         if let Some(a) = rom_act {
             self.rom_action(event_loop, a);
@@ -799,6 +978,10 @@ impl ApplicationHandler for App {
                 if let Some(r) = &mut self.renderer {
                     r.resize(s.width, s.height);
                 }
+                self.env_check = true;
+            }
+            WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.env_check = true;
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),

@@ -1,12 +1,13 @@
-//! Emulation thread: owns the C64 and the audio stream, runs at PAL speed on the wall
-//! clock (or unthrottled in warp), publishes finished frames and a status snapshot
-//! for the render thread, and handles media (drives, images, write-back).
+//! Emulation thread: owns the C64 and the audio stream, runs at the pace the display
+//! sync sets (PAL speed on the wall clock, or locked to the display's VSync – see
+//! [`super::sync`]; unthrottled in warp), publishes finished frames and a status
+//! snapshot for the render thread, and handles media (drives, images, write-back).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use badline_core::PAL_CPU_HZ;
@@ -21,15 +22,19 @@ use badline_core::vdrive::{Storage, VDrive};
 
 use super::config::DriveMode;
 use super::sound::Audio;
+use super::sync::DisplaySync;
 use crate::timing::audio::RateControl;
+use crate::timing::{Prefs, Target};
 use crate::util;
 
 /// Audio latency target (KC: ~20 ms).
 pub const AUDIO_LATENCY: Duration = Duration::from_millis(20);
 /// Cycles per paced chunk (~1 ms): input latency and pacing granularity.
 const CHUNK: u64 = 985;
-/// Falling this far behind the wall clock re-bases the schedule instead of racing.
-const MAX_LAG: Duration = Duration::from_millis(100);
+/// Falling this far behind the schedule re-bases it instead of racing (s).
+const MAX_LAG: f64 = 0.1;
+/// Cycles per PAL frame.
+const FRAME_CYCLES: f64 = 312.0 * 63.0;
 /// Frames published at most this often in warp.
 const WARP_FRAME_INTERVAL: Duration = Duration::from_millis(15);
 /// Frames kept for the render thread (blending needs two around the display time).
@@ -43,7 +48,10 @@ const LOAD_MAX_CYCLES: u64 = 60_000_000;
 
 /// A finished VIC-II frame (raw 504×312 color indices).
 pub struct Frame {
+    /// Unique per published frame (texture cache key).
     pub seq: u64,
+    /// Frame number of the pacing schedule (counts every emulated frame).
+    pub n: u64,
     /// Completion time relative to [`Shared::epoch`] (wall clock).
     pub at: Duration,
     pub pixels: Box<[u8]>,
@@ -143,6 +151,10 @@ pub struct TapeStatus {
 pub struct Shared {
     pub epoch: Instant,
     pub frames: Mutex<VecDeque<Arc<Frame>>>,
+    /// Signalled when a frame is published.
+    pub frame_ready: Condvar,
+    /// Display timing between the render and the emulation thread.
+    pub sync: Mutex<DisplaySync>,
     pub warp: AtomicBool,
     pub paused: AtomicBool,
     /// Emulation speed in ‰ of PAL realtime (updated twice a second).
@@ -157,11 +169,45 @@ impl Shared {
         Shared {
             epoch: Instant::now(),
             frames: Mutex::new(VecDeque::new()),
+            frame_ready: Condvar::new(),
+            sync: Mutex::new(DisplaySync::new(
+                Target::PAL,
+                Prefs {
+                    mode_switch: false,
+                    ..Prefs::default()
+                },
+                0.0,
+            )),
             warp: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             speed: AtomicU32::new(0),
             message: Mutex::new(None),
             status: Mutex::new(Status::default()),
+        }
+    }
+
+    /// Seconds since [`Shared::epoch`] (the display sync's time base).
+    pub fn now(&self) -> f64 {
+        self.epoch.elapsed().as_secs_f64()
+    }
+
+    /// Wait until a frame numbered ≥ `n` is published or `until` (s) passed;
+    /// returns the frame `n` if it is there, else the newest.
+    pub fn wait_frame(&self, n: u64, until: f64) -> Option<Arc<Frame>> {
+        let mut q = self.frames.lock().unwrap();
+        loop {
+            if q.back().is_some_and(|f| f.n >= n) {
+                return q.iter().find(|f| f.n == n).or(q.back()).cloned();
+            }
+            let left = until - self.now();
+            if left <= 0.0 {
+                return q.back().cloned();
+            }
+            q = self
+                .frame_ready
+                .wait_timeout(q, Duration::from_secs_f64(left))
+                .unwrap()
+                .0;
         }
     }
 
@@ -268,9 +314,9 @@ pub struct Emu {
     rc: RateControl,
     rate: u32,
     shared: Arc<Shared>,
-    /// Pacing schedule: wall time `base_t` corresponds to cycle `base_cycles`.
-    base_t: Instant,
-    base_cycles: u64,
+    /// Frame being emulated (pacing schedule number) and the cycle it started at.
+    frame_no: u64,
+    frame_start: u64,
     /// Effective warp (user's F10 or a running autostart).
     warp: bool,
     user_warp: bool,
@@ -316,8 +362,8 @@ impl Emu {
             audio,
             rate,
             shared,
-            base_t: Instant::now(),
-            base_cycles: 0,
+            frame_no: 0,
+            frame_start: 0,
             warp: false,
             user_warp: false,
             autostart: None,
@@ -370,12 +416,21 @@ impl Emu {
                 }
             }
             if !self.warp {
-                let ahead = (self.c64.cpu.cycles - self.base_cycles) as f64 / PAL_CPU_HZ;
-                let due = self.base_t + Duration::from_secs_f64(ahead);
-                let now = Instant::now();
+                let frac = (self.c64.cpu.cycles.saturating_sub(self.frame_start) as f64
+                    / FRAME_CYCLES)
+                    .min(1.0);
+                let (due, speed) = {
+                    let s = self.shared.sync.lock().unwrap();
+                    (s.due_at(self.frame_no, frac), s.speed())
+                };
+                if speed != self.rc.speed() {
+                    self.rc.set_speed(speed);
+                }
+                let now = self.shared.now();
                 if now < due {
                     // Sleep until due, but wake for input at once.
-                    match rx.recv_timeout((due - now).min(Duration::from_millis(2))) {
+                    let wait = Duration::from_secs_f64((due - now).min(0.002));
+                    match rx.recv_timeout(wait) {
                         Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => return,
                         Ok(cmd) => self.handle(cmd),
                         Err(RecvTimeoutError::Timeout) => {}
@@ -449,6 +504,13 @@ impl Emu {
         }
         if self.c64.bus.vic.frame != self.seen_frame {
             self.seen_frame = self.c64.bus.vic.frame;
+            let n = self.frame_no;
+            self.frame_no += 1;
+            self.frame_start = self.c64.cpu.cycles;
+            if !self.warp {
+                let t = self.shared.now();
+                self.shared.sync.lock().unwrap().completed(n, t);
+            }
             // In warp the display can't show more than its refresh rate anyway.
             let since = self
                 .shared
@@ -466,6 +528,7 @@ impl Emu {
         self.published_at = self.shared.epoch.elapsed();
         let frame = Arc::new(Frame {
             seq: self.seq,
+            n: self.frame_no - 1,
             at: self.shared.epoch.elapsed(),
             pixels: self.c64.bus.vic.last_frame[..].into(),
         });
@@ -474,6 +537,8 @@ impl Emu {
         while q.len() > KEEP_FRAMES {
             q.pop_front();
         }
+        drop(q);
+        self.shared.frame_ready.notify_all();
     }
 
     fn publish_status(&mut self) {
@@ -555,8 +620,8 @@ impl Emu {
 
     /// Restart the pacing schedule from now, with a refilled audio buffer.
     fn rebase(&mut self) {
-        self.base_t = Instant::now();
-        self.base_cycles = self.c64.cpu.cycles;
+        let now = self.shared.now();
+        self.shared.sync.lock().unwrap().rebase(now, self.frame_no);
         self.rc.reset();
         self.audio
             .refill(latency_samples(self.audio.rate), self.last_sample);
@@ -825,6 +890,7 @@ impl Emu {
             self.c64.set_audio_rate(0);
         }
         self.seen_frame = 0;
+        self.frame_start = 0;
         self.led_mark = [(0, 0); 2];
     }
 

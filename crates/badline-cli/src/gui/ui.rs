@@ -141,6 +141,8 @@ pub struct View<'a> {
     pub status: &'a Status,
     pub speed: f32,
     pub fps: f32,
+    /// Display sync strategy and measured rate (`lock2 99.98 Hz`).
+    pub sync: &'a str,
     pub warp: bool,
     pub paused: bool,
     pub pads: &'a [String],
@@ -1444,6 +1446,8 @@ impl Ui {
                     ui.end_row();
                     kv(ui, "Display", &format!("{:.0} fps", v.fps));
                     ui.end_row();
+                    kv(ui, "Sync", v.sync);
+                    ui.end_row();
                     kv(
                         ui,
                         "Anti-Micro-Stuttering",
@@ -1733,6 +1737,9 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 16.0;
                             ui.label(f(format!("{:.0} fps", v.fps)));
+                            if !v.sync.is_empty() {
+                                ui.label(f(v.sync.to_string()));
+                            }
                             let speed = if v.paused {
                                 "paused".to_string()
                             } else if v.warp {

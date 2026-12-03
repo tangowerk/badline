@@ -11,7 +11,9 @@
 pub mod audio;
 pub mod blend;
 pub mod clock;
+pub mod edid;
 pub mod health;
+pub mod host;
 pub mod pacer;
 #[cfg(test)]
 mod scenarios;
@@ -115,6 +117,31 @@ pub enum Kind {
     ModeSwitch,
     Cadence,
     Blend,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 5] = [
+        Kind::Vrr,
+        Kind::Lock,
+        Kind::ModeSwitch,
+        Kind::Cadence,
+        Kind::Blend,
+    ];
+
+    /// Config/profile name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Vrr => "vrr",
+            Kind::Lock => "lock",
+            Kind::ModeSwitch => "mode",
+            Kind::Cadence => "cadence",
+            Kind::Blend => "blend",
+        }
+    }
+
+    pub fn by_name(name: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.name() == name)
+    }
 }
 
 /// How frames reach the display.
