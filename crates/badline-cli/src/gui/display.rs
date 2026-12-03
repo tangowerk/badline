@@ -49,6 +49,13 @@ pub fn detect(monitor: Option<&MonitorHandle>) -> Display {
     }
 }
 
+/// Raw EDID of the monitor (for the test report), if the platform exposes it.
+pub fn edid_bytes(monitor: Option<&MonitorHandle>) -> Option<Vec<u8>> {
+    let m = monitor?;
+    let name = m.name().unwrap_or_default();
+    read_edid(m, &name)
+}
+
 /// Portable data: name, size, refresh and the video modes winit lists (complete on
 /// X11/Windows/macOS; Wayland usually only reports the current mode).
 fn winit_output(monitor: Option<&MonitorHandle>) -> Output {

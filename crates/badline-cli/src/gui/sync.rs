@@ -231,11 +231,33 @@ impl DisplaySync {
         }
     }
 
+    /// Test assistant: keep `kinds` out of the automatic choice here (saved with the
+    /// next [`DisplaySync::confirm`]).
+    pub fn exclude(&mut self, kinds: &[Kind]) {
+        for &k in kinds {
+            if !self.learned.excluded.contains(&k) {
+                self.learned.excluded.push(k);
+            }
+            if !self.facts.failed.contains(&k) {
+                self.facts.failed.push(k);
+            }
+        }
+    }
+
     /// Display setup: keep the running strategy for this environment (an override
     /// when it is not the automatic choice) and the current margin.
     pub fn confirm(&mut self, now: f64) {
-        let kind = self.pacer.decision().strategy.kind();
-        let auto = self.auto_decision().strategy.kind();
+        // The kind on trial counts even if a transient failure (a stall while
+        // confirming) replaced it for the moment; likewise the automatic choice is
+        // judged without transient failures.
+        let kind = self
+            .trial
+            .unwrap_or_else(|| self.pacer.decision().strategy.kind());
+        let mut steady = self.facts.clone();
+        steady
+            .failed
+            .retain(|k| !self.retries.iter().any(|r| r.0 == *k));
+        let auto = decide(&steady, &self.prefs).strategy.kind();
         self.learned.force = (kind != auto).then_some(kind);
         self.learned.margin = Some(self.pacer.margin);
         self.learned_dirty = true;
@@ -249,6 +271,7 @@ impl DisplaySync {
         self.learned.force = None;
         self.learned.margin = None;
         self.learned.failed.clear();
+        self.learned.excluded.clear();
         self.facts.failed.clear();
         self.retries.clear();
         self.learned_dirty = true;
@@ -767,6 +790,23 @@ mod tests {
         assert!(s.take_learned().unwrap().1.failed.is_empty());
         assert!(s.facts().failed.is_empty());
         assert_eq!(s.margin().0, DEFAULT_MARGIN);
+    }
+
+    #[test]
+    fn confirm_keeps_the_trial_through_a_transient_failure() {
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        s.set_environment(display(99.982), false, None, false, 0.0);
+        s.set_trial(Some(Kind::Lock), 0.0);
+        // A stall right before confirming drops the lock for the moment.
+        s.apply(Verdict::Failed(Kind::Lock, "VSyncs missed"), 1.0);
+        assert_eq!(s.decision().to_string(), "blend");
+        s.confirm(1.5);
+        let (_, l, _) = s.take_learned().unwrap();
+        assert_eq!(l.force, None, "lock is the automatic choice – no override");
+        // Confirming blend there is a real override.
+        s.set_trial(Some(Kind::Blend), 2.0);
+        s.confirm(2.5);
+        assert_eq!(s.take_learned().unwrap().1.force, Some(Kind::Blend));
     }
 
     #[test]

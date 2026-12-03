@@ -7,8 +7,10 @@
 use egui::{Align2, RichText};
 use egui_winit::winit::keyboard::KeyCode;
 
+use super::presented::PresentLog;
 use super::sync::{DisplaySync, Overshoot, tuned_margin};
 use crate::timing::Kind;
+use crate::timing::presentlog::{Record, Report, analyse};
 
 /// The test program (MIT, built from `assets/displaytest/displaytest.asm` with acme).
 pub const TEST_PRG: &[u8] = include_bytes!("../../assets/displaytest/displaytest.prg");
@@ -82,6 +84,43 @@ pub enum SetupKey {
     Pro,
     /// Forget this environment's override and margin.
     ResetProfile,
+    /// Start (or stop) the test assistant.
+    Assistant,
+    /// Test assistant: what the user saw with the strategy that just ran.
+    Seen(Seen),
+    /// Assistant: no verdict for this strategy (key S).
+    Skip,
+    /// Write the test report (ZIP).
+    Export,
+    /// Open the folder of the last report.
+    OpenFolder,
+}
+
+/// The user's verdict on one strategy in the test assistant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen {
+    Smooth,
+    Judders,
+    Tearing,
+    Flickers,
+    Skipped,
+}
+
+impl Seen {
+    pub fn name(self) -> &'static str {
+        match self {
+            Seen::Smooth => "smooth",
+            Seen::Judders => "judders",
+            Seen::Tearing => "tearing",
+            Seen::Flickers => "flickers",
+            Seen::Skipped => "skipped",
+        }
+    }
+
+    /// The strategy is kept out of the automatic choice afterwards.
+    pub fn excludes(self) -> bool {
+        matches!(self, Seen::Judders | Seen::Tearing)
+    }
 }
 
 /// Key → setup action (all keys belong to the setup while it runs).
@@ -93,6 +132,12 @@ pub fn key_action(code: KeyCode, shift: bool) -> Option<SetupKey> {
         KeyCode::Digit1 | KeyCode::Numpad1 => SetupKey::Scene(1),
         KeyCode::Digit2 | KeyCode::Numpad2 => SetupKey::Scene(2),
         KeyCode::Digit3 | KeyCode::Numpad3 => SetupKey::Scene(3),
+        // Scene 4 does not exist: in the assistant 1-4 are the verdicts.
+        KeyCode::Digit4 | KeyCode::Numpad4 => SetupKey::Scene(4),
+        KeyCode::KeyS => SetupKey::Skip,
+        KeyCode::KeyA => SetupKey::Assistant,
+        KeyCode::KeyE => SetupKey::Export,
+        KeyCode::KeyO => SetupKey::OpenFolder,
         KeyCode::ArrowUp => SetupKey::Faster,
         KeyCode::ArrowDown => SetupKey::Slower,
         KeyCode::Equal | KeyCode::NumpadAdd | KeyCode::PageUp => SetupKey::MarginUp,
@@ -134,6 +179,13 @@ fn parse_script(s: &str) -> Vec<(f64, SetupKey)> {
                 "fullscreen" => SetupKey::Fullscreen,
                 "pro" => SetupKey::Pro,
                 "reset" => SetupKey::ResetProfile,
+                "assistant" => SetupKey::Assistant,
+                "smooth" => SetupKey::Seen(Seen::Smooth),
+                "judders" => SetupKey::Seen(Seen::Judders),
+                "tearing" => SetupKey::Seen(Seen::Tearing),
+                "flickers" => SetupKey::Seen(Seen::Flickers),
+                "skip" => SetupKey::Skip,
+                "export" => SetupKey::Export,
                 _ => return None,
             };
             Some((t.parse().ok()?, k))
@@ -150,8 +202,79 @@ pub enum Outcome {
     /// Write these bytes into the test machine.
     Pokes(Vec<(u16, u8)>),
     Fullscreen,
+    /// Write the test report.
+    Export,
+    OpenFolder(std::path::PathBuf),
     /// Leave the setup (the sync was already told whether to keep anything).
     Leave,
+}
+
+/// Seconds per strategy in the test assistant, and the start-up part the analysis
+/// leaves out.
+pub const STEP: f64 = 10.0;
+const STEP_SKIP: f64 = 2.0;
+/// Pro view history length (samples).
+const HISTORY: usize = 1200;
+
+/// One strategy's run in the test assistant.
+pub struct StepResult {
+    pub kind: Kind,
+    pub tag: String,
+    pub seen: Option<Seen>,
+    /// Present-log analysis of the run (without the first [`STEP_SKIP`] s).
+    pub report: Option<Report>,
+    pub records: Vec<Record>,
+    pub speed_dev: f64,
+    pub margin: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Phase {
+    /// The strategy runs; the step ends at `since + STEP`.
+    Running { since: f64 },
+    /// Waiting for the user's verdict.
+    Verdict,
+    /// All done: ranking, `pick` preselected.
+    Done,
+}
+
+pub struct Assistant {
+    queue: std::collections::VecDeque<Kind>,
+    pub total: usize,
+    pub phase: Phase,
+    pub results: Vec<StepResult>,
+    /// Ranking: the result to confirm.
+    pub pick: usize,
+}
+
+impl Assistant {
+    /// The preselection: the first strategy judged smooth (results are in the
+    /// automatic order), else the first one not excluded, else the first.
+    fn best(&self) -> usize {
+        let seen = |i: usize| self.results[i].seen;
+        (0..self.results.len())
+            .find(|&i| seen(i) == Some(Seen::Smooth))
+            .or_else(|| (0..self.results.len()).find(|&i| !seen(i).is_some_and(Seen::excludes)))
+            .unwrap_or(0)
+    }
+}
+
+/// Recent values for the pro view graphs.
+#[derive(Default)]
+pub struct History {
+    /// Display intervals (flips, else acquires), ms.
+    pub interval: std::collections::VecDeque<f32>,
+    /// Audio fill (samples) and speed deviation (%), sampled every 50 ms.
+    pub fill: std::collections::VecDeque<f32>,
+    pub speed: std::collections::VecDeque<f32>,
+    sampled: f64,
+}
+
+fn push(q: &mut std::collections::VecDeque<f32>, v: f32) {
+    if q.len() == HISTORY {
+        q.pop_front();
+    }
+    q.push_back(v);
 }
 
 /// Latency tuning state of the current measurement.
@@ -177,6 +300,10 @@ pub struct SetupMode {
     /// Margin when the setup opened (restored on cancel).
     margin_before: f64,
     text: [String; 2],
+    pub assistant: Option<Assistant>,
+    pub history: History,
+    /// The last test report written.
+    pub report: Option<std::path::PathBuf>,
 }
 
 /// Everything the panel shows, read from the sync in one lock.
@@ -202,6 +329,8 @@ pub struct Info {
     pub audio_fill: usize,
     /// Measurement progress 0..1.
     pub progress: f32,
+    /// Test assistant: progress of the running step 0..1.
+    pub step_progress: f32,
 }
 
 impl SetupMode {
@@ -215,6 +344,9 @@ impl SetupMode {
             pro: false,
             margin_before: s.margin().0,
             text: Default::default(),
+            assistant: None,
+            history: History::default(),
+            report: None,
         };
         m.remeasure(s, now);
         m
@@ -233,8 +365,28 @@ impl SetupMode {
         ((now - self.started) / MEASURE).clamp(0.0, 1.0) as f32
     }
 
+    /// A display interval (ms) for the pro view.
+    pub fn sample_interval(&mut self, ms: f32) {
+        push(&mut self.history.interval, ms);
+    }
+
     /// Run a key/button action.
-    pub fn apply(&mut self, k: SetupKey, s: &mut DisplaySync, now: f64) -> Outcome {
+    pub fn apply(
+        &mut self,
+        k: SetupKey,
+        s: &mut DisplaySync,
+        log: &mut PresentLog,
+        now: f64,
+    ) -> Outcome {
+        if k == SetupKey::OpenFolder {
+            return match self.report.as_ref().and_then(|p| p.parent()) {
+                Some(d) => Outcome::OpenFolder(d.to_path_buf()),
+                None => Outcome::None,
+            };
+        }
+        if self.assistant.is_some() {
+            return self.assistant_key(k, s, log, now);
+        }
         match k {
             SetupKey::Next | SetupKey::Prev => {
                 let kinds = kinds(s);
@@ -299,6 +451,132 @@ impl SetupMode {
                 self.remeasure(s, now);
                 Outcome::None
             }
+            SetupKey::Assistant => self.start_assistant(s, log, now),
+            SetupKey::Export => Outcome::Export,
+            SetupKey::Seen(_) | SetupKey::Skip | SetupKey::OpenFolder => Outcome::None,
+        }
+    }
+
+    /// Test assistant: every possible strategy in turn with the motion scene.
+    fn start_assistant(&mut self, s: &mut DisplaySync, log: &mut PresentLog, now: f64) -> Outcome {
+        let mut queue: std::collections::VecDeque<Kind> = kinds(s).into();
+        let total = queue.len();
+        let Some(first) = queue.pop_front() else {
+            return Outcome::None;
+        };
+        self.assistant = Some(Assistant {
+            queue,
+            total,
+            phase: Phase::Running { since: now },
+            results: Vec::new(),
+            pick: 0,
+        });
+        self.run_step(first, s, log, now);
+        self.scene = 1;
+        Outcome::Pokes(vec![(SCENE, 1)])
+    }
+
+    fn run_step(&mut self, k: Kind, s: &mut DisplaySync, log: &mut PresentLog, now: f64) {
+        s.set_trial(Some(k), now);
+        self.remeasure(s, now);
+        log.start_capture();
+        if let Some(a) = &mut self.assistant {
+            a.phase = Phase::Running { since: now };
+        }
+    }
+
+    fn assistant_key(
+        &mut self,
+        k: SetupKey,
+        s: &mut DisplaySync,
+        log: &mut PresentLog,
+        now: f64,
+    ) -> Outcome {
+        // Keys that work in every phase.
+        match k {
+            SetupKey::Cancel | SetupKey::Assistant => {
+                // Back to the plain setup.
+                self.assistant = None;
+                log.take_capture();
+                s.set_trial(None, now);
+                self.remeasure(s, now);
+                return Outcome::None;
+            }
+            SetupKey::Fullscreen => return Outcome::None,
+            SetupKey::Pro => {
+                self.pro = !self.pro;
+                return Outcome::None;
+            }
+            SetupKey::Export => return Outcome::Export,
+            SetupKey::Faster | SetupKey::Slower => {
+                let a2 = self.assistant.take();
+                let o = self.apply(k, s, log, now);
+                self.assistant = a2;
+                return o;
+            }
+            _ => {}
+        }
+        let a = self.assistant.as_mut().unwrap();
+        match a.phase {
+            Phase::Running { .. } => Outcome::None,
+            Phase::Verdict => {
+                let seen = match k {
+                    SetupKey::Seen(v) => v,
+                    SetupKey::Scene(1) => Seen::Smooth,
+                    SetupKey::Scene(2) => Seen::Judders,
+                    SetupKey::Scene(3) => Seen::Tearing,
+                    SetupKey::Scene(4) => Seen::Flickers,
+                    SetupKey::Skip => Seen::Skipped,
+                    _ => return Outcome::None,
+                };
+                if let Some(r) = a.results.last_mut() {
+                    r.seen = Some(seen);
+                }
+                match a.queue.pop_front() {
+                    Some(next) => self.run_step(next, s, log, now),
+                    None => {
+                        a.phase = Phase::Done;
+                        a.pick = a.best();
+                        let kind = a.results[a.pick].kind;
+                        s.set_trial(Some(kind), now);
+                        self.remeasure(s, now);
+                    }
+                }
+                Outcome::None
+            }
+            Phase::Done => match k {
+                SetupKey::Next | SetupKey::Prev | SetupKey::Pick(_) => {
+                    let n = a.results.len();
+                    a.pick = match k {
+                        SetupKey::Next => (a.pick + 1) % n,
+                        SetupKey::Prev => (a.pick + n - 1) % n,
+                        SetupKey::Pick(kind) => a
+                            .results
+                            .iter()
+                            .position(|r| r.kind == kind)
+                            .unwrap_or(a.pick),
+                        _ => a.pick,
+                    };
+                    let kind = a.results[a.pick].kind;
+                    s.set_trial(Some(kind), now);
+                    self.remeasure(s, now);
+                    Outcome::None
+                }
+                SetupKey::Confirm => {
+                    let pick = a.results[a.pick].kind;
+                    let out: Vec<Kind> = a
+                        .results
+                        .iter()
+                        .filter(|r| r.kind != pick && r.seen.is_some_and(Seen::excludes))
+                        .map(|r| r.kind)
+                        .collect();
+                    s.exclude(&out);
+                    s.set_trial(Some(pick), now);
+                    s.confirm(now);
+                    Outcome::Leave
+                }
+                _ => Outcome::None,
+            },
         }
     }
 
@@ -311,7 +589,36 @@ impl SetupMode {
 
     /// Per redraw: follow environment changes, finish the measurement (latency
     /// tuning), and return new status rows for the test machine if they changed.
-    pub fn update(&mut self, s: &mut DisplaySync, now: f64) -> Option<Vec<(u16, u8)>> {
+    pub fn update(
+        &mut self,
+        s: &mut DisplaySync,
+        log: &mut PresentLog,
+        audio_fill: usize,
+        now: f64,
+    ) -> Option<Vec<(u16, u8)>> {
+        if now - self.history.sampled >= 0.05 {
+            self.history.sampled = now;
+            push(&mut self.history.fill, audio_fill as f32);
+            push(&mut self.history.speed, ((s.speed() - 1.0) * 100.0) as f32);
+        }
+        if let Some(a) = &mut self.assistant
+            && let Phase::Running { since } = a.phase
+            && now - since >= STEP
+        {
+            let records = log.take_capture();
+            let report = (!records.is_empty()).then(|| analyse(&records, STEP_SKIP));
+            let d = s.decision();
+            a.results.push(StepResult {
+                kind: d.strategy.kind(),
+                tag: d.to_string(),
+                seen: None,
+                report,
+                records,
+                speed_dev: s.speed() - 1.0,
+                margin: s.margin().0,
+            });
+            a.phase = Phase::Verdict;
+        }
         if s.key() != self.env_key {
             self.env_key = s.key().to_string();
             self.margin_before = s.margin().0;
@@ -347,7 +654,18 @@ impl SetupMode {
             tel.speed_dev * 100.0,
             s.margin().0 * 1e3
         );
-        let second = if self.tuning == Tuning::Measuring {
+        let second = if let Some(a) = &self.assistant {
+            match a.phase {
+                Phase::Running { since } => format!(
+                    "ASSISTANT {}/{}  WATCH {:.0} S",
+                    a.results.len() + 1,
+                    a.total,
+                    (STEP - (now - since)).max(0.0).ceil()
+                ),
+                Phase::Verdict => "1 SMOOTH 2 JUDDER 3 TEARING 4 FLICKER".to_string(),
+                Phase::Done => "RANKING  TAB PICK  ENTER OK".to_string(),
+            }
+        } else if self.tuning == Tuning::Measuring {
             format!(
                 "MEASURING {:.0} S  TAB A/B  ENTER OK",
                 (MEASURE - (now - self.started)).max(0.0).ceil()
@@ -401,6 +719,10 @@ impl SetupMode {
             presented: tel.presented,
             audio_fill,
             progress: self.progress(now),
+            step_progress: match self.assistant.as_ref().map(|a| a.phase) {
+                Some(Phase::Running { since }) => ((now - since) / STEP).clamp(0.0, 1.0) as f32,
+                _ => 0.0,
+            },
         }
     }
 }
@@ -441,161 +763,323 @@ pub fn panel(ctx: &egui::Context, m: &SetupMode, i: &Info) -> (Vec<SetupKey>, f3
                 .fill(PANEL)
                 .inner_margin(10.0)
                 .show(ui, |ui| {
-                    ui.set_max_width(620.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Display setup").strong().color(ACCENT));
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {}",
-                                i.display,
-                                if i.fullscreen { "fullscreen" } else { "window" }
-                            ))
-                            .color(DIM),
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        let hz = i.refresh.map_or("refresh unknown".into(), |h| {
-                            format!("{h:.3} Hz")
-                        });
-                        let vrr = i
-                            .vrr
-                            .map_or("no VRR".into(), |(a, b)| format!("VRR {a:.0}-{b:.0} Hz"));
-                        ui.label(format!("{hz} · {vrr} · jitter {:.2} ms", i.jitter_ms));
-                        if let Some(p) = &i.presented {
-                            ui.label(
-                                RichText::new(format!(
-                                    "flips {:.2} Hz, {:.0} % VSync",
-                                    p.hz,
-                                    p.vsync * 100.0
-                                ))
-                                .color(DIM),
-                            );
-                        }
-                    });
+                    ui.set_max_width(640.0);
+                    header(ui, i);
                     ui.separator();
-                    for (tag, k) in &i.candidates {
-                        let mut text = format!("{tag:<10} {}", kind_label(*k));
-                        if *k == i.auto {
-                            text.push_str("  ← auto");
-                        }
-                        if i.override_kind == Some(*k) {
-                            text.push_str("  · saved override");
-                        }
-                        let sel = *k == i.current;
-                        if ui
-                            .add(egui::Button::selectable(sel, RichText::new(text).monospace()))
-                            .clicked()
-                        {
-                            out.push(SetupKey::Pick(*k));
-                        }
-                    }
-                    ui.label(
-                        RichText::new(format!(
-                            "running {} · speed {:+.2} %",
-                            i.current_tag,
-                            i.speed_dev * 100.0
-                        ))
-                        .color(DIM),
-                    );
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Latency margin {:.1} ms", i.margin * 1e3));
-                        if ui.small_button("−").clicked() {
-                            out.push(SetupKey::MarginDown);
-                        }
-                        if ui.small_button("+").clicked() {
-                            out.push(SetupKey::MarginUp);
-                        }
-                        let note = match m.tuning {
-                            Tuning::Measuring => "measuring…".to_string(),
-                            Tuning::Tuned(o) if o.p99 >= 0.0 => format!(
-                                "tuned: 99 % of frames finish ≤ {:.2} ms after their deadline",
-                                o.p99 * 1e3
-                            ),
-                            Tuning::Tuned(o) => format!(
-                                "tuned: 99 % of frames finish ≥ {:.2} ms before their deadline",
-                                -o.p99 * 1e3
-                            ),
-                            Tuning::Manual => "set by hand".to_string(),
-                            Tuning::NotApplicable if i.lock => "too few frames".to_string(),
-                            Tuning::NotApplicable => "only used by VSync lock".to_string(),
-                        };
-                        ui.label(RichText::new(note).color(DIM));
-                    });
-                    if m.tuning == Tuning::Measuring {
-                        ui.add(egui::ProgressBar::new(i.progress).desired_height(6.0));
+                    match &m.assistant {
+                        Some(a) => assistant_ui(ui, a, i, &mut out),
+                        None => strategies_ui(ui, m, i, &mut out),
                     }
                     if m.pro {
                         ui.separator();
-                        ui.label(
-                            RichText::new(format!(
-                                "late {} · slips {} · audio fill {} · overshoot {}",
-                                i.late,
-                                i.slips,
-                                i.audio_fill,
-                                i.overshoot.map_or("–".into(), |o| format!(
-                                    "p50 {:.2} p99 {:.2} max {:.2} ms ({} frames)",
-                                    o.p50 * 1e3,
-                                    o.p99 * 1e3,
-                                    o.max * 1e3,
-                                    o.frames
-                                ))
-                            ))
-                            .monospace()
-                            .color(DIM),
-                        );
+                        pro_ui(ui, m, i);
                     }
                     ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        for (n, label) in [(1u8, "Motion"), (2, "Brightness"), (3, "Sound")] {
-                            if ui
-                                .add(egui::Button::selectable(
-                                    m.scene == n,
-                                    format!("{n} {label}"),
-                                ))
-                                .clicked()
-                            {
-                                out.push(SetupKey::Scene(n));
-                            }
-                        }
-                        ui.label(
-                            RichText::new(format!("sprite {} px/frame (↑↓)", m.sprite_speed))
-                                .color(DIM),
-                        );
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Confirm (Enter)").clicked() {
-                            out.push(SetupKey::Confirm);
-                        }
-                        if ui.button("Cancel (Esc)").clicked() {
-                            out.push(SetupKey::Cancel);
-                        }
-                        let fs = if i.fullscreen {
-                            "Back to window (F)"
-                        } else {
-                            "Also check fullscreen (F)"
-                        };
-                        if ui.button(fs).clicked() {
-                            out.push(SetupKey::Fullscreen);
-                        }
-                        if ui
-                            .button("Reset profile (R)")
-                            .on_hover_text("Forget the override, margin and failed strategies here")
-                            .clicked()
-                        {
-                            out.push(SetupKey::ResetProfile);
-                        }
-                    });
-                    ui.label(
-                        RichText::new(
-                            "Tab/←→ strategy · 1-3 scene · ↑↓ sprite speed · +/− margin · P details",
-                        )
-                        .small()
-                        .color(DIM),
-                    );
+                    if m.assistant.is_none() {
+                        scenes_ui(ui, m, &mut out);
+                    }
+                    buttons_ui(ui, m, i, &mut out);
                 });
         });
     (out, r.response.rect.height() + 16.0)
+}
+
+fn header(ui: &mut egui::Ui, i: &Info) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Display setup").strong().color(ACCENT));
+        ui.label(
+            RichText::new(format!(
+                "{} · {}",
+                i.display,
+                if i.fullscreen { "fullscreen" } else { "window" }
+            ))
+            .color(DIM),
+        );
+    });
+    ui.horizontal_wrapped(|ui| {
+        let hz = i
+            .refresh
+            .map_or("refresh unknown".into(), |h| format!("{h:.3} Hz"));
+        let vrr = i
+            .vrr
+            .map_or("no VRR".into(), |(a, b)| format!("VRR {a:.0}-{b:.0} Hz"));
+        ui.label(format!("{hz} · {vrr} · jitter {:.2} ms", i.jitter_ms));
+        if let Some(p) = &i.presented {
+            ui.label(
+                RichText::new(format!(
+                    "flips {:.2} Hz, {:.0} % VSync",
+                    p.hz,
+                    p.vsync * 100.0
+                ))
+                .color(DIM),
+            );
+        }
+    });
+}
+
+fn strategies_ui(ui: &mut egui::Ui, m: &SetupMode, i: &Info, out: &mut Vec<SetupKey>) {
+    for (tag, k) in &i.candidates {
+        let mut text = format!("{tag:<10} {}", kind_label(*k));
+        if *k == i.auto {
+            text.push_str("  ← auto");
+        }
+        if i.override_kind == Some(*k) {
+            text.push_str("  · saved override");
+        }
+        let sel = *k == i.current;
+        if ui
+            .add(egui::Button::selectable(
+                sel,
+                RichText::new(text).monospace(),
+            ))
+            .clicked()
+        {
+            out.push(SetupKey::Pick(*k));
+        }
+    }
+    ui.label(
+        RichText::new(format!(
+            "running {} · speed {:+.2} %",
+            i.current_tag,
+            i.speed_dev * 100.0
+        ))
+        .color(DIM),
+    );
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(format!("Latency margin {:.1} ms", i.margin * 1e3));
+        if ui.small_button("−").clicked() {
+            out.push(SetupKey::MarginDown);
+        }
+        if ui.small_button("+").clicked() {
+            out.push(SetupKey::MarginUp);
+        }
+        let note = match m.tuning {
+            Tuning::Measuring => "measuring…".to_string(),
+            Tuning::Tuned(o) if o.p99 >= 0.0 => format!(
+                "tuned: 99 % of frames finish ≤ {:.2} ms after their deadline",
+                o.p99 * 1e3
+            ),
+            Tuning::Tuned(o) => format!(
+                "tuned: 99 % of frames finish ≥ {:.2} ms before their deadline",
+                -o.p99 * 1e3
+            ),
+            Tuning::Manual => "set by hand".to_string(),
+            Tuning::NotApplicable if i.lock => "too few frames".to_string(),
+            Tuning::NotApplicable => "only used by VSync lock".to_string(),
+        };
+        ui.label(RichText::new(note).color(DIM));
+    });
+    if m.tuning == Tuning::Measuring {
+        ui.add(egui::ProgressBar::new(i.progress).desired_height(6.0));
+    }
+}
+
+fn measured(r: &StepResult) -> String {
+    r.report.as_ref().map_or("no data".into(), |rep| {
+        let lat = rep
+            .latency_ms
+            .map_or(String::new(), |(mean, _)| format!(", latency {mean:.1} ms"));
+        format!(
+            "measured {} (onsets rms {:.2} ms{lat})",
+            rep.verdict, rep.onset_rms_ms
+        )
+    })
+}
+
+fn assistant_ui(ui: &mut egui::Ui, a: &Assistant, i: &Info, out: &mut Vec<SetupKey>) {
+    ui.label(RichText::new("Test assistant").strong());
+    match a.phase {
+        Phase::Running { .. } => {
+            ui.label(format!(
+                "Strategy {} of {}: {} – watch the moving sprite and the stripes.",
+                a.results.len() + 1,
+                a.total,
+                i.current_tag
+            ));
+            ui.add(egui::ProgressBar::new(i.step_progress).desired_height(6.0));
+        }
+        Phase::Verdict => {
+            let r = a.results.last();
+            ui.label(format!(
+                "How did {} look?",
+                r.map_or("it".to_string(), |r| r.tag.clone())
+            ));
+            ui.horizontal_wrapped(|ui| {
+                for (key, v, label) in [
+                    ("1", Seen::Smooth, "smooth"),
+                    ("2", Seen::Judders, "judders"),
+                    ("3", Seen::Tearing, "tearing"),
+                    ("4", Seen::Flickers, "flickers"),
+                    ("S", Seen::Skipped, "skip"),
+                ] {
+                    if ui.button(format!("{key} {label}")).clicked() {
+                        out.push(SetupKey::Seen(v));
+                    }
+                }
+            });
+            if let Some(r) = r {
+                ui.label(RichText::new(measured(r)).color(DIM));
+            }
+        }
+        Phase::Done => {
+            ui.label("Ranking – Enter keeps the selected strategy; judder/tearing ones are left out here.");
+            for (n, r) in a.results.iter().enumerate() {
+                let text = format!(
+                    "{:<10} you: {:<9} {}",
+                    r.tag,
+                    r.seen.map_or("–", |v| v.name()),
+                    measured(r)
+                );
+                if ui
+                    .add(egui::Button::selectable(
+                        n == a.pick,
+                        RichText::new(text).monospace(),
+                    ))
+                    .clicked()
+                {
+                    out.push(SetupKey::Pick(r.kind));
+                }
+            }
+        }
+    }
+}
+
+/// A small line graph of `data` (newest right) with its last value and range.
+fn graph(ui: &mut egui::Ui, label: &str, data: &std::collections::VecDeque<f32>, unit: &str) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 44.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 2.0, egui::Color32::from_black_alpha(90));
+    let Some(&last) = data.back() else {
+        return;
+    };
+    let (mut lo, mut hi) = data
+        .iter()
+        .fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+    let span = (hi - lo).max(1e-3);
+    lo -= span * 0.1;
+    hi += span * 0.1;
+    let n = data.len();
+    let w = rect.width();
+    let pts: Vec<egui::Pos2> = data
+        .iter()
+        .enumerate()
+        .map(|(k, &v)| {
+            let x = rect.right() - (n - 1 - k) as f32 / (HISTORY - 1) as f32 * w;
+            let y = rect.bottom() - (v - lo) / (hi - lo) * rect.height();
+            egui::pos2(x, y)
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, egui::Stroke::new(1.0, ACCENT)));
+    p.text(
+        rect.left_top() + egui::vec2(4.0, 2.0),
+        Align2::LEFT_TOP,
+        format!(
+            "{label} {last:.2} {unit}  ({:.2} – {:.2})",
+            lo + span * 0.1,
+            hi - span * 0.1
+        ),
+        egui::FontId::proportional(11.0),
+        DIM,
+    );
+}
+
+fn pro_ui(ui: &mut egui::Ui, m: &SetupMode, i: &Info) {
+    graph(ui, "display interval", &m.history.interval, "ms");
+    graph(ui, "audio fill", &m.history.fill, "samples");
+    graph(ui, "speed", &m.history.speed, "%");
+    ui.label(
+        RichText::new(format!(
+            "late {} · slips {} · audio fill {} · overshoot {}",
+            i.late,
+            i.slips,
+            i.audio_fill,
+            i.overshoot.map_or("–".into(), |o| format!(
+                "p50 {:.2} p99 {:.2} max {:.2} ms ({} frames)",
+                o.p50 * 1e3,
+                o.p99 * 1e3,
+                o.max * 1e3,
+                o.frames
+            ))
+        ))
+        .monospace()
+        .color(DIM),
+    );
+}
+
+fn scenes_ui(ui: &mut egui::Ui, m: &SetupMode, out: &mut Vec<SetupKey>) {
+    ui.horizontal_wrapped(|ui| {
+        for (n, label) in [(1u8, "Motion"), (2, "Brightness"), (3, "Sound")] {
+            if ui
+                .add(egui::Button::selectable(
+                    m.scene == n,
+                    format!("{n} {label}"),
+                ))
+                .clicked()
+            {
+                out.push(SetupKey::Scene(n));
+            }
+        }
+        ui.label(RichText::new(format!("sprite {} px/frame (↑↓)", m.sprite_speed)).color(DIM));
+    });
+}
+
+fn buttons_ui(ui: &mut egui::Ui, m: &SetupMode, i: &Info, out: &mut Vec<SetupKey>) {
+    ui.horizontal_wrapped(|ui| {
+        let done = m.assistant.as_ref().is_some_and(|a| a.phase == Phase::Done);
+        if (m.assistant.is_none() || done) && ui.button("Confirm (Enter)").clicked() {
+            out.push(SetupKey::Confirm);
+        }
+        if m.assistant.is_some() {
+            if ui.button("Stop assistant (Esc)").clicked() {
+                out.push(SetupKey::Cancel);
+            }
+        } else {
+            if ui.button("Cancel (Esc)").clicked() {
+                out.push(SetupKey::Cancel);
+            }
+            let fs = if i.fullscreen {
+                "Back to window (F)"
+            } else {
+                "Also check fullscreen (F)"
+            };
+            if ui.button(fs).clicked() {
+                out.push(SetupKey::Fullscreen);
+            }
+            if ui
+                .button("Reset profile (R)")
+                .on_hover_text("Forget the override, margin and failed strategies here")
+                .clicked()
+            {
+                out.push(SetupKey::ResetProfile);
+            }
+            if ui
+                .button("Test assistant (A)")
+                .on_hover_text("Every possible strategy for 10 s, you judge each one")
+                .clicked()
+            {
+                out.push(SetupKey::Assistant);
+            }
+        }
+        if ui
+            .button("Export report (E)")
+            .on_hover_text("ZIP with measurements, verdicts and logs – no personal data")
+            .clicked()
+        {
+            out.push(SetupKey::Export);
+        }
+        if m.report.is_some() && ui.button("Open folder (O)").clicked() {
+            out.push(SetupKey::OpenFolder);
+        }
+    });
+    let help = match m.assistant.as_ref().map(|a| a.phase) {
+        None => "Tab/←→ strategy · 1-3 scene · ↑↓ sprite speed · +/− margin · P details",
+        Some(Phase::Running { .. }) => "watch · ↑↓ sprite speed · P details",
+        Some(Phase::Verdict) => "1 smooth · 2 judders · 3 tearing · 4 flickers · S skip",
+        Some(Phase::Done) => "Tab/←→ pick · Enter keep · Esc back",
+    };
+    ui.label(RichText::new(help).small().color(DIM));
 }
 
 #[cfg(test)]
@@ -638,16 +1122,23 @@ mod tests {
     fn ab_cycles_through_possible_strategies_and_cancel_restores() {
         let mut s = sync(99.982);
         let mut m = SetupMode::new(&mut s, 0.0);
+        let mut log = PresentLog::memory();
         assert_eq!(s.decision().to_string(), "lock2");
-        assert_eq!(m.apply(SetupKey::Next, &mut s, 1.0), Outcome::None);
+        assert_eq!(
+            m.apply(SetupKey::Next, &mut s, &mut log, 1.0),
+            Outcome::None
+        );
         assert_eq!(s.decision().to_string(), "blend");
-        m.apply(SetupKey::Next, &mut s, 2.0);
+        m.apply(SetupKey::Next, &mut s, &mut log, 2.0);
         assert_eq!(s.decision().to_string(), "lock2");
-        m.apply(SetupKey::Prev, &mut s, 3.0);
+        m.apply(SetupKey::Prev, &mut s, &mut log, 3.0);
         assert_eq!(s.decision().to_string(), "blend");
-        m.apply(SetupKey::MarginUp, &mut s, 3.5);
+        m.apply(SetupKey::MarginUp, &mut s, &mut log, 3.5);
         assert_eq!(m.tuning, Tuning::Manual);
-        assert_eq!(m.apply(SetupKey::Cancel, &mut s, 4.0), Outcome::Leave);
+        assert_eq!(
+            m.apply(SetupKey::Cancel, &mut s, &mut log, 4.0),
+            Outcome::Leave
+        );
         assert_eq!(s.decision().to_string(), "lock2");
         assert_eq!(s.margin().0, crate::timing::pacer::DEFAULT_MARGIN);
         assert!(s.take_learned().is_none(), "cancel saves nothing");
@@ -657,8 +1148,12 @@ mod tests {
     fn measurement_tunes_the_lock_margin_and_writes_status_rows() {
         let mut s = sync(99.982);
         let mut m = SetupMode::new(&mut s, 0.0);
-        assert!(m.update(&mut s, 0.1).is_some(), "first status rows");
-        assert!(m.update(&mut s, 0.2).is_none(), "unchanged");
+        let mut log = PresentLog::memory();
+        assert!(
+            m.update(&mut s, &mut log, 0, 0.1).is_some(),
+            "first status rows"
+        );
+        assert!(m.update(&mut s, &mut log, 0, 0.2).is_none(), "unchanged");
         // 12 s of frames, each finished 1 ms after its deadline.
         let period = 1.0 / 99.982;
         let mut n = 0u64;
@@ -672,16 +1167,103 @@ mod tests {
             s.on_acquire(t);
             t += period;
         }
-        m.update(&mut s, 12.0);
+        m.update(&mut s, &mut log, 0, 12.0);
         let Tuning::Tuned(o) = m.tuning else {
             panic!("{:?}", m.tuning)
         };
         assert!((o.p99 - 0.001).abs() < 1e-6, "{o:?}");
         assert!((s.margin().0 - 0.0045).abs() < 1e-6, "{:?}", s.margin());
-        assert_eq!(m.apply(SetupKey::Confirm, &mut s, 12.5), Outcome::Leave);
+        assert_eq!(
+            m.apply(SetupKey::Confirm, &mut s, &mut log, 12.5),
+            Outcome::Leave
+        );
         let (_, l, _) = s.take_learned().unwrap();
         assert_eq!(l.force, None, "the automatic choice is no override");
         assert!((l.margin.unwrap() - 0.0045).abs() < 1e-6);
+    }
+
+    /// Presents at `hz` from `from` to `to` showing frame `i / k` whole.
+    fn presents(log: &mut PresentLog, tag: &str, hz: f64, k: u64, from: f64, to: f64) {
+        let mut i = (from * hz).ceil() as u64;
+        while (i as f64) / hz < to {
+            let t = i as f64 / hz;
+            let f = i / k;
+            log.push(
+                Record {
+                    seq: i,
+                    acquire: t,
+                    flip: crate::timing::presentlog::Flip::Unknown,
+                    strategy: tag.into(),
+                    frames: Some((f, f, 1.0)),
+                    done: Some(t - 0.005),
+                    speed: 1.0,
+                },
+                t,
+            );
+            i += 1;
+        }
+    }
+
+    #[test]
+    fn assistant_runs_every_strategy_ranks_and_excludes() {
+        let mut s = sync(99.982);
+        let mut m = SetupMode::new(&mut s, 0.0);
+        let mut log = PresentLog::memory();
+        assert_eq!(
+            m.apply(SetupKey::Assistant, &mut s, &mut log, 0.0),
+            Outcome::Pokes(vec![(SCENE, 1)])
+        );
+        assert_eq!(s.decision().to_string(), "lock2");
+        // Verdict keys do nothing while the step runs.
+        m.apply(SetupKey::Scene(1), &mut s, &mut log, 1.0);
+        presents(&mut log, "lock2", 99.982, 2, 0.0, 10.0);
+        m.update(&mut s, &mut log, 0, 10.1);
+        let a = m.assistant.as_ref().unwrap();
+        assert_eq!(a.phase, Phase::Verdict);
+        let rep = a.results[0].report.as_ref().unwrap();
+        assert_eq!(rep.frames, 400, "{rep:?}");
+        // 2 = judders (digit keys are verdicts now), then blend runs.
+        m.apply(SetupKey::Scene(2), &mut s, &mut log, 10.2);
+        assert_eq!(s.decision().to_string(), "blend");
+        presents(&mut log, "blend", 99.982, 2, 10.2, 20.2);
+        m.update(&mut s, &mut log, 0, 20.3);
+        m.apply(SetupKey::Seen(Seen::Smooth), &mut s, &mut log, 20.4);
+        let a = m.assistant.as_ref().unwrap();
+        assert_eq!(a.phase, Phase::Done);
+        assert_eq!(a.results[0].seen, Some(Seen::Judders));
+        assert_eq!(a.pick, 1, "the smooth one is preselected");
+        assert_eq!(s.decision().to_string(), "blend");
+        assert_eq!(
+            m.apply(SetupKey::Confirm, &mut s, &mut log, 21.0),
+            Outcome::Leave
+        );
+        let (_, l, _) = s.take_learned().unwrap();
+        assert_eq!(l.excluded, vec![Kind::Lock]);
+        assert_eq!(
+            l.force, None,
+            "blend is the automatic choice once lock is out"
+        );
+        assert_eq!(s.decision().to_string(), "blend");
+        // Reset brings the lock back.
+        s.reset_profile(22.0);
+        assert_eq!(s.decision().to_string(), "lock2");
+    }
+
+    #[test]
+    fn stopping_the_assistant_goes_back_to_the_setup() {
+        let mut s = sync(99.982);
+        let mut m = SetupMode::new(&mut s, 0.0);
+        let mut log = PresentLog::memory();
+        m.apply(SetupKey::Assistant, &mut s, &mut log, 0.0);
+        m.apply(SetupKey::Next, &mut s, &mut log, 1.0);
+        assert_eq!(s.decision().to_string(), "lock2", "no A/B while it runs");
+        assert_eq!(
+            m.apply(SetupKey::Cancel, &mut s, &mut log, 2.0),
+            Outcome::None
+        );
+        assert!(m.assistant.is_none());
+        assert!(!log.active(), "capture ended");
+        assert!(s.take_learned().is_none());
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub mod hotkeys;
 pub mod keymap;
 pub mod pads;
 pub mod presented;
+pub mod report;
 pub mod setup;
 pub mod sound;
 pub mod sync;
@@ -137,6 +138,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         setup_auto,
         setup_hinted: Vec::new(),
         live_mode: (Instant::now(), None),
+        last_shown: None,
         env_check_live: true,
         setup_script: setup::script_from_env(),
         setup_since: Instant::now(),
@@ -216,7 +218,7 @@ struct App {
     /// BADLINE_GUI_STATS: print display telemetry.
     sync_stats: bool,
     /// BADLINE_PRESENT_LOG: per-present log for the display self-tests.
-    present_log: Option<presented::PresentLog>,
+    present_log: presented::PresentLog,
     /// Display setup running (the user's machine is parked in the emulation).
     setup: Option<setup::SetupMode>,
     /// The emulation reported the setup machine running.
@@ -225,6 +227,8 @@ struct App {
     setup_auto: bool,
     /// Environments the "new display" hint was shown for (this session).
     setup_hinted: Vec<String>,
+    /// Last display time seen by the setup's pro view.
+    last_shown: Option<f64>,
     /// Last poll of the compositor's live mode and its result.
     live_mode: (Instant, Option<(u32, Option<bool>)>),
     /// Poll the live mode on the next environment check (resize, fullscreen).
@@ -405,6 +409,7 @@ impl App {
 
     fn leave_setup(&mut self) {
         if self.setup.take().is_some() {
+            self.present_log.take_capture();
             self.send(Cmd::Setup(emu::SetupCmd::Leave));
             self.keyboard.clear();
             self.send_keys();
@@ -423,13 +428,59 @@ impl App {
         let now = self.shared.now();
         let outcome = {
             let mut s = self.shared.sync.lock().unwrap();
-            m.apply(k, &mut s, now)
+            m.apply(k, &mut s, &mut self.present_log, now)
         };
         match outcome {
             setup::Outcome::None => {}
             setup::Outcome::Pokes(p) => self.send(Cmd::Setup(emu::SetupCmd::Poke(p))),
             setup::Outcome::Fullscreen => self.fullscreen(),
+            setup::Outcome::Export => self.export_report(),
+            setup::Outcome::OpenFolder(d) => report::open_folder(&d),
             setup::Outcome::Leave => self.leave_setup(),
+        }
+    }
+
+    /// Write the display test report (ZIP) into the screenshot folder.
+    fn export_report(&mut self) {
+        let Some(m) = &self.setup else {
+            return;
+        };
+        let (adapter, feedback, edid) = match &self.renderer {
+            Some(r) => (
+                r.adapter.clone(),
+                r.feedback.is_some(),
+                display::edid_bytes(r.window.current_monitor().as_ref()),
+            ),
+            None => (String::new(), false, None),
+        };
+        let (audio_rate, audio_fill, underruns) = {
+            let st = self.shared.status.lock().unwrap();
+            (st.audio_rate, st.fill, st.underruns)
+        };
+        let host = report::Host {
+            adapter,
+            feedback,
+            edid,
+            audio_rate,
+            audio_fill,
+            underruns,
+        };
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let (json, summary, logs) = {
+            let s = self.shared.sync.lock().unwrap();
+            report::build(&s, m, &host, secs)
+        };
+        let dir = self.cfg.video.screenshot_dir();
+        match report::write(&dir, secs, &json, &summary, &logs) {
+            Ok(p) => {
+                self.shared.notice(format!("test report: {}", p.display()));
+                if let Some(m) = &mut self.setup {
+                    m.report = Some(p);
+                }
+            }
+            Err(e) => self.shared.notice(format!("test report: {e}")),
         }
     }
 
@@ -470,7 +521,7 @@ impl App {
         let now = self.shared.now();
         let (pokes, info) = {
             let mut s = self.shared.sync.lock().unwrap();
-            let p = m.update(&mut s, now);
+            let p = m.update(&mut s, &mut self.present_log, fill, now);
             (p, m.info(&s, fill, now))
         };
         if let Some(p) = pokes {
@@ -973,9 +1024,30 @@ impl App {
         };
         let t_acquire = self.shared.now();
         let feedback = r.feedback.as_mut().map(|f| f.poll()).unwrap_or_default();
-        if let Some(l) = &mut self.present_log {
+        if self.present_log.active() {
+            let l = &mut self.present_log;
             for f in &feedback {
                 l.feedback(f);
+            }
+        }
+        if let Some(m) = &mut self.setup {
+            // Pro view: display intervals from flips, else from acquires.
+            let times: Vec<f64> = if r.feedback.is_some() {
+                feedback
+                    .iter()
+                    .filter_map(|f| match *f {
+                        presented::Feedback::Presented { t, .. } => Some(t),
+                        presented::Feedback::Discarded { .. } => None,
+                    })
+                    .collect()
+            } else {
+                vec![t_acquire]
+            };
+            for t in times {
+                if let Some(p) = self.last_shown {
+                    m.sample_interval(((t - p) * 1e3) as f32);
+                }
+                self.last_shown = Some(t);
             }
         }
         let status = self.shared.status.lock().unwrap().clone();
@@ -1031,7 +1103,7 @@ impl App {
                 }
             }
             let plan = s.on_acquire(t_acquire);
-            if self.present_log.is_some() {
+            if self.present_log.active() {
                 log_label = s.decision().to_string();
                 log_speed = s.speed();
             }
@@ -1137,8 +1209,8 @@ impl App {
         if let Some(r) = &mut self.renderer {
             r.render(tex, shown.as_ref().map(|(a, b, w)| (&**a, &**b, *w)), paint);
             self.presents += 1;
-            if let Some(l) = &mut self.present_log {
-                l.push(
+            if self.present_log.active() {
+                self.present_log.push(
                     crate::timing::presentlog::Record {
                         seq: r.presents,
                         acquire: t_acquire,
@@ -1182,9 +1254,7 @@ impl App {
             }
             r.window.set_title(&title);
             (self.presents, self.stat_t) = (0, Instant::now());
-            if let Some(l) = &mut self.present_log {
-                l.flush();
-            }
+            self.present_log.flush();
             let tel = self.shared.sync.lock().unwrap().telemetry(status.fill);
             self.sync_label = match tel.display_hz {
                 Some(hz) => format!("{} {hz:.2} Hz", tel.strategy),
@@ -1259,9 +1329,7 @@ impl ApplicationHandler for App {
                 if self.sync_stats {
                     eprintln!("presentation feedback: {}", r.feedback.is_some());
                 }
-                if let Some(l) = &mut self.present_log {
-                    l.feedback = r.feedback.is_some();
-                }
+                self.present_log.feedback = r.feedback.is_some();
                 self.egui = Some(egui_winit::State::new(
                     self.egui_ctx.clone(),
                     egui::ViewportId::ROOT,

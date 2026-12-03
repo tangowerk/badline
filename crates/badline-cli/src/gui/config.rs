@@ -260,6 +260,8 @@ pub struct DisplayProfile {
     pub force: Option<String>,
     /// Deadline margin before the VSync (ms), tuned in the display setup.
     pub margin_ms: Option<f64>,
+    /// Strategies judged as judder/tearing in the display setup's test assistant.
+    pub excluded: Vec<String>,
 }
 
 impl DisplayProfile {
@@ -273,6 +275,11 @@ impl DisplayProfile {
                 .collect(),
             force: self.force.as_deref().and_then(crate::timing::Kind::by_name),
             margin: self.margin_ms.map(|m| m / 1e3),
+            excluded: self
+                .excluded
+                .iter()
+                .filter_map(|k| crate::timing::Kind::by_name(k))
+                .collect(),
         }
     }
 
@@ -283,6 +290,7 @@ impl DisplayProfile {
             strategy,
             force: l.force.map(|k| k.name().to_string()),
             margin_ms: l.margin.map(|m| (m * 1e4).round() / 10.0),
+            excluded: l.excluded.iter().map(|k| k.name().to_string()).collect(),
         }
     }
 }

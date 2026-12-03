@@ -274,6 +274,9 @@ pub struct Learned {
     pub force: Option<Kind>,
     /// Deadline margin before the VSync (s), tuned in the setup screen.
     pub margin: Option<f64>,
+    /// Strategy kinds the user judged as judder/tearing in the test assistant (kept
+    /// out of the automatic choice here).
+    pub excluded: Vec<Kind>,
 }
 
 /// Facts for `decide`: OS/EDID hints, overridden by what was measured before.
@@ -298,6 +301,11 @@ pub fn facts(
             f.refresh = l.refresh;
         }
         f.failed = l.failed.clone();
+        for &k in &l.excluded {
+            if !f.failed.contains(&k) {
+                f.failed.push(k);
+            }
+        }
     }
     f
 }
