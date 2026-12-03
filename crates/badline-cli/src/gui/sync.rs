@@ -15,7 +15,7 @@
 
 use crate::timing::health::{Health, Presentations, Telemetry, Verdict};
 use crate::timing::host::{self, Display, Learned};
-use crate::timing::pacer::{Pacer, Show};
+use crate::timing::pacer::{Pacer, Show, VrrGrid};
 use crate::timing::{Decision, Facts, Kind, Prefs, Strategy, Target, decide};
 
 /// How often the health verdict is checked (s).
@@ -45,9 +45,9 @@ pub enum Plan {
     ByTime { cadence: bool },
     /// Lock: frame `n` (or a black refresh after it), wait for it until `until`.
     Frame { n: u64, dark: bool, until: f64 },
-    /// VRR: present each new frame when it is done, `repeat` times per frame
+    /// VRR: present on the frame schedule's grid, `repeat` times per frame
     /// period (LFC).
-    Vrr { repeat: u32, period: f64 },
+    Vrr(VrrGrid),
 }
 
 pub struct DisplaySync {
@@ -326,9 +326,9 @@ impl DisplaySync {
     fn plan(&self) -> Plan {
         let d = self.pacer.decision();
         match d.strategy {
-            Strategy::Vrr { repeat } => Plan::Vrr {
-                repeat,
-                period: self.target.period() / self.pacer.speed(),
+            Strategy::Vrr { .. } => match self.pacer.vrr_grid() {
+                Some(g) => Plan::Vrr(g),
+                None => Plan::Newest,
             },
             Strategy::Lock { .. } | Strategy::ModeSwitch { .. } => {
                 let Some(idx) = self.last_idx else {

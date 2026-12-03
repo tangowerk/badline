@@ -115,7 +115,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         env: None,
         env_check: true,
         was_running: false,
-        vrr_shown: None,
+        vrr_slot: None,
         mode_guard: None,
         sync_label: String::new(),
         sync_stats: std::env::var_os("BADLINE_GUI_STATS").is_some(),
@@ -186,8 +186,8 @@ struct App {
     env_check: bool,
     /// The last redraw ran the paced output (not paused/warp).
     was_running: bool,
-    /// VRR: frame number last presented, when, and how often.
-    vrr_shown: Option<(u64, f64, u32)>,
+    /// VRR: the last slot presented (frame, repeat).
+    vrr_slot: Option<(u64, u32)>,
     /// Display mode switched for fullscreen (strategy C); dropping it restores.
     mode_guard: Option<display::ModeGuard>,
     /// Strategy and measured rate for the status line.
@@ -726,22 +726,20 @@ impl App {
         match plan {
             sync::Plan::Newest => one(newest()),
             sync::Plan::Frame { n, until, .. } => one(self.shared.wait_frame(n, until)),
-            sync::Plan::Vrr { repeat, period } => {
-                let step = period / repeat as f64;
-                let now = self.shared.now();
-                let (want, until) = match self.vrr_shown {
-                    // LFC: show the frame again at its next slot unless a new one
-                    // arrives first.
-                    Some((n, at, c)) if c < repeat => (n + 1, at + c as f64 * step),
-                    Some((n, _, _)) => (n + 1, now + 1.5 * period),
-                    None => (0, now + 1.5 * period),
-                };
-                let f = self.shared.wait_frame(want, until).and(newest())?;
-                let now = self.shared.now();
-                self.vrr_shown = match self.vrr_shown {
-                    Some((n, at, c)) if f.n == n => Some((n, at, c + 1)),
-                    _ => Some((f.n, now, 1)),
-                };
+            sync::Plan::Vrr(grid) => {
+                // The next slot on the schedule's grid; wait for its frame (a late
+                // one up to half a step), then hold the present until the slot.
+                let (n, j) = grid.next(self.vrr_slot, self.shared.now());
+                let at = grid.at(n, j);
+                let f = self
+                    .shared
+                    .wait_frame(n, at + grid.step() / 2.0)
+                    .or_else(newest)?;
+                let left = at - self.shared.now();
+                if left > 0.0 {
+                    std::thread::sleep(Duration::from_secs_f64(left));
+                }
+                self.vrr_slot = Some((n, j));
                 one(Some(f))
             }
             sync::Plan::ByTime { cadence } => {
@@ -783,6 +781,13 @@ impl App {
         let (Some(r), Some(state)) = (&mut self.renderer, &mut self.egui) else {
             return;
         };
+        // VRR paces its presents itself (on presentation feedback platforms):
+        // mailbox, so a present reaches the compositor at once.
+        let vrr = self.was_running
+            && r.feedback.is_some()
+            && self.shared.sync.lock().unwrap().decision().strategy.kind()
+                == crate::timing::Kind::Vrr;
+        r.set_mailbox(vrr);
         // Wait for the swapchain (≈ the VSync with FIFO) – the sync's clock tick.
         let Some(tex) = r.acquire() else {
             return;
@@ -860,7 +865,7 @@ impl App {
             sync::Plan::Newest
         };
         if !running {
-            self.vrr_shown = None;
+            self.vrr_slot = None;
         }
         self.was_running = running;
         if !steady {

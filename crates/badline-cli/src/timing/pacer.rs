@@ -229,15 +229,76 @@ impl Pacer {
         })
     }
 
-    /// VRR: when to present frame `n`, finished at `done` (LFC repeats evenly
-    /// spaced over the frame period).
-    pub fn vrr_presents(&self, done: f64) -> Vec<f64> {
-        let repeat = match self.decision.strategy {
-            Strategy::Vrr { repeat } => repeat,
-            _ => 1,
+    /// VRR: the present grid of the current schedule (`None` outside VRR).
+    pub fn vrr_grid(&self) -> Option<VrrGrid> {
+        let Strategy::Vrr { repeat } = self.decision.strategy else {
+            return None;
         };
-        let step = self.target.period() / repeat as f64;
-        (0..repeat).map(|j| done + j as f64 * step).collect()
+        Some(VrrGrid {
+            repeat: repeat.max(1),
+            period: self.target.period() / self.decision.speed,
+            n0: self.frame0,
+            due0: self.t0,
+        })
+    }
+}
+
+/// Presents trail the frame deadline by this much (s): frames finish up to a
+/// chunk before it, rarely a little after.
+pub const VRR_PRESENT_DELAY: f64 = 0.0005;
+
+/// VRR present slots on the frame schedule: slot `(n, j)` = the `j`-th present
+/// of frame `n` (LFC repeats), at `due(n) + j·period/repeat + VRR_PRESENT_DELAY`.
+/// Presenting on this grid instead of "when the frame is done" keeps the flips
+/// evenly spaced (frames finish with the emulation's chunk jitter; presents
+/// closer than the display's minimum interval queue up in the compositor).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VrrGrid {
+    pub repeat: u32,
+    /// Frame period (s), speed included.
+    pub period: f64,
+    /// A frame and its deadline (s).
+    pub n0: u64,
+    pub due0: f64,
+}
+
+impl VrrGrid {
+    pub fn step(&self) -> f64 {
+        self.period / self.repeat as f64
+    }
+
+    /// Present time of slot `(n, j)`.
+    pub fn at(&self, n: u64, j: u32) -> f64 {
+        self.due0
+            + (n as f64 - self.n0 as f64) * self.period
+            + j as f64 * self.step()
+            + VRR_PRESENT_DELAY
+    }
+
+    /// The slot after `last`. Falls back to the first slot from `now` on when that
+    /// one is already half a step past (a stall) or more than a period ahead (the
+    /// schedule was rebased).
+    pub fn next(&self, last: Option<(u64, u32)>, now: f64) -> (u64, u32) {
+        let step = self.step();
+        if let Some((n, j)) = last {
+            let s = if j + 1 < self.repeat {
+                (n, j + 1)
+            } else {
+                (n + 1, 0)
+            };
+            let t = self.at(s.0, s.1);
+            if t >= now - step / 2.0 && t <= now + self.period + step {
+                return s;
+            }
+        }
+        // Slot index relative to (n0, 0), the first one not more than half a step past.
+        let i = ((now - step / 2.0 - VRR_PRESENT_DELAY - self.due0) / step).ceil() as i64;
+        let i = i.max(-(self.n0 as i64) * self.repeat as i64);
+        let r = self.repeat as i64;
+        (
+            (self.n0 as i64 + i.div_euclid(r)) as u64,
+            i.rem_euclid(r) as u32,
+        )
     }
 }
 
@@ -512,10 +573,19 @@ mod tests {
         let d = decide(&f, &Prefs::default());
         assert_eq!(d.to_string(), "vrr2");
         let p = Pacer::new(d, Target::PAL, Some(120.0), 0.0, 0);
-        // Present times over many frames: one interval only (T/2), no jitter.
-        let mut times = Vec::new();
-        for n in 0..500 {
-            times.extend(p.vrr_presents(p.due(n)));
+        let g = p.vrr_grid().unwrap();
+        // Walk the slots with a render loop that wakes up late by up to 2 ms: one
+        // interval only (T/2), no jitter, every frame twice.
+        let mut rng = Lcg(3);
+        let (mut last, mut times, mut frames) = (None, Vec::new(), Vec::new());
+        let mut now = 0.0;
+        for _ in 0..1000 {
+            let s = g.next(last, now);
+            let t = g.at(s.0, s.1);
+            times.push(t);
+            frames.push(s.0);
+            last = Some(s);
+            now = t + 0.002 * rng.next();
         }
         let half = Target::PAL.period() / 2.0;
         for w in times.windows(2) {
@@ -523,6 +593,29 @@ mod tests {
             // Every interval is inside the display's VRR range (55-120 Hz).
             assert!((1.0 / 120.0..=1.0 / 55.0).contains(&(w[1] - w[0])));
         }
+        assert!(frames.windows(2).all(|w| w[1] - w[0] <= 1));
+        assert_eq!(frames.iter().filter(|&&n| n == 100).count(), 2);
+        assert!((g.at(0, 0) - (p.due(0) + VRR_PRESENT_DELAY)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn vrr_grid_skips_past_slots_and_follows_a_rebase() {
+        let g = VrrGrid {
+            repeat: 2,
+            period: 0.02,
+            n0: 100,
+            due0: 10.0,
+        };
+        // After a 55 ms stall: the first slot not more than half a step past.
+        let s = g.next(Some((100, 0)), 10.055);
+        assert_eq!(s, (102, 1));
+        assert!(g.at(s.0, s.1) >= 10.055 - 0.005);
+        // Rebased far back (last slot's successor more than a period ahead).
+        let s = g.next(Some((500, 1)), 10.0);
+        assert_eq!(s, (100, 0));
+        // Before frame 0 of a fresh schedule: clamped to frame 0.
+        let g0 = VrrGrid { n0: 0, ..g };
+        assert_eq!(g0.next(None, 9.0), (0, 0));
     }
 
     /// Clock restarts (a display much faster than assumed, no VSync at all) must not
