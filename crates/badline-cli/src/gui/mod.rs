@@ -49,7 +49,16 @@ const BLEND_DELAY: Duration = Duration::from_micros(19_950);
 const MESSAGE_TIME: Duration = Duration::from_secs(8);
 
 /// Display environment signature: monitor name, size, refresh (mHz), fullscreen.
-type EnvSig = (Option<String>, (u32, u32), Option<u32>, bool);
+/// Monitor name, size, winit refresh (mHz), fullscreen, compositor's live mode.
+type EnvSig = (
+    Option<String>,
+    (u32, u32),
+    Option<u32>,
+    bool,
+    Option<(u32, Option<bool>)>,
+);
+/// How often the compositor's live mode is polled.
+const LIVE_MODE_EVERY: Duration = Duration::from_secs(2);
 
 /// Command-line options; given ones override the config for this session only.
 pub struct Options {
@@ -127,6 +136,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         setup_acked: false,
         setup_auto,
         setup_hinted: Vec::new(),
+        live_mode: (Instant::now(), None),
+        env_check_live: true,
         setup_script: setup::script_from_env(),
         setup_since: Instant::now(),
         started: Instant::now(),
@@ -214,6 +225,10 @@ struct App {
     setup_auto: bool,
     /// Environments the "new display" hint was shown for (this session).
     setup_hinted: Vec<String>,
+    /// Last poll of the compositor's live mode and its result.
+    live_mode: (Instant, Option<(u32, Option<bool>)>),
+    /// Poll the live mode on the next environment check (resize, fullscreen).
+    env_check_live: bool,
     /// BADLINE_SETUP_KEYS: scripted setup keys (self-tests), relative to
     /// `setup_since`.
     setup_script: Vec<(f64, setup::SetupKey)>,
@@ -600,6 +615,7 @@ impl App {
         {
             self.mode_guard = None;
             self.env_check = true;
+            self.env_check_live = true;
         }
         let want = match self.shared.sync.lock().unwrap().decision().strategy {
             crate::timing::Strategy::ModeSwitch { refresh, .. } => refresh,
@@ -630,6 +646,7 @@ impl App {
         }
         // The new rate shows up as a new environment → lock on it.
         self.env_check = true;
+        self.env_check_live = true;
     }
 
     fn key(&mut self, ev: &KeyEvent) {
@@ -812,12 +829,17 @@ impl App {
         };
         let mon = r.window.current_monitor();
         let fullscreen = r.window.fullscreen().is_some();
+        if self.live_mode.0.elapsed() >= LIVE_MODE_EVERY || self.env_check_live {
+            self.live_mode = (Instant::now(), display::live_mode(mon.as_ref()));
+            self.env_check_live = false;
+        }
         let sig = (
             mon.as_ref().and_then(|m| m.name()),
             mon.as_ref()
                 .map_or((0, 0), |m| (m.size().width, m.size().height)),
             mon.as_ref().and_then(|m| m.refresh_rate_millihertz()),
             fullscreen,
+            self.live_mode.1,
         );
         if self.env.as_ref() == Some(&sig) {
             return;
@@ -1288,9 +1310,11 @@ impl ApplicationHandler for App {
                     r.resize(s.width, s.height);
                 }
                 self.env_check = true;
+                self.env_check_live = true;
             }
             WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } => {
                 self.env_check = true;
+                self.env_check_live = true;
             }
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),

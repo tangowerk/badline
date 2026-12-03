@@ -80,6 +80,16 @@ fn winit_output(monitor: Option<&MonitorHandle>) -> Output {
     }
 }
 
+/// The compositor's live view of an output: refresh (mHz) and whether VRR is
+/// active. Cheap enough to poll every few seconds – winit keeps reporting the rate
+/// the output had when it appeared, so a mode switch done by the compositor (or VRR
+/// turning on a moment after fullscreen) only shows up here.
+pub fn live_mode(monitor: Option<&MonitorHandle>) -> Option<(u32, Option<bool>)> {
+    let name = monitor?.name()?;
+    let o = compositor_output(&name)?;
+    Some(((o.refresh? * 1000.0).round() as u32, o.vrr_active))
+}
+
 /// The compositor's view of the output called `name` (Hyprland, Sway).
 #[cfg(target_os = "linux")]
 fn compositor_output(name: &str) -> Option<Output> {
