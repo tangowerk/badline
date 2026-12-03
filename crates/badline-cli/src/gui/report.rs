@@ -88,6 +88,7 @@ fn utc(secs: u64) -> (String, String) {
 }
 
 fn os_name() -> String {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut s = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     #[cfg(target_os = "linux")]
     {
