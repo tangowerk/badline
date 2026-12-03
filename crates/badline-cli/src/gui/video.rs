@@ -8,6 +8,7 @@ use egui_winit::winit::window::Window;
 
 use super::emu::{FRAME_H, FRAME_W, Frame};
 use crate::screenshot::Crop;
+use crate::timing::bfi::{self, Light};
 
 /// PAL pixel aspect ratio (width / height of one C64 pixel).
 pub const PAL_ASPECT: f64 = 0.9365;
@@ -32,6 +33,8 @@ struct Uniforms {
     crop: [f32; 4],
     view: [f32; 4],
     params: [f32; 4],
+    bfi: [f32; 4],
+    bfi2: [f32; 4],
     palette: [[f32; 4]; 16],
 }
 
@@ -56,6 +59,9 @@ pub struct Renderer {
     /// Frame sequence number held by each texture.
     loaded: [u64; 2],
     palette: [[f32; 4]; 16],
+    /// The surface stores sRGB-encoded colours with automatic conversion (the
+    /// shader works in linear light).
+    srgb: bool,
     pub crop: Crop,
     pub integer: bool,
     /// Physical pixels at the bottom kept free for a panel (display setup): the
@@ -205,6 +211,7 @@ impl Renderer {
             textures,
             loaded: [0; 2],
             palette,
+            srgb,
             crop,
             integer: false,
             reserve_bottom: 0,
@@ -282,17 +289,26 @@ impl Renderer {
 
     /// Draw `older` blended towards `newer` by `w` (0 = older only) – or a black
     /// picture without frames – with the egui output on top, into `tex`, and present.
+    /// `light`: BFI lighting of this refresh (a rolling scan shows `newer` with
+    /// the bottom rows still from `older`); `compensation` scales its light gain.
     pub fn render(
         &mut self,
         tex: wgpu::SurfaceTexture,
         frames: Option<(&Frame, &Frame, f32)>,
+        light: Light,
+        compensation: f32,
         ui: UiPaint,
     ) {
         let (older, newer, w) = match frames {
-            Some(f) => f,
-            None => {
+            Some(f) if !light.dark() => f,
+            _ => {
                 return self.present_ui_only(tex, ui);
             }
+        };
+        let mode = match light.mode {
+            bfi::Mode::Full => 0.0,
+            bfi::Mode::Bfi => 1.0,
+            bfi::Mode::Scan => 2.0,
         };
         self.upload(0, older);
         self.upload(1, newer);
@@ -314,6 +330,13 @@ impl Renderer {
             ],
             view: [x, y, vw, vh],
             params: [w, vw / self.crop.w as f32, vh / self.crop.h as f32, 0.0],
+            bfi: [mode, light.phase as f32, light.k as f32, light.lit as f32],
+            bfi2: [
+                light.gain(compensation),
+                bfi::SCAN_EDGE,
+                if self.srgb { 0.0 } else { 1.0 },
+                0.0,
+            ],
             palette: self.palette,
         };
         self.queue

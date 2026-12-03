@@ -13,9 +13,10 @@
 //! usually transient (load, a window being dragged) – it is retried with back-off
 //! instead of being remembered.
 
+use crate::timing::bfi::Light;
 use crate::timing::health::{Health, Presentations, Telemetry, Verdict};
 use crate::timing::host::{self, Display, Learned};
-use crate::timing::pacer::{DEFAULT_MARGIN, Pacer, Show, VrrGrid};
+use crate::timing::pacer::{DEFAULT_MARGIN, Pacer, VrrGrid};
 use crate::timing::{Decision, Facts, Kind, Prefs, Strategy, Target, decide};
 
 /// How often the health verdict is checked (s).
@@ -75,8 +76,8 @@ pub enum Plan {
     Newest,
     /// Frames by time: blended (fallback D below 200 Hz) or whole (`cadence`).
     ByTime { cadence: bool },
-    /// Lock: frame `n` (or a black refresh after it), wait for it until `until`.
-    Frame { n: u64, dark: bool, until: f64 },
+    /// Lock: frame `n` lit as `light` (BFI), wait for it until `until`.
+    Frame { n: u64, light: Light, until: f64 },
     /// VRR: present on the frame schedule's grid, `repeat` times per frame
     /// period (LFC).
     Vrr(VrrGrid),
@@ -520,8 +521,8 @@ impl DisplaySync {
                 // The image acquired now is shown on the next refresh.
                 match self.pacer.show(idx + 1) {
                     Some(s) => Plan::Frame {
-                        n: s.frame(),
-                        dark: matches!(s, Show::Dark(_)),
+                        n: s.n,
+                        light: d.light(s.phase),
                         until: self.pacer.clock().predict(idx + 1) - RENDER_GUARD,
                     },
                     None => Plan::Newest,

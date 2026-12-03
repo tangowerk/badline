@@ -27,10 +27,12 @@ pub enum Hot {
     CyclePalette,
     /// Display setup (test program, strategy A/B, latency) on / off.
     DisplaySetup,
+    /// Black frame insertion on / off.
+    Bfi,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 14] = [
+    pub const ALL: [Hot; 15] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -45,6 +47,7 @@ impl Hot {
         Hot::CycleCrop,
         Hot::CyclePalette,
         Hot::DisplaySetup,
+        Hot::Bfi,
     ];
 
     /// Config key.
@@ -64,6 +67,7 @@ impl Hot {
             Hot::CycleCrop => "cycle_crop",
             Hot::CyclePalette => "cycle_palette",
             Hot::DisplaySetup => "display_setup",
+            Hot::Bfi => "bfi",
         }
     }
 
@@ -83,6 +87,7 @@ impl Hot {
             Hot::CycleCrop => "picture area / border zoom",
             Hot::CyclePalette => "colour palette",
             Hot::DisplaySetup => "display setup on / off",
+            Hot::Bfi => "black frame insertion on / off",
         }
     }
 
@@ -103,6 +108,7 @@ impl Hot {
             Hot::CycleCrop => (&["Alt+F11"], ""),
             Hot::CyclePalette => (&["Alt+F12"], ""),
             Hot::DisplaySetup => (&["Alt+D"], ""),
+            Hot::Bfi => (&["Alt+B"], ""),
         }
     }
 }
