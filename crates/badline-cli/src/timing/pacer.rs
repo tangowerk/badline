@@ -213,7 +213,12 @@ impl Pacer {
     pub fn show(&self, idx: i64) -> Option<Show> {
         let (k, a) = (self.lock_k()?, self.anchor?);
         let rel = idx - a;
-        let n = self.frame0 as i64 + rel.div_euclid(k);
+        if rel < 0 {
+            // Before the (new) anchor: the frames of the old schedule may already
+            // have been shown – never step back to them.
+            return None;
+        }
+        let n = self.frame0 as i64 + rel / k;
         // BFI: the last `bfi_dark` refreshes of each frame are black.
         let phase = rel.rem_euclid(k);
         let n = n.max(0) as u64;

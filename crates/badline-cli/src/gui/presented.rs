@@ -10,6 +10,8 @@ use egui_winit::winit::window::Window;
 pub enum Feedback {
     /// Shown at `t` (seconds on the GUI's clock, `Shared::now`).
     Presented {
+        /// Present number given to [`PresentFeedback::before_present`].
+        seq: u64,
         t: f64,
         /// Refresh period the compositor predicts for the output (s); `None` for
         /// VRR outputs or when unknown (the protocol sends 0 then).
@@ -24,7 +26,7 @@ pub enum Feedback {
         zero_copy: bool,
     },
     /// Never shown (replaced by a newer image before the flip).
-    Discarded,
+    Discarded { seq: u64 },
 }
 
 #[cfg(target_os = "linux")]
@@ -38,7 +40,7 @@ impl PresentFeedback {
     pub fn new(_window: &Window, _now: impl Fn() -> f64 + Send + 'static) -> Option<Self> {
         None
     }
-    pub fn before_present(&mut self) {}
+    pub fn before_present(&mut self, _seq: u64) {}
     pub fn poll(&mut self) -> Vec<Feedback> {
         Vec::new()
     }
@@ -122,10 +124,10 @@ mod wayland {
 
         /// Ask for feedback on the next commit of the surface – call right before
         /// `Queue::present` (on the same thread, so the request precedes the
-        /// commit on the wire).
-        pub fn before_present(&mut self) {
+        /// commit on the wire). `seq` comes back with the feedback.
+        pub fn before_present(&mut self, seq: u64) {
             if let Some(p) = &self.state.presentation {
-                p.feedback(&self.surface, &self.qh, ());
+                p.feedback(&self.surface, &self.qh, seq);
                 let _ = self.conn.flush();
             }
         }
@@ -192,12 +194,12 @@ mod wayland {
         }
     }
 
-    impl Dispatch<WpPresentationFeedback, ()> for State {
+    impl Dispatch<WpPresentationFeedback, u64> for State {
         fn event(
             state: &mut Self,
             _: &WpPresentationFeedback,
             event: wp_presentation_feedback::Event,
-            _: &(),
+            &seq: &u64,
             _: &Connection,
             _: &QueueHandle<Self>,
         ) {
@@ -219,6 +221,7 @@ mod wayland {
                         WEnum::Unknown(b) => FbKind::from_bits_truncate(b),
                     };
                     state.got.push(Feedback::Presented {
+                        seq,
                         t: secs + tv_nsec as f64 * 1e-9 + off,
                         refresh: (refresh != 0).then_some(refresh as f64 * 1e-9),
                         vsync: flags.contains(FbKind::Vsync),
@@ -228,10 +231,88 @@ mod wayland {
                     });
                 }
                 wp_presentation_feedback::Event::Discarded => {
-                    state.got.push(Feedback::Discarded);
+                    state.got.push(Feedback::Discarded { seq });
                 }
                 _ => {}
             }
         }
+    }
+}
+
+/// Writes the presentation log (`BADLINE_PRESENT_LOG=<file>`, M13 S2c): a record
+/// waits for its feedback (at most [`FEEDBACK_WAIT`]), then goes to the file in
+/// present order.
+pub struct PresentLog {
+    out: std::io::BufWriter<std::fs::File>,
+    pending: std::collections::VecDeque<crate::timing::presentlog::Record>,
+    /// Feedback is expected (else records are written at once as `Unknown`).
+    pub feedback: bool,
+}
+
+/// Records whose feedback did not come within this long are written without (s).
+const FEEDBACK_WAIT: f64 = 0.5;
+
+impl PresentLog {
+    pub fn from_env() -> Option<PresentLog> {
+        use std::io::Write;
+        let path = std::env::var_os("BADLINE_PRESENT_LOG")?;
+        let file = match std::fs::File::create(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("present log {}: {e}", path.to_string_lossy());
+                return None;
+            }
+        };
+        let mut out = std::io::BufWriter::new(file);
+        let _ = writeln!(out, "{}", crate::timing::presentlog::HEADER);
+        Some(PresentLog {
+            out,
+            pending: Default::default(),
+            feedback: false,
+        })
+    }
+
+    /// Attach feedback to its record.
+    pub fn feedback(&mut self, fb: &Feedback) {
+        use crate::timing::presentlog::Flip;
+        let (seq, flip) = match *fb {
+            Feedback::Presented {
+                seq,
+                t,
+                vsync,
+                hw_clock,
+                ..
+            } => (
+                seq,
+                Flip::Shown {
+                    t,
+                    vsync,
+                    hw: hw_clock,
+                },
+            ),
+            Feedback::Discarded { seq } => (seq, Flip::Discarded),
+        };
+        if let Some(r) = self.pending.iter_mut().find(|r| r.seq == seq) {
+            r.flip = flip;
+        }
+    }
+
+    /// A new present; writes every record that is complete or waited long enough.
+    pub fn push(&mut self, rec: crate::timing::presentlog::Record, now: f64) {
+        use crate::timing::presentlog::Flip;
+        use std::io::Write;
+        self.pending.push_back(rec);
+        while let Some(r) = self.pending.front() {
+            if self.feedback && r.flip == Flip::Unknown && now - r.acquire < FEEDBACK_WAIT {
+                break;
+            }
+            let r = self.pending.pop_front().unwrap();
+            let _ = writeln!(self.out, "{}", r.line());
+        }
+    }
+
+    pub fn flush(&mut self) {
+        use std::io::Write;
+        let _ = self.out.flush();
     }
 }
