@@ -17,14 +17,29 @@ const WINDOW: f64 = 2.0;
 const MIN_SPAN: f64 = 1.0;
 /// A median refresh period this far off the expected one means a rate change.
 const RATE_CHANGE: f64 = 0.005;
-/// Share of missed VSyncs a lock tolerates.
-const MAX_MISSED: f64 = 0.02;
+/// Separate stalls (one or more missed VSyncs each) a lock tolerates per window.
+/// A single stall – a screen capture, a camera starting, the compositor busy for a
+/// moment – is no reason to give up the lock (blending would not show it better);
+/// a lock that cannot keep up misses again and again (M13 S2c: a 30 ms hiccup when
+/// a webcam started dropped a fullscreen lock2 to blend).
+const MAX_STALLS: usize = 2;
 /// VRR: present intervals further off than this count as not followed …
 const VRR_DEV: f64 = 0.0015;
 /// … and more than this share of them fails VRR.
 const VRR_MAX_OFF: f64 = 0.1;
-/// VRR: the displayed frame rate may differ this much from the presented one.
+/// With flip times from the display clock: an interval within this of a multiple
+/// of the fixed refresh period sits on the grid; VRR fails only when nearly all of
+/// them do. Our presents can queue (8.33/10.9 ms flips at 120 Hz for 2 × 9.98 ms)
+/// while the display still follows the frames – the deviation test above
+/// rejected that (M13 S2c).
+const GRID_TOL: f64 = 0.00003;
+const VRR_MAX_ON_GRID: f64 = 0.9;
+/// VRR: the displayed frame rate may differ this much from the presented one …
 const VRR_RATE_DEV: f64 = 0.001;
+/// … for this long without a break (s). While VRR settles after a mode switch in
+/// fullscreen the presents ran 0.13 % fast for a second or two (M13 S2c); a snap
+/// to a fixed grid is off in every window.
+const VRR_RATE_PERSIST: f64 = 3.0;
 
 /// Why the strategy has to change.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +97,10 @@ pub struct Health {
     /// Nominal fixed refresh (lock/fallback) or the VRR grid (mode maximum).
     refresh: Option<f64>,
     times: VecDeque<f64>,
+    /// VRR: since when the rate has been off without a break.
+    rate_off_since: Option<f64>,
+    /// The timestamps are flips from the display clock (presentation feedback).
+    precise: bool,
 }
 
 impl Health {
@@ -95,7 +114,15 @@ impl Health {
             target,
             refresh,
             times: VecDeque::new(),
+            rate_off_since: None,
+            precise: false,
         }
+    }
+
+    /// A flip time from the display clock (presentation feedback).
+    pub fn observe_flip(&mut self, t: f64) {
+        self.precise = true;
+        self.observe(t);
     }
 
     /// A display timestamp: VSync (fixed rate) or presentation (VRR).
@@ -103,6 +130,17 @@ impl Health {
         self.times.push_back(t);
         while self.times.front().is_some_and(|&f| t - f > WINDOW) {
             self.times.pop_front();
+        }
+        if let Strategy::Vrr { .. } = self.decision.strategy
+            && self.span() >= MIN_SPAN
+            && let Some(want) = self.expected_interval()
+        {
+            let mean = self.span() / (self.times.len() - 1) as f64;
+            if ((mean - want) / want).abs() > VRR_RATE_DEV {
+                self.rate_off_since.get_or_insert(t);
+            } else {
+                self.rate_off_since = None;
+            }
         }
     }
 
@@ -146,14 +184,25 @@ impl Health {
         let iv: Vec<f64> = self.intervals().collect();
         if let Strategy::Vrr { .. } = self.decision.strategy {
             let want = self.expected_interval()?;
-            let off = iv.iter().filter(|&&d| (d - want).abs() > VRR_DEV).count();
-            if off as f64 > VRR_MAX_OFF * iv.len() as f64 {
+            let fails = if let (true, Some(r)) = (self.precise, self.refresh) {
+                let g = 1.0 / r;
+                let on = iv
+                    .iter()
+                    .filter(|&&d| (d - (d / g).round() * g).abs() < GRID_TOL)
+                    .count();
+                on as f64 > VRR_MAX_ON_GRID * iv.len() as f64
+            } else {
+                let off = iv.iter().filter(|&&d| (d - want).abs() > VRR_DEV).count();
+                off as f64 > VRR_MAX_OFF * iv.len() as f64
+            };
+            if fails {
                 return Some(Verdict::Failed(kind, "display does not follow the frames"));
             }
             // Even intervals at another rate: snapped to a fixed grid (100 Hz grid:
             // 20.00 ms instead of 19.95 ms per frame) or paced by someone else.
-            let mean = self.span() / iv.len() as f64;
-            if ((mean - want) / want).abs() > VRR_RATE_DEV {
+            if let (Some(since), Some(&last)) = (self.rate_off_since, self.times.back())
+                && last - since >= VRR_RATE_PERSIST
+            {
                 return Some(Verdict::Failed(
                     kind,
                     "display does not run at the frame rate",
@@ -172,9 +221,8 @@ impl Health {
             return Some(Verdict::RefreshChanged(1.0 / median));
         }
         if matches!(kind, Kind::Lock | Kind::ModeSwitch) {
-            let missed: f64 = iv.iter().map(|&d| ((d / p).round() - 1.0).max(0.0)).sum();
-            let total = self.span() / p;
-            if missed > MAX_MISSED * total {
+            let stalls = iv.iter().filter(|&&d| (d / p).round() >= 2.0).count();
+            if stalls > MAX_STALLS {
                 return Some(Verdict::Failed(kind, "VSyncs missed"));
             }
         }
@@ -362,6 +410,21 @@ mod tests {
     }
 
     #[test]
+    fn one_stall_keeps_the_lock() {
+        let f = facts(Target::PAL, 100.0, None);
+        let d = decide(&f, &Prefs::default());
+        let mut h = Health::new(d, Target::PAL, f.refresh);
+        // A 50 ms stall (4 refreshes lost) once.
+        let v = feed(
+            &mut h,
+            (0..400)
+                .filter(|i| !(200..204).contains(i))
+                .map(|i| i as f64 / 100.0),
+        );
+        assert_eq!(v, None);
+    }
+
+    #[test]
     fn vrr_that_does_not_follow_fails() {
         // Window VRR claimed (55-120), but the display runs fixed at 120 Hz: the
         // 2 × 9.98 ms presents land on the 8.33 ms grid (8.33 / 16.67 ms intervals).
@@ -384,7 +447,7 @@ mod tests {
     #[test]
     fn vrr_snapped_to_a_100hz_grid_fails() {
         // 19.95 ms presents on a fixed 100 Hz display: even 20 ms intervals (one
-        // 10 ms hiccup every 8 s) – only the rate gives it away.
+        // 10 ms hiccup every 8 s) – only the rate gives it away (after 3 s).
         let f = facts(Target::PAL, 100.0, Some((48.0, 100.0)));
         let d = decide(&f, &Prefs::default());
         assert_eq!(d.to_string(), "vrr1");
@@ -392,7 +455,7 @@ mod tests {
         let step = Target::PAL.period();
         let v = feed(
             &mut h,
-            (0..200).map(|j| ((j as f64 * step) / 0.01).ceil() * 0.01),
+            (0..400).map(|j| ((j as f64 * step) / 0.01).ceil() * 0.01),
         );
         assert_eq!(
             v,
@@ -401,6 +464,68 @@ mod tests {
                 "display does not run at the frame rate"
             ))
         );
+    }
+
+    #[test]
+    fn vrr_settling_after_a_mode_switch_stays() {
+        // The first second after VRR came on the flips lag the frames by up to
+        // 2 ms more than later (measured on the ultrawide, M13 S2c): the presents
+        // run 0.13 % fast over 2 s, but not over the long window.
+        let f = facts(Target::PAL, 120.0, Some((55.0, 120.0)));
+        let d = decide(&f, &Prefs::default());
+        let mut h = Health::new(d, Target::PAL, f.refresh);
+        let step = Target::PAL.period() / 2.0;
+        let lag = |j: f64| 0.002 * (1.0 - j / 200.0).max(0.0);
+        assert_eq!(
+            feed(&mut h, (0..1000).map(|j| j as f64 * step + lag(j as f64))),
+            None
+        );
+    }
+
+    #[test]
+    fn vrr_with_queued_presents_stays() {
+        // Flips from the display clock in the queued pattern seen on the
+        // ultrawide: 8.33 / 10.82 / 10.78 ms – far from 9.98 ms, but off the
+        // fixed 120 Hz grid, so the display follows.
+        let f = facts(Target::PAL, 120.0, Some((55.0, 120.0)));
+        let d = decide(&f, &Prefs::default());
+        let mut h = Health::new(d, Target::PAL, f.refresh);
+        let pattern = [1.0 / 120.0, 0.010_82, 0.010_775_4];
+        let mut t = 0.0;
+        let mut v = None;
+        for j in 0..900 {
+            t += pattern[j % 3];
+            h.observe_flip(t);
+            v = v.or(h.verdict());
+        }
+        assert_eq!(v, None);
+        // The same display fixed at 120 Hz: every flip on the grid.
+        let mut h = Health::new(d, Target::PAL, f.refresh);
+        let step = Target::PAL.period() / 2.0;
+        let grid = 1.0 / 120.0;
+        let mut v = None;
+        for j in 0..400 {
+            h.observe_flip(((j as f64 * step) / grid).ceil() * grid);
+            v = v.or(h.verdict());
+        }
+        assert!(matches!(v, Some(Verdict::Failed(Kind::Vrr, _))), "{v:?}");
+    }
+
+    #[test]
+    fn vrr1_below_a_100hz_maximum_stays() {
+        // 19.95 ms flips on a display whose maximum is 100 Hz: 0.05 ms off the
+        // grid – only flip times can tell it from a snap.
+        let f = facts(Target::PAL, 100.0, Some((48.0, 100.0)));
+        let d = decide(&f, &Prefs::default());
+        assert_eq!(d.to_string(), "vrr1");
+        let mut h = Health::new(d, Target::PAL, f.refresh);
+        let mut rng = Lcg(9);
+        let mut v = None;
+        for j in 0..400 {
+            h.observe_flip(j as f64 * Target::PAL.period() + rng.next() * 2e-6);
+            v = v.or(h.verdict());
+        }
+        assert_eq!(v, None);
     }
 
     #[test]

@@ -241,7 +241,7 @@ impl DisplaySync {
             }
         }
         if vrr && t - self.since >= WARMUP {
-            self.health.observe(t);
+            self.health.observe_flip(t);
         }
     }
 
@@ -503,8 +503,16 @@ mod tests {
     fn failed_lock_is_retried_not_remembered() {
         let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
         s.set_environment(display(99.982), false, None, false, 0.0);
-        // A load spike: VSyncs missed for half a second after the warm-up.
-        vsyncs(&mut s, 99.982, 0.0, 5.0, (2.0, 2.5));
+        // A load spike after the warm-up: VSyncs missed again and again.
+        let mut t = 0.0;
+        let mut i = 0;
+        while t < 5.0 {
+            if !(2.0..2.5).contains(&t) || i % 10 != 0 {
+                s.on_acquire(t);
+            }
+            t += 1.0 / 99.982;
+            i += 1;
+        }
         assert_eq!(s.decision().to_string(), "blend");
         let (_, l, _) = s.take_learned().unwrap();
         assert!(l.failed.is_empty(), "lock failure must not be persisted");

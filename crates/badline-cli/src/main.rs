@@ -320,9 +320,13 @@ enum Cmd {
     /// repeats, skipped frames, judder, blending.
     PresentLog {
         file: PathBuf,
-        /// Leave out the first seconds (start-up, warm-up).
+        /// Leave out the first seconds (start-up, warm-up) – of the selected
+        /// stretch with --only.
         #[arg(long, default_value_t = 3.0)]
         skip: f64,
+        /// Only the longest stretch with this strategy (e.g. vrr2).
+        #[arg(long)]
+        only: Option<String>,
     },
     /// Serve the MCP endpoint (streamable HTTP).
     Mcp {
@@ -504,11 +508,14 @@ fn main() -> ExitCode {
                 bench(file.as_deref(), load, pc, cycles)
             }
         }
-        Cmd::PresentLog { file, skip } => std::fs::read_to_string(&file)
+        Cmd::PresentLog { file, skip, only } => std::fs::read_to_string(&file)
             .map_err(|e| format!("{}: {e}", file.display()))
             .map(|text| {
-                use badline_cli::timing::presentlog::{Record, analyse};
-                let recs: Vec<Record> = text.lines().filter_map(Record::parse).collect();
+                use badline_cli::timing::presentlog::{Record, analyse, longest_stretch};
+                let mut recs: Vec<Record> = text.lines().filter_map(Record::parse).collect();
+                if let Some(s) = only {
+                    recs = longest_stretch(&recs, &s).to_vec();
+                }
                 print!("{}", analyse(&recs, skip));
             }),
         Cmd::Fastloaders {
