@@ -260,6 +260,71 @@ pub struct Telemetry {
 }
 
 impl Telemetry {
+    /// JSON for the MCP `display` tool (rounded for reading).
+    pub fn to_json(&self) -> serde_json::Value {
+        let r = |v: f64, d: i32| {
+            let f = 10f64.powi(d);
+            (v * f).round() / f
+        };
+        serde_json::json!({
+            "strategy": self.strategy,
+            "target_hz": r(self.target_hz, 4),
+            "display_hz": self.display_hz.map(|h| r(h, 3)),
+            "vrr": self.vrr,
+            "interval_ms": r(self.interval_ms, 3),
+            "jitter_ms": r(self.jitter_ms, 3),
+            "speed_dev_percent": r(self.speed_dev * 100.0, 3),
+            "audio_fill": self.audio_fill,
+            "margin_ms": r(self.margin_ms, 2),
+            "late": self.late,
+            "slips": self.slips,
+            "presented": self.presented.as_ref().map(|p| serde_json::json!({
+                "hz": r(p.hz, 3),
+                "interval_ms": r(p.interval_ms, 3),
+                "jitter_ms": r(p.jitter_ms, 3),
+                "vsync_share": r(p.vsync, 3),
+                "hw_clock_share": r(p.hw_clock, 3),
+                "reported_hz": p.reported_hz.map(|h| r(h, 3)),
+                "discarded": p.discarded,
+            })),
+        })
+    }
+
+    /// Lines for the on-screen telemetry box.
+    pub fn lines(&self) -> Vec<String> {
+        let mut v = vec![
+            format!("strategy  {}", self.strategy),
+            match self.display_hz {
+                Some(h) => format!("display   {h:.3} Hz  (C64 {:.4})", self.target_hz),
+                None => format!("display   ? Hz  (C64 {:.4})", self.target_hz),
+            },
+            format!(
+                "interval  {:.3} ms ± {:.3}{}",
+                self.interval_ms,
+                self.jitter_ms,
+                if self.vrr { "  VRR" } else { "" }
+            ),
+        ];
+        if let Some(p) = &self.presented {
+            v.push(format!(
+                "flips     {:.3} Hz ± {:.3} ms  vsync {:.0} %",
+                p.hz,
+                p.jitter_ms,
+                p.vsync * 100.0
+            ));
+        }
+        v.push(format!(
+            "speed     {:+.3} %   audio {}",
+            self.speed_dev * 100.0,
+            self.audio_fill
+        ));
+        v.push(format!(
+            "margin    {:.1} ms  late {}  slips {}",
+            self.margin_ms, self.late, self.slips
+        ));
+        v
+    }
+
     pub fn new(pacer: &Pacer, health: &Health, audio_fill: usize) -> Telemetry {
         let d = pacer.decision();
         let s = health.stats();

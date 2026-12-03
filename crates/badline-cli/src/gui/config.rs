@@ -73,6 +73,8 @@ pub struct VideoConfig {
     pub status_line: bool,
     /// On-screen display: messages and warp/pause badges in the picture.
     pub osd: bool,
+    /// Display telemetry box in the picture (strategy, rates, jitter, speed).
+    pub telemetry: bool,
     /// Colour palette ("colodore" or "pepto").
     pub palette: String,
     /// Folder for screenshots (Ctrl+F11); none = [`default_screenshot_dir`].
@@ -87,6 +89,7 @@ impl Default for VideoConfig {
             integer_scale: false,
             status_line: true,
             osd: true,
+            telemetry: false,
             palette: "colodore".into(),
             screenshot_dir: None,
         }
@@ -103,6 +106,9 @@ pub struct AudioConfig {
     pub board: String,
     /// 8580 digi boost (mixer DC hardware mod).
     pub digiboost: bool,
+    /// Keep the pitch when the emulation speed follows the display (WSOLA time
+    /// stretch); off: the pitch follows the speed (≤ ±1 %).
+    pub keep_pitch: bool,
 }
 
 impl AudioConfig {
@@ -118,6 +124,7 @@ impl Default for AudioConfig {
             mute: false,
             board: "auto".into(),
             digiboost: false,
+            keep_pitch: false,
         }
     }
 }

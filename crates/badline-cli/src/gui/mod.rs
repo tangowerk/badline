@@ -69,6 +69,8 @@ pub struct Options {
     pub crop: Option<String>,
     pub no_anti_stutter: bool,
     pub integer_scale: bool,
+    /// Serve MCP on the running machine at this address.
+    pub mcp: Option<String>,
 }
 
 /// Open the window and run until it is closed.
@@ -140,6 +142,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         system,
         sys_hinted: Vec::new(),
         sync_label: String::new(),
+        telemetry_lines: Vec::new(),
         sync_stats: std::env::var_os("BADLINE_GUI_STATS").is_some(),
         present_log: presented::PresentLog::from_env(),
         setup: None,
@@ -230,6 +233,8 @@ struct App {
     sys_hinted: Vec<String>,
     /// Strategy and measured rate for the status line.
     sync_label: String,
+    /// Display telemetry box lines (refreshed twice a second while on).
+    telemetry_lines: Vec<String>,
     /// BADLINE_GUI_STATS: print display telemetry.
     sync_stats: bool,
     /// BADLINE_PRESENT_LOG: per-present log for the display self-tests.
@@ -305,12 +310,31 @@ impl App {
                     sid: self.cfg.machine.sid_model(),
                     board: self.cfg.audio.board(),
                     digiboost: self.cfg.audio.digiboost,
+                    keep_pitch: self.cfg.audio.keep_pitch,
+                    roms_dir: dir.clone(),
                     ports: [0, 1].map(|p| self.cfg.input.port_device(p)),
                 };
                 // An archive on the command line: its only medium starts, else the
                 // overlay shows the members.
                 let file = self.opts.file.take().and_then(|f| self.ui.open_archive(f));
                 let (tx, handle) = emu::spawn(setup, Arc::clone(&self.shared), file);
+                if let Some(listen) = self.opts.mcp.take() {
+                    let tx = tx.clone();
+                    let r = crate::mcp::serve_with(&listen, move |body| {
+                        let (rtx, rrx) = std::sync::mpsc::channel();
+                        let busy = || {
+                            tiny_http::Response::from_string("emulation not running")
+                                .with_status_code(503)
+                        };
+                        if tx.send(Cmd::Mcp(body.to_string(), rtx)).is_err() {
+                            return busy();
+                        }
+                        rrx.recv().unwrap_or_else(|_| busy())
+                    });
+                    if let Err(e) = r {
+                        self.shared.notice(format!("MCP: {e}"));
+                    }
+                }
                 self.tx = Some(tx);
                 self.emu = Some(handle);
                 self.rom_dialog = None;
@@ -857,6 +881,12 @@ impl App {
                 self.apply_config();
                 self.save_config();
                 self.shared.notice(format!("picture: {next}"));
+            }
+            Hot::Telemetry => {
+                self.cfg.video.telemetry = !self.cfg.video.telemetry;
+                self.save_config();
+                self.telemetry_lines.clear();
+                self.env_check = true;
             }
             Hot::Bfi => {
                 self.cfg.display.bfi = !self.cfg.display.bfi;
@@ -1468,6 +1498,7 @@ impl App {
                 .map_or(0.0, |(_, age)| MESSAGE_TIME.as_secs_f32() - age),
             fullscreen: r.window.fullscreen().is_some(),
             setup: self.setup.is_some(),
+            telemetry: &self.telemetry_lines,
         };
         let raw = state.take_egui_input(&r.window);
         let mut actions = Vec::new();
@@ -1579,6 +1610,20 @@ impl App {
             self.sync_label = match tel.display_hz {
                 Some(hz) => format!("{} {hz:.2} Hz", tel.strategy),
                 None => tel.strategy.clone(),
+            };
+            self.telemetry_lines = if self.cfg.video.telemetry {
+                let mut l = tel.lines();
+                l.push(format!(
+                    "audio     {}",
+                    if status.keep_pitch {
+                        "pitch kept (time stretch)"
+                    } else {
+                        "pitch follows speed"
+                    }
+                ));
+                l
+            } else {
+                Vec::new()
             };
             if self.sync_stats {
                 eprintln!(

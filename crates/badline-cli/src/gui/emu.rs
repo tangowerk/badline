@@ -24,6 +24,7 @@ use super::config::DriveMode;
 use super::sound::Audio;
 use super::sync::DisplaySync;
 use crate::timing::audio::RateControl;
+use crate::timing::wsola::Wsola;
 use crate::timing::{Prefs, Target};
 use crate::util;
 
@@ -118,6 +119,8 @@ pub struct Status {
     pub rate: u32,
     pub fill: usize,
     pub target: usize,
+    /// Pitch-preserving speed adjustment (WSOLA) is on.
+    pub keep_pitch: bool,
     pub underruns: u64,
     pub autostart: bool,
     /// The display setup's test machine runs (the user's machine is parked).
@@ -280,6 +283,12 @@ pub enum Cmd {
     LoadFile(u8, Vec<u8>),
     /// Output volume 0..=1 (0 = mute).
     Volume(f32),
+    /// An MCP request (POST body) on the running machine (`badline --mcp`); the
+    /// response goes back through `reply`.
+    Mcp(String, Sender<crate::mcp::HttpResponse>),
+    /// Keep the pitch when the speed follows the display (WSOLA time stretch
+    /// instead of rate adjustment).
+    KeepPitch(bool),
     /// Display setup: park the running machine and start the test program, poke
     /// its control bytes/status text, or go back to the parked machine.
     Setup(SetupCmd),
@@ -302,7 +311,7 @@ pub enum SetupCmd {
 
 /// The user's machine while the display setup's test machine runs.
 struct Parked {
-    c64: C64,
+    c64: Box<C64>,
     autostart: Option<Autostart>,
     user_warp: bool,
 }
@@ -319,6 +328,10 @@ pub struct Setup {
     pub board: Board,
     pub digiboost: bool,
     pub ports: [badline_core::c64::input::PotDevice; 2],
+    /// Pitch-preserving speed adjustment (WSOLA).
+    pub keep_pitch: bool,
+    /// ROM folder (the MCP tool `machine_reset` loads from it).
+    pub roms_dir: PathBuf,
 }
 
 /// What sits in a drive slot, carried across power cycles.
@@ -329,11 +342,19 @@ enum Media {
 }
 
 pub struct Emu {
-    c64: C64,
+    c64: Box<C64>,
     setup: Setup,
     audio: Audio,
     rc: RateControl,
     rate: u32,
+    /// Emulation speed of the pacing schedule (audio follows it).
+    speed: f64,
+    /// Time stretch for `Setup::keep_pitch`.
+    wsola: Wsola,
+    /// Embedded MCP server state and a spare machine to swap in while the real
+    /// one is lent to it.
+    mcp: Option<(crate::mcp::State, Box<C64>)>,
+    stretched: Vec<f32>,
     shared: Arc<Shared>,
     /// Frame being emulated (pacing schedule number) and the cycle it started at.
     frame_no: u64,
@@ -377,10 +398,14 @@ impl Emu {
                 for (i, d) in setup.ports.into_iter().enumerate() {
                     c.set_port_device(i, d);
                 }
-                c
+                Box::new(c)
             },
             setup,
             rc: RateControl::new(rate, target),
+            speed: 1.0,
+            wsola: Wsola::new(),
+            mcp: None,
+            stretched: Vec::new(),
             audio,
             rate,
             shared,
@@ -447,8 +472,9 @@ impl Emu {
                     let s = self.shared.sync.lock().unwrap();
                     (s.due_at(self.frame_no, frac), s.speed())
                 };
-                if speed != self.rc.speed() {
-                    self.rc.set_speed(speed);
+                if speed != self.speed {
+                    self.speed = speed;
+                    self.apply_speed();
                 }
                 let now = self.shared.now();
                 if now < due {
@@ -510,13 +536,20 @@ impl Emu {
                 }
                 self.last_sample *= self.setup.volume;
             }
-            self.audio.push(&samples);
+            if self.setup.keep_pitch {
+                self.stretched.clear();
+                self.wsola.process(&samples, &mut self.stretched);
+                self.audio.push(&self.stretched);
+            } else {
+                self.audio.push(&samples);
+            }
             if self.audio.has_device() {
                 let mut fill = self.audio.fill();
                 let target = self.rc.target as usize;
                 if fill > 3 * target {
                     self.audio.trim(target);
                     self.rc.reset();
+                    self.wsola.reset();
                     fill = target;
                 }
                 let r = self.rc.update(fill);
@@ -583,6 +616,7 @@ impl Emu {
             audio_rate: self.audio.rate,
             rate: self.rate,
             fill: self.audio.fill(),
+            keep_pitch: self.setup.keep_pitch,
             target: self.rc.target as usize,
             underruns: self.audio.underruns(),
             autostart: self.autostart.is_some(),
@@ -652,11 +686,55 @@ impl Emu {
         *self.shared.status.lock().unwrap() = s;
     }
 
+    /// Answer an MCP request on the running machine: lend it to the MCP state,
+    /// take it back (a tool may have replaced it), re-apply the GUI's audio setup
+    /// and restart the pacing (the call took real time).
+    fn mcp_call(&mut self, body: &str) -> crate::mcp::HttpResponse {
+        let (mut state, spare) = self.mcp.take().unwrap_or_else(|| {
+            let shared = Arc::clone(&self.shared);
+            let roms = self.setup.roms_dir.clone();
+            let telemetry: crate::mcp::TelemetryFn = Box::new(move || {
+                let st = shared.status.lock().unwrap().clone();
+                let mut j = shared.sync.lock().unwrap().telemetry(st.fill).to_json();
+                j["keep_pitch"] = st.keep_pitch.into();
+                j["paused"] = shared.paused.load(Ordering::Relaxed).into();
+                j["warp"] = shared.warp.load(Ordering::Relaxed).into();
+                j
+            });
+            (
+                crate::mcp::State::embedded(roms, telemetry),
+                Box::new(C64::new(self.setup.roms.clone())),
+            )
+        });
+        let real = std::mem::replace(&mut self.c64, spare);
+        state.lend(real);
+        let resp = state.handle_http(body);
+        let back = state.give_back().expect("the GUI's machine stays a C64");
+        let spare = std::mem::replace(&mut self.c64, back);
+        self.mcp = Some((state, spare));
+        self.c64.set_audio_rate(self.audio.rate);
+        self.c64.retune_audio_rate(self.rate);
+        self.rebase();
+        resp
+    }
+
+    /// The SID rate follows the speed (pitch shifts with it) – or, keeping the
+    /// pitch, the SID runs at its nominal rate and WSOLA stretches the stream.
+    fn apply_speed(&mut self) {
+        if self.setup.keep_pitch {
+            self.rc.set_speed(1.0);
+            self.wsola.set_speed(self.speed);
+        } else {
+            self.rc.set_speed(self.speed);
+        }
+    }
+
     /// Restart the pacing schedule from now, with a refilled audio buffer.
     fn rebase(&mut self) {
         let now = self.shared.now();
         self.shared.sync.lock().unwrap().rebase(now, self.frame_no);
         self.rc.reset();
+        self.wsola.reset();
         self.audio
             .refill(latency_samples(self.audio.rate), self.last_sample);
     }
@@ -671,6 +749,7 @@ impl Emu {
                     | Cmd::Pause(_)
                     | Cmd::SetDos(_)
                     | Cmd::Volume(_)
+                    | Cmd::KeepPitch(_)
                     | Cmd::Setup(_)
                     | Cmd::Quit
             )
@@ -840,6 +919,16 @@ impl Emu {
                 self.setup.volume = v.clamp(0.0, 1.0);
                 Ok(())
             }
+            Cmd::Mcp(body, reply) => {
+                let _ = reply.send(self.mcp_call(&body));
+                Ok(())
+            }
+            Cmd::KeepPitch(on) => {
+                self.setup.keep_pitch = on;
+                self.wsola.reset();
+                self.apply_speed();
+                Ok(())
+            }
             Cmd::Setup(SetupCmd::Enter) => self.enter_setup(),
             Cmd::Setup(SetupCmd::Poke(pokes)) => {
                 if self.parked.is_some() {
@@ -899,7 +988,7 @@ impl Emu {
         }
         c.set_audio_rate(self.audio.rate);
         c.retune_audio_rate(self.rate);
-        let user = std::mem::replace(&mut self.c64, c);
+        let user = std::mem::replace(&mut self.c64, Box::new(c));
         self.parked = Some(Box::new(Parked {
             c64: user,
             autostart: self.autostart.take(),
@@ -974,7 +1063,7 @@ impl Emu {
         let cart = self.c64.bus.cart.take();
         // So does the datasette with its tape and keys.
         let tape = self.c64.take_tape();
-        self.c64 = C64::new(self.setup.roms.clone());
+        *self.c64 = C64::new(self.setup.roms.clone());
         self.c64.put_tape(tape);
         if let Some(mut c) = cart {
             c.reset(0);

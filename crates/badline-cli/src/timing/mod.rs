@@ -20,6 +20,7 @@ pub mod presentlog;
 #[cfg(test)]
 mod scenarios;
 pub mod system;
+pub mod wsola;
 
 use std::fmt;
 

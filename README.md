@@ -61,6 +61,14 @@ fullscreen only, until badline quits, or permanently (with a Reset button). badl
 only changes display settings you agreed to and puts session changes back when it
 quits, also after a crash (on the next start).
 
+On a fixed 100 Hz+ display locked to the emulation, **black frame insertion**
+(Alt+B, Video page) shows each frame for one refresh and black for the rest –
+sharper motion like a CRT, at the cost of brightness (compensated, adjustable) and
+visible flicker; from 200 Hz it runs as a **rolling scan** that sweeps the picture
+down like a CRT beam (experimental). By default the pitch follows a lock's small
+speed change (99.98 Hz: −0.27 %); *Keep the pitch* on the Audio page time-stretches
+instead. Alt+T shows the display telemetry (strategy, rates, jitter, speed, audio).
+
 | Key | Action |
 |---|---|
 | F12 | menu overlay: media, drives, machine, input, video, audio, keys |
@@ -72,6 +80,7 @@ quits, also after a crash (on the next start).
 | Pause / Alt+P | pause / resume (a paused emulator uses next to no CPU) |
 | Shift+Insert | type the clipboard text (letter case follows the C64's character set) |
 | Alt+F11 / Alt+F12 | picture area (zoom the border away) / colour palette (Colodore, Pepto) |
+| Alt+D / Alt+B / Alt+T | display setup / black frame insertion / display telemetry |
 
 All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
 (the guide button opens the menu by default).
@@ -181,6 +190,7 @@ badline sid tune.sid --song 2 --seconds 60 --wav out.wav     # play a SID tune h
 badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
 badline bench [--c64|--heavy]                               # speed vs PAL realtime
 badline mcp                                                  # MCP server on 127.0.0.1:6464/mcp
+badline --mcp [ADDR]                                         # window + MCP on its machine
 ```
 
 ### MCP
@@ -193,6 +203,10 @@ images, CRT, T64, TAP, SID tunes), `screen_text`, `screenshot`, `vic_state`,
 in-memory slots), `type_text`, `keys`, `joystick`, `port_device`, `lightpen`,
 `write_memory`, `read_memory` (also drive RAM), `get_registers`, `set_registers`,
 `step`, `run`, `breakpoints`, `disassemble`.
+
+`badline --mcp` opens the window and serves the same tools on the running machine
+(plus `display`: the display telemetry); a tool call pauses the emulation while it
+runs.
 
 ```sh
 claude mcp add --transport http badline http://127.0.0.1:6464/mcp

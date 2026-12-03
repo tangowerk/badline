@@ -1,8 +1,6 @@
 //! `badline` – desktop emulator (no subcommand), headless runner, benchmark and MCP
 //! server.
 
-mod mcp;
-
 use badline_cli::{roms, screenshot, util};
 
 use std::path::{Path, PathBuf};
@@ -50,6 +48,10 @@ struct GuiArgs {
     /// Scale by whole numbers only.
     #[arg(long)]
     integer_scale: bool,
+    /// Serve MCP on the running machine (all machine tools plus `display`
+    /// telemetry); default address 127.0.0.1:6464.
+    #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:6464")]
+    mcp: Option<String>,
 }
 
 // Parsed once at start-up: variant size does not matter.
@@ -354,6 +356,7 @@ fn gui(file: Option<PathBuf>, args: GuiArgs) -> Result<(), String> {
         crop: args.crop,
         no_anti_stutter: args.no_anti_stutter,
         integer_scale: args.integer_scale,
+        mcp: args.mcp,
     })
 }
 
@@ -551,7 +554,9 @@ fn main() -> ExitCode {
             jobs,
             roms,
         }),
-        Cmd::Mcp { listen, roms } => mcp::serve(&listen, roms::resolve_dir(roms.as_deref())),
+        Cmd::Mcp { listen, roms } => {
+            badline_cli::mcp::serve(&listen, roms::resolve_dir(roms.as_deref()))
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
