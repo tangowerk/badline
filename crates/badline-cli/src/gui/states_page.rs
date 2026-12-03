@@ -138,6 +138,7 @@ impl StatesPage {
             .iter()
             .map(|e| e.meta.program.clone())
             .collect();
+        let before = self.filter.clone();
         ui.horizontal(|ui| {
             let label = if self.filter.is_empty() {
                 "all programs".to_string()
@@ -152,6 +153,12 @@ impl StatesPage {
                         ui.selectable_value(&mut self.filter, p.clone(), p);
                     }
                 });
+            if self.filter != before {
+                // Ticked entries the filter hides must not be deleted unseen.
+                self.selected.clear();
+                self.confirm_delete = false;
+                self.message = None;
+            }
             let n = self.selected.len();
             if n == 0 {
                 ui.label(
