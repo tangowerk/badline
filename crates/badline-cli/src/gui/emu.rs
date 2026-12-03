@@ -120,6 +120,8 @@ pub struct Status {
     pub target: usize,
     pub underruns: u64,
     pub autostart: bool,
+    /// The display setup's test machine runs (the user's machine is parked).
+    pub setup: bool,
     pub joy: [u8; 2],
     /// Plugged cartridge: (name, hardware type).
     pub cart: Option<(String, String)>,
@@ -278,12 +280,31 @@ pub enum Cmd {
     LoadFile(u8, Vec<u8>),
     /// Output volume 0..=1 (0 = mute).
     Volume(f32),
+    /// Display setup: park the running machine and start the test program, poke
+    /// its control bytes/status text, or go back to the parked machine.
+    Setup(SetupCmd),
     /// Reset button (RAM kept).
     Reset,
     /// Power cycle (disks stay in the drives).
     HardReset,
     Warp(bool),
     Quit,
+}
+
+/// Display setup commands (see [`Cmd::Setup`]).
+#[derive(Clone, Debug)]
+pub enum SetupCmd {
+    Enter,
+    /// RAM writes into the test machine (control bytes, status rows).
+    Poke(Vec<(u16, u8)>),
+    Leave,
+}
+
+/// The user's machine while the display setup's test machine runs.
+struct Parked {
+    c64: C64,
+    autostart: Option<Autostart>,
+    user_warp: bool,
 }
 
 /// Drive setup the emulation starts with.
@@ -338,6 +359,7 @@ pub struct Emu {
     listings: [Option<Listing>; 2],
     status_t: Instant,
     t64: Option<(PathBuf, Vec<String>)>,
+    parked: Option<Box<Parked>>,
 }
 
 impl Emu {
@@ -380,6 +402,7 @@ impl Emu {
             listings: [None, None],
             status_t: Instant::now(),
             t64: None,
+            parked: None,
         };
         emu.power_cycle();
         emu.rebase();
@@ -389,6 +412,7 @@ impl Emu {
     /// Run until `Cmd::Quit` or the sender is gone.
     pub fn run(mut self, rx: Receiver<Cmd>) {
         self.run_loop(&rx);
+        self.leave_setup();
         // Host-folder writes still pending reach the disk.
         self.apply_host_changes();
     }
@@ -543,6 +567,16 @@ impl Emu {
 
     fn publish_status(&mut self) {
         self.status_t = Instant::now();
+        if self.parked.is_some() {
+            // Media, drives and cartridge belong to the parked machine: keep their
+            // last status, only the audio numbers move on.
+            let mut st = self.shared.status.lock().unwrap();
+            st.setup = true;
+            st.rate = self.rate;
+            st.fill = self.audio.fill();
+            st.underruns = self.audio.underruns();
+            return;
+        }
         let mut s = Status {
             dos_rom: self.setup.dos.is_some(),
             has_audio: self.audio.has_device(),
@@ -628,6 +662,21 @@ impl Emu {
     }
 
     fn handle(&mut self, cmd: Cmd) {
+        // Anything that works on the user's machine ends the display setup first.
+        if self.parked.is_some()
+            && !matches!(
+                cmd,
+                Cmd::Keys(..)
+                    | Cmd::Joy(_)
+                    | Cmd::Pause(_)
+                    | Cmd::SetDos(_)
+                    | Cmd::Volume(_)
+                    | Cmd::Setup(_)
+                    | Cmd::Quit
+            )
+        {
+            self.leave_setup();
+        }
         // Starting something new or resetting ends a pause.
         if matches!(
             cmd,
@@ -641,8 +690,9 @@ impl Emu {
             Cmd::Keys(matrix, restore) => {
                 self.keys = (matrix, restore);
                 // An autostart types into the keyboard buffer and a paste owns the
-                // matrix until it is done; held keys wait.
-                if self.autostart.is_none() && self.c64.typer.is_none() {
+                // matrix until it is done; held keys wait. The setup's test machine
+                // gets no keys.
+                if self.autostart.is_none() && self.c64.typer.is_none() && self.parked.is_none() {
                     self.c64.bus.input.matrix = matrix;
                     self.c64.bus.input.restore = restore;
                 }
@@ -790,6 +840,19 @@ impl Emu {
                 self.setup.volume = v.clamp(0.0, 1.0);
                 Ok(())
             }
+            Cmd::Setup(SetupCmd::Enter) => self.enter_setup(),
+            Cmd::Setup(SetupCmd::Poke(pokes)) => {
+                if self.parked.is_some() {
+                    for (a, v) in pokes {
+                        self.c64.bus.ram[a as usize] = v;
+                    }
+                }
+                Ok(())
+            }
+            Cmd::Setup(SetupCmd::Leave) => {
+                self.leave_setup();
+                Ok(())
+            }
             Cmd::Reset => {
                 self.c64.reset();
                 self.shared.notice("reset".into());
@@ -814,6 +877,66 @@ impl Emu {
             self.shared.notice(e);
         }
         self.publish_status();
+    }
+
+    /// Park the user's machine and run the display test program on a fresh one.
+    fn enter_setup(&mut self) -> Result<(), String> {
+        if self.parked.is_some() {
+            return Ok(());
+        }
+        let mut c = C64::new(self.setup.roms.clone());
+        c.set_sid_model(self.setup.sid);
+        c.set_sid_board(self.setup.board);
+        c.set_sid_digiboost(self.setup.digiboost);
+        if !c.run_until_ready(6_000_000) {
+            return Err("display setup: test machine did not boot".into());
+        }
+        let (start, _) = c.load_prg(super::setup::TEST_PRG)?;
+        // Past the BASIC stub (`SYS 2061`).
+        c.cpu.set_pc(start + 12);
+        for (a, v) in super::setup::initial_pokes() {
+            c.bus.ram[a as usize] = v;
+        }
+        c.set_audio_rate(self.audio.rate);
+        c.retune_audio_rate(self.rate);
+        let user = std::mem::replace(&mut self.c64, c);
+        self.parked = Some(Box::new(Parked {
+            c64: user,
+            autostart: self.autostart.take(),
+            user_warp: self.user_warp,
+        }));
+        self.user_warp = false;
+        self.swapped();
+        Ok(())
+    }
+
+    /// Back to the user's machine exactly where it was parked.
+    fn leave_setup(&mut self) {
+        let Some(p) = self.parked.take() else {
+            return;
+        };
+        let p = *p;
+        self.c64 = p.c64;
+        self.autostart = p.autostart;
+        self.user_warp = p.user_warp;
+        if self.autostart.is_none() && self.c64.typer.is_none() {
+            self.c64.bus.input.matrix = self.keys.0;
+            self.c64.bus.input.restore = self.keys.1;
+        }
+        self.c64.retune_audio_rate(self.rate);
+        self.swapped();
+        self.shared.status.lock().unwrap().setup = false;
+    }
+
+    /// The machine was swapped: frame bookkeeping, warp and the schedule start over.
+    fn swapped(&mut self) {
+        self.seen_frame = self.c64.bus.vic.frame;
+        self.frame_start = self.c64.cpu.cycles;
+        self.update_warp();
+        if self.warp {
+            self.c64.set_audio_rate(0);
+        }
+        self.rebase();
     }
 
     /// Warp = the user's choice or a running autostart. Audio is off while warping.

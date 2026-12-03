@@ -168,6 +168,12 @@ impl Pacer {
         Some(a + (n as i64 - self.frame0 as i64) * k)
     }
 
+    /// Lock, once anchored: the deadline of frame `n` on the VSync grid.
+    pub fn lock_due(&self, n: u64) -> Option<f64> {
+        self.refresh_of(n)
+            .map(|idx| self.clock.predict(idx) - self.margin)
+    }
+
     /// Deadline (s) by which frame `n` must be finished.
     pub fn due(&self, n: u64) -> f64 {
         if let Some(idx) = self.refresh_of(n) {

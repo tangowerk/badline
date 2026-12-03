@@ -58,6 +58,9 @@ pub struct Renderer {
     palette: [[f32; 4]; 16],
     pub crop: Crop,
     pub integer: bool,
+    /// Physical pixels at the bottom kept free for a panel (display setup): the
+    /// picture fits into the rest.
+    pub reserve_bottom: u32,
     /// GPU adapter (name, backend) and whether it is a software rasterizer.
     pub adapter: String,
     pub software: bool,
@@ -204,6 +207,7 @@ impl Renderer {
             palette,
             crop,
             integer: false,
+            reserve_bottom: 0,
         })
     }
 
@@ -294,7 +298,10 @@ impl Renderer {
         self.upload(1, newer);
         let (x, y, vw, vh) = fit_picture(
             self.config.width,
-            self.config.height,
+            self.config
+                .height
+                .saturating_sub(self.reserve_bottom)
+                .max(self.config.height / 3),
             self.crop,
             self.integer,
         );
