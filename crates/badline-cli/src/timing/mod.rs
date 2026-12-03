@@ -18,6 +18,7 @@ pub mod pacer;
 pub mod presentlog;
 #[cfg(test)]
 mod scenarios;
+pub mod system;
 
 use std::fmt;
 

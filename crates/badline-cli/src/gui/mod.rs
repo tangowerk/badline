@@ -19,6 +19,7 @@ pub mod setup;
 pub mod sound;
 pub mod sync;
 pub mod syscheck;
+pub mod system;
 pub mod ui;
 pub mod video;
 
@@ -97,6 +98,11 @@ pub fn run(opts: Options) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     let egui_ctx = egui::Context::default();
     ui::setup(&egui_ctx);
+    // System changes left over from a crash: undo them first (M13 S4).
+    let system = system::System::new(&config::config_dir()).shared();
+    for n in system.lock().unwrap().restore_session() {
+        shared.notice(n);
+    }
     let mut app = App {
         ui: Ui::new(&cfg),
         session: session_overrides(&opts),
@@ -130,6 +136,9 @@ pub fn run(opts: Options) -> Result<(), String> {
         was_running: false,
         vrr_slot: None,
         mode_guard: None,
+        session_guard: None,
+        system,
+        sys_hinted: Vec::new(),
         sync_label: String::new(),
         sync_stats: std::env::var_os("BADLINE_GUI_STATS").is_some(),
         present_log: presented::PresentLog::from_env(),
@@ -213,6 +222,12 @@ struct App {
     vrr_slot: Option<(u64, u32)>,
     /// Display mode switched for fullscreen (strategy C); dropping it restores.
     mode_guard: Option<display::ModeGuard>,
+    /// Display mode switched from the setup "until quit" (also in a window).
+    session_guard: Option<display::ModeGuard>,
+    /// System changes (M13 S4): journal, desktop backend.
+    system: system::SystemRef,
+    /// Environments the "system change would help" hint was shown for.
+    sys_hinted: Vec<String>,
     /// Strategy and measured rate for the status line.
     sync_label: String,
     /// BADLINE_GUI_STATS: print display telemetry.
@@ -340,7 +355,9 @@ impl App {
             r.set_palette(palette_rgb(&self.cfg.video.palette));
         }
         let prefs = crate::timing::Prefs {
-            mode_switch: display::mode_switch_ok() && self.cfg.display.match_refresh,
+            mode_switch: self.cfg.display.match_refresh
+                && (cfg!(any(windows, target_os = "macos"))
+                    || self.system.lock().unwrap().can_mode()),
             bfi: false,
             force: self.cfg.display.force(),
         };
@@ -422,6 +439,12 @@ impl App {
 
     /// A key or panel button of the display setup.
     fn setup_key(&mut self, k: setup::SetupKey) {
+        match k {
+            setup::SetupKey::Accept(n, scope) => return self.accept_proposal(n as usize, scope),
+            setup::SetupKey::Decline(n) => return self.decline_proposal(n as usize),
+            setup::SetupKey::ResetChange(id) => return self.reset_change(id),
+            _ => {}
+        }
         let Some(m) = &mut self.setup else {
             return;
         };
@@ -519,7 +542,7 @@ impl App {
         }
         let m = self.setup.as_mut()?;
         let now = self.shared.now();
-        let (pokes, info) = {
+        let (pokes, mut info) = {
             let mut s = self.shared.sync.lock().unwrap();
             let p = m.update(&mut s, &mut self.present_log, fill, now);
             (p, m.info(&s, fill, now))
@@ -527,7 +550,246 @@ impl App {
         if let Some(p) = pokes {
             self.send(Cmd::Setup(emu::SetupCmd::Poke(p)));
         }
+        info.system = self.system_info();
         Some(info)
+    }
+
+    // ---- System changes (M13 S4) ----------------------------------------------
+
+    fn profile_has(&self, key: &str, what: &str, declined: bool) -> bool {
+        self.cfg.display.profiles.get(key).is_some_and(|p| {
+            let list = if declined { &p.decline } else { &p.allow };
+            list.iter().any(|a| a == what)
+        })
+    }
+
+    /// The user allowed system change `what` for environment `key`.
+    fn allowed(&self, key: &str, what: &str) -> bool {
+        self.profile_has(key, what, false)
+    }
+
+    fn profile_push(&mut self, key: String, what: &str, declined: bool) {
+        let p = self.cfg.display.profiles.entry(key).or_default();
+        let list = if declined {
+            &mut p.decline
+        } else {
+            &mut p.allow
+        };
+        if !list.iter().any(|a| a == what) {
+            list.push(what.to_string());
+        }
+        self.save_config();
+    }
+
+    /// System changes that would give smoother motion on `d` (minus declined ones
+    /// and a mode switch the user already allowed).
+    fn proposals_for(
+        &self,
+        d: &crate::timing::host::Display,
+        fullscreen: bool,
+    ) -> Vec<crate::timing::system::Proposal> {
+        use crate::timing::system::{Proposal, proposals};
+        let Some(b) = self.system.lock().unwrap().backend else {
+            return Vec::new();
+        };
+        let key = d.key(fullscreen);
+        let learned = self
+            .cfg
+            .display
+            .profiles
+            .get(&key)
+            .map(config::DisplayProfile::learned);
+        let prefs = crate::timing::Prefs {
+            mode_switch: false,
+            bfi: false,
+            force: None,
+        };
+        let mode_allowed = self.allowed(&d.key(true), "mode");
+        let target = self.shared.sync.lock().unwrap().target();
+        proposals(target, d, fullscreen, learned.as_ref(), &prefs, b)
+            .into_iter()
+            .filter(|p| !self.profile_has(&key, p.what(), true))
+            .filter(|p| !(matches!(p, Proposal::Mode { .. }) && mode_allowed))
+            .collect()
+    }
+
+    /// Proposals for the environment the sync runs in now.
+    fn proposals(
+        &self,
+    ) -> Option<(
+        crate::timing::host::Display,
+        bool,
+        Vec<crate::timing::system::Proposal>,
+    )> {
+        let (d, fullscreen) = {
+            let s = self.shared.sync.lock().unwrap();
+            (s.display()?.clone(), s.facts().fullscreen)
+        };
+        let p = self.proposals_for(&d, fullscreen);
+        Some((d, fullscreen, p))
+    }
+
+    fn system_info(&self) -> setup::SystemInfo {
+        use crate::timing::system::{Backend, Proposal};
+        use setup::Scope;
+        let backend = self.system.lock().unwrap().backend;
+        let mut info = setup::SystemInfo {
+            changes: self
+                .system
+                .lock()
+                .unwrap()
+                .permanent()
+                .into_iter()
+                .map(|e| (e.id, e.label))
+                .collect(),
+            ..Default::default()
+        };
+        let (Some(b), Some((d, fullscreen, props))) = (backend, self.proposals()) else {
+            return info;
+        };
+        // "In fullscreen" only where fullscreen itself would switch (VRR may already
+        // cover it there).
+        let fs_mode = fullscreen
+            || self
+                .proposals_for(&d, true)
+                .iter()
+                .any(|p| matches!(p, Proposal::Mode { .. }));
+        for p in props {
+            info.proposals.push(match p {
+                Proposal::Mode { refresh } => setup::ProposalRow {
+                    text: format!(
+                        "Switch {} to {refresh:.2} Hz for a VSync lock?",
+                        d.output.name
+                    ),
+                    scopes: if b.needs_consent() && fs_mode {
+                        vec![Scope::Fullscreen, Scope::Session, Scope::Permanent]
+                    } else {
+                        vec![Scope::Session, Scope::Permanent]
+                    },
+                },
+                Proposal::VrrOn => setup::ProposalRow {
+                    text: if b == Backend::X11 {
+                        "Turn VRR on? (Xorg config, needs the admin password and an X restart)"
+                            .into()
+                    } else {
+                        "VRR is off here – turn it on?".into()
+                    },
+                    scopes: if b.vrr_session() {
+                        vec![Scope::Session, Scope::Permanent]
+                    } else {
+                        vec![Scope::Permanent]
+                    },
+                },
+            });
+        }
+        info
+    }
+
+    /// The display changed underneath: detect it again on the next redraw.
+    fn recheck_environment(&mut self) {
+        self.env = None;
+        self.env_check = true;
+        self.env_check_live = true;
+    }
+
+    fn accept_proposal(&mut self, n: usize, scope: setup::Scope) {
+        use crate::timing::system::Proposal;
+        use setup::Scope;
+        let Some((d, fullscreen, props)) = self.proposals() else {
+            return;
+        };
+        let Some(&p) = props.get(n) else {
+            return;
+        };
+        let mon = self
+            .renderer
+            .as_ref()
+            .and_then(|r| r.window.current_monitor());
+        let output = d.output.name.clone();
+        let r: Result<String, String> = match (p, scope) {
+            (Proposal::Mode { refresh }, Scope::Fullscreen) => {
+                self.profile_push(d.key(true), "mode", false);
+                Ok(format!("fullscreen switches to {refresh:.2} Hz"))
+            }
+            (Proposal::Mode { refresh }, Scope::Session) => match &mon {
+                Some(m) => display::switch_mode(m, refresh, &self.system).map(|g| {
+                    self.session_guard = Some(g);
+                    format!("display mode {refresh:.2} Hz until quit")
+                }),
+                None => Err("no monitor".into()),
+            },
+            (Proposal::Mode { refresh }, Scope::Permanent) => {
+                let os = mon.as_ref().and_then(display::current_mode);
+                self.system
+                    .lock()
+                    .unwrap()
+                    .switch_mode(&output, refresh, true, os)
+                    .map(|_| format!("display mode {refresh:.2} Hz (permanent)"))
+            }
+            (Proposal::VrrOn, scope) => {
+                let mut sys = self.system.lock().unwrap();
+                let x11 = sys.backend == Some(crate::timing::system::Backend::X11);
+                sys.vrr_on(&output, fullscreen, scope == Scope::Permanent)
+                    .map(|_| {
+                        if x11 {
+                            "VRR file written – active after an X restart".to_string()
+                        } else {
+                            "VRR on".to_string()
+                        }
+                    })
+            }
+        };
+        match r {
+            Ok(msg) => self.shared.notice(msg),
+            Err(e) => self.shared.notice(format!("display change failed: {e}")),
+        }
+        self.recheck_environment();
+    }
+
+    fn decline_proposal(&mut self, n: usize) {
+        let Some((d, fullscreen, props)) = self.proposals() else {
+            return;
+        };
+        if let Some(p) = props.get(n) {
+            self.profile_push(d.key(fullscreen), p.what(), true);
+        }
+    }
+
+    fn reset_change(&mut self, id: u64) {
+        match self.system.lock().unwrap().undo(id) {
+            Ok(()) => self.shared.notice("display setting reset".to_string()),
+            Err(e) => self.shared.notice(format!("reset failed: {e}")),
+        }
+        self.recheck_environment();
+    }
+
+    /// Entering fullscreen: hint once per environment when a system change would
+    /// make it smoother.
+    fn hint_system_changes(&mut self, d: &crate::timing::host::Display) {
+        let key = d.key(true);
+        if self.setup.is_some() || self.sys_hinted.contains(&key) {
+            return;
+        }
+        let props = self.proposals_for(d, true);
+        let Some(p) = props.first() else {
+            return;
+        };
+        self.sys_hinted.push(key);
+        let what = match p {
+            crate::timing::system::Proposal::Mode { refresh } => {
+                format!("switch to {refresh:.2} Hz")
+            }
+            crate::timing::system::Proposal::VrrOn => "turn VRR on".into(),
+        };
+        let chord = self
+            .cfg
+            .hotkeys
+            .chords(Hot::DisplaySetup)
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "the Video page".into());
+        self.shared
+            .notice(format!("smoother with a display change – {chord}: {what}"));
     }
 
     /// Run a hotkey action.
@@ -685,7 +947,7 @@ impl App {
         // The old guard restores the original mode first.
         self.mode_guard = None;
         let now = self.shared.now();
-        match display::switch_mode(&mon, want) {
+        match display::switch_mode(&mon, want, &self.system) {
             Ok(g) => {
                 self.shared.notice(format!("display mode {want:.2} Hz"));
                 self.mode_guard = Some(g);
@@ -939,9 +1201,14 @@ impl App {
                 learned.is_some()
             );
         }
+        let consent = self.allowed(&d.key(true), "mode");
+        let mode_ok = display::mode_switch_ok(&self.system, consent);
+        if fullscreen {
+            self.hint_system_changes(&d);
+        }
         let now = self.shared.now();
         let mut s = self.shared.sync.lock().unwrap();
-        s.set_environment(d, fullscreen, learned, display::mode_switch_ok(), now);
+        s.set_environment(d, fullscreen, learned, mode_ok, now);
         if self.sync_stats {
             eprintln!("sync decision {} (facts {:?})", s.decision(), s.facts());
         }
@@ -1225,10 +1492,12 @@ impl App {
             }
         }
         if let Some((key, l, d)) = learned {
-            self.cfg
-                .display
-                .profiles
-                .insert(key, config::DisplayProfile::from_learned(&l, d.to_string()));
+            let mut p = config::DisplayProfile::from_learned(&l, d.to_string());
+            if let Some(old) = self.cfg.display.profiles.get(&key) {
+                p.allow = old.allow.clone();
+                p.decline = old.decline.clone();
+            }
+            self.cfg.display.profiles.insert(key, p);
             self.save_config();
         }
         let Some(r) = &self.renderer else {
@@ -1429,6 +1698,10 @@ impl ApplicationHandler for App {
     /// display is still connected (presentation feedback proxies segfaulted in
     /// `wl_proxy_destroy` when dropped after `run_app`).
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Display modes and VRR back to what the desktop had (M13 S4).
+        self.mode_guard = None;
+        self.session_guard = None;
+        self.system.lock().unwrap().restore_session();
         if let Some(r) = &mut self.renderer {
             r.feedback = None;
         }

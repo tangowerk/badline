@@ -55,7 +55,11 @@ change by well under 1 %), with working VRR/FreeSync it follows the emulation, a
 otherwise Anti-Micro-Stuttering blends the frames to the display rate
 (`--no-anti-stutter`). The status line shows the strategy (`lock2 99.98 Hz`,
 `vrr2`, `blend`); what was measured is remembered per monitor and mode. Audio
-follows the emulation speed, so there is no crackling.
+follows the emulation speed, so there is no crackling. When a different refresh
+rate or turning VRR on would help, the display setup (Alt+D) offers the change – for
+fullscreen only, until badline quits, or permanently (with a Reset button). badline
+only changes display settings you agreed to and puts session changes back when it
+quits, also after a crash (on the next start).
 
 | Key | Action |
 |---|---|
