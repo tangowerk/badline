@@ -16,13 +16,17 @@ use badline_core::machine::{BareMachine, Machine};
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Response, Server};
 
-use badline_cli::{roms, screenshot, util};
+use crate::{roms, screenshot, util};
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_RUN_CYCLES: u64 = 2_000_000_000;
 const MAX_STEP: u64 = 100_000;
 const MAX_TRACE_LINES: usize = 200;
 
+/// An HTTP response of the MCP endpoint.
+pub type HttpResponse = Response<std::io::Cursor<Vec<u8>>>;
+
+/// Headless MCP server with its own machine.
 pub fn serve(listen: &str, roms_dir: PathBuf) -> Result<(), String> {
     let server = Server::http(listen).map_err(|e| format!("bind {listen}: {e}"))?;
     eprintln!("badline MCP server on http://{listen}/mcp");
@@ -36,14 +40,28 @@ pub fn serve(listen: &str, roms_dir: PathBuf) -> Result<(), String> {
             Mach::Bare(new_bare())
         }
     };
-    let mut state = State {
-        m,
-        roms_dir,
-        session: format!("badline-{}", std::process::id()),
-        host_dirs: [None, None],
-        slots: std::collections::BTreeMap::new(),
-    };
+    let mut state = State::new(m, roms_dir);
+    http_loop(&server, |body| state.handle_http(body));
+    Ok(())
+}
 
+/// MCP endpoint whose requests are answered elsewhere (the GUI's emulation thread,
+/// [`State::embedded`]): `handle` gets the POST body and returns the response.
+pub fn serve_with(
+    listen: &str,
+    handle: impl FnMut(&str) -> HttpResponse + Send + 'static,
+) -> Result<(), String> {
+    let server = Server::http(listen).map_err(|e| format!("bind {listen}: {e}"))?;
+    eprintln!("badline MCP server on http://{listen}/mcp (GUI machine)");
+    let mut handle = handle;
+    std::thread::Builder::new()
+        .name("mcp".into())
+        .spawn(move || http_loop(&server, &mut handle))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn http_loop(server: &Server, mut handle: impl FnMut(&str) -> HttpResponse) {
     for mut req in server.incoming_requests() {
         let origin_ok = req
             .headers()
@@ -67,7 +85,7 @@ pub fn serve(listen: &str, roms_dir: PathBuf) -> Result<(), String> {
                     if req.as_reader().read_to_string(&mut body).is_err() {
                         Response::from_string("bad body").with_status_code(400)
                     } else {
-                        state.handle_http(&body)
+                        handle(&body)
                     }
                 }
                 Method::Delete => Response::from_string("").with_status_code(200),
@@ -76,7 +94,6 @@ pub fn serve(listen: &str, roms_dir: PathBuf) -> Result<(), String> {
         };
         let _ = req.respond(resp);
     }
-    Ok(())
 }
 
 enum Mach {
@@ -117,7 +134,10 @@ fn new_c64(dir: &std::path::Path) -> Result<Box<C64>, String> {
     Ok(Box::new(C64::new(roms::load(dir)?)))
 }
 
-struct State {
+/// Live display telemetry (GUI) as JSON for the `display` tool.
+pub type TelemetryFn = Box<dyn Fn() -> Value + Send>;
+
+pub struct State {
     m: Mach,
     roms_dir: PathBuf,
     session: String,
@@ -125,6 +145,9 @@ struct State {
     host_dirs: [Option<PathBuf>; 2],
     /// Named in-memory savestates (tool `state`).
     slots: std::collections::BTreeMap<String, Slot>,
+    /// Embedded in the GUI: the machine is lent for each call ([`State::lend`]),
+    /// it stays a C64, and the `display` tool reports the display telemetry.
+    telemetry: Option<TelemetryFn>,
 }
 
 /// An in-memory savestate with the host directories its virtual drives write back to.
@@ -139,7 +162,39 @@ fn header(k: &str, v: &str) -> Header {
 }
 
 impl State {
-    fn handle_http(&mut self, body: &str) -> Response<std::io::Cursor<Vec<u8>>> {
+    fn new(m: Mach, roms_dir: PathBuf) -> State {
+        State {
+            m,
+            roms_dir,
+            session: format!("badline-{}", std::process::id()),
+            host_dirs: [None, None],
+            slots: std::collections::BTreeMap::new(),
+            telemetry: None,
+        }
+    }
+
+    /// State for the GUI's machine: lend it with [`lend`](Self::lend) before
+    /// [`handle_http`](Self::handle_http), take it back with
+    /// [`give_back`](Self::give_back).
+    pub fn embedded(roms_dir: PathBuf, telemetry: TelemetryFn) -> State {
+        let mut s = State::new(Mach::Bare(new_bare()), roms_dir);
+        s.telemetry = Some(telemetry);
+        s
+    }
+
+    pub fn lend(&mut self, c64: Box<C64>) {
+        self.m = Mach::C64(c64);
+    }
+
+    /// The machine after the call (a new one if a tool replaced it).
+    pub fn give_back(&mut self) -> Option<Box<C64>> {
+        match std::mem::replace(&mut self.m, Mach::Bare(new_bare())) {
+            Mach::C64(c) => Some(c),
+            Mach::Bare(_) => None,
+        }
+    }
+
+    pub fn handle_http(&mut self, body: &str) -> HttpResponse {
         let parsed: Value = match serde_json::from_str(body) {
             Ok(v) => v,
             Err(e) => {
@@ -190,7 +245,7 @@ impl State {
                 }))
             }
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tool_list()})),
+            "tools/list" => Ok(json!({"tools": tool_list(self.telemetry.is_some())})),
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
@@ -379,7 +434,11 @@ impl State {
                     _ => unreachable!(),
                 };
                 let err = |e: state::StateError| format!("{from}: {e}");
-                let fresh = match state::kind(&data).map_err(err)? {
+                let kind = state::kind(&data).map_err(err)?;
+                if kind == MachineKind::Bare && self.telemetry.is_some() {
+                    return Err("the GUI's machine stays a C64 (bare 6510 state)".into());
+                }
+                let fresh = match kind {
                     MachineKind::C64 => Mach::C64(Box::new(C64::from_state(&data).map_err(err)?)),
                     MachineKind::Bare => Mach::Bare(BareMachine::from_state(&data).map_err(err)?),
                 };
@@ -508,6 +567,13 @@ impl State {
         let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
         // Machine-specific tools first.
         match name {
+            "display" => {
+                let t = self
+                    .telemetry
+                    .as_ref()
+                    .ok_or("display: only in the GUI (badline --mcp)")?;
+                return serde_json::to_string_pretty(&t()).map_err(|e| e.to_string());
+            }
             "machine_reset" => {
                 let kind = a
                     .get("machine")
@@ -516,6 +582,9 @@ impl State {
                 let bps = self.m.dynm().breakpoints().to_vec();
                 let mut out = String::new();
                 match kind {
+                    "bare" if self.telemetry.is_some() => {
+                        return Err("the GUI's machine stays a C64".into());
+                    }
                     "bare" => {
                         let m = match &mut self.m {
                             Mach::Bare(m) => m,
@@ -626,9 +695,9 @@ impl State {
                     left -= n;
                 }
                 m.set_audio_rate(0);
-                std::fs::write(&path, badline_cli::audio::wav_f32(&samples, rate))
+                std::fs::write(&path, crate::audio::wav_f32(&samples, rate))
                     .map_err(|e| format!("{path}: {e}"))?;
-                let (peak, rms) = badline_cli::audio::levels(&samples);
+                let (peak, rms) = crate::audio::levels(&samples);
                 return Ok(format!(
                     "wrote {path}: {seconds:.2} s mono {rate} Hz, peak {peak:.3}, rms {rms:.3}"
                 ));
@@ -1557,7 +1626,18 @@ fn tape_state(m: &C64) -> String {
     )
 }
 
-fn tool_list() -> Value {
+fn tool_list(gui: bool) -> Value {
+    let mut tools = all_tools();
+    if gui {
+        tools.as_array_mut().unwrap().push(json!(
+            {"name":"display","description":"GUI display output telemetry: strategy (vrr2, lock2, lock2+bfi1, lock4+scan2, mode100/2, cadence, blend), target and measured display rate, VRR, display interval and jitter, real flip times (presentation feedback), emulation speed deviation (the pitch follows it unless keep_pitch), audio buffer fill, deadline margin, late frames and slips, black frame insertion.",
+             "inputSchema":{"type":"object","properties":{}}}
+        ));
+    }
+    tools
+}
+
+fn all_tools() -> Value {
     let addr =
         json!({"type": ["string", "integer"], "description": "Address: $C000, 0xC000 or decimal"});
     json!([

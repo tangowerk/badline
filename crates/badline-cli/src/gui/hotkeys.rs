@@ -29,10 +29,12 @@ pub enum Hot {
     DisplaySetup,
     /// Black frame insertion on / off.
     Bfi,
+    /// Display telemetry box on / off.
+    Telemetry,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 15] = [
+    pub const ALL: [Hot; 16] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -48,6 +50,7 @@ impl Hot {
         Hot::CyclePalette,
         Hot::DisplaySetup,
         Hot::Bfi,
+        Hot::Telemetry,
     ];
 
     /// Config key.
@@ -68,6 +71,7 @@ impl Hot {
             Hot::CyclePalette => "cycle_palette",
             Hot::DisplaySetup => "display_setup",
             Hot::Bfi => "bfi",
+            Hot::Telemetry => "telemetry",
         }
     }
 
@@ -88,6 +92,7 @@ impl Hot {
             Hot::CyclePalette => "colour palette",
             Hot::DisplaySetup => "display setup on / off",
             Hot::Bfi => "black frame insertion on / off",
+            Hot::Telemetry => "display telemetry on / off",
         }
     }
 
@@ -109,6 +114,7 @@ impl Hot {
             Hot::CyclePalette => (&["Alt+F12"], ""),
             Hot::DisplaySetup => (&["Alt+D"], ""),
             Hot::Bfi => (&["Alt+B"], ""),
+            Hot::Telemetry => (&["Alt+T"], ""),
         }
     }
 }

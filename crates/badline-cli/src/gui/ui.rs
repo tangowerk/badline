@@ -156,6 +156,8 @@ pub struct View<'a> {
     pub fullscreen: bool,
     /// The display setup runs (its panel owns the bottom; no start card).
     pub setup: bool,
+    /// Display telemetry box lines (Alt+T), empty = hidden.
+    pub telemetry: &'a [String],
 }
 
 pub struct Ui {
@@ -320,6 +322,9 @@ impl Ui {
             self.hints_until = None;
         } else if cfg.video.osd {
             osd(ctx, v);
+        }
+        if !v.telemetry.is_empty() && !v.setup {
+            telemetry_box(ctx, v.telemetry);
         }
         self.start_hints(ctx, cfg, v);
         self.prompt_window(ctx);
@@ -1349,6 +1354,12 @@ impl Ui {
                 "On-screen display (messages, warp and pause in the picture)",
             )
             .changed();
+        changed |= ui
+            .checkbox(
+                &mut cfg.video.telemetry,
+                "Display telemetry (Alt+T): strategy, rates, jitter, speed, audio",
+            )
+            .changed();
         if ui
             .add(egui::Button::selectable(v.fullscreen, "Fullscreen (F11)"))
             .clicked()
@@ -1486,6 +1497,21 @@ impl Ui {
             .changed()
         {
             self.emu(Cmd::Digiboost(cfg.audio.digiboost));
+            self.actions.push(Action::Config);
+        }
+        if ui
+            .checkbox(
+                &mut cfg.audio.keep_pitch,
+                "Keep the pitch when the speed follows the display (time stretch)",
+            )
+            .on_hover_text(
+                "A display lock can run the C64 up to 1 % slow or fast (99.98 Hz: −0.27 %). \
+                 Off: the music plays that much lower/higher. On: WSOLA keeps the pitch \
+                 (adds ~20 ms latency).",
+            )
+            .changed()
+        {
+            self.emu(Cmd::KeepPitch(cfg.audio.keep_pitch));
             self.actions.push(Action::Config);
         }
     }
@@ -1760,6 +1786,30 @@ fn osd(ctx: &egui::Context, v: &View) {
                         });
                 }
             });
+        });
+}
+
+/// Display telemetry (Alt+T): top right, monospace.
+fn telemetry_box(ctx: &egui::Context, lines: &[String]) {
+    egui::Area::new(egui::Id::unique("telemetry"))
+        .anchor(Align2::RIGHT_TOP, [-12.0, 12.0])
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(10, 10, 18, 200))
+                .corner_radius(6.0)
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    for l in lines {
+                        ui.label(
+                            RichText::new(l)
+                                .monospace()
+                                .size(12.0)
+                                .color(Color32::from_gray(225)),
+                        );
+                    }
+                });
         });
 }
 

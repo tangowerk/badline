@@ -7,6 +7,7 @@ pub mod audio;
 pub mod fastloaders;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod mcp;
 pub mod roms;
 pub mod screenshot;
 pub mod testprogs;
