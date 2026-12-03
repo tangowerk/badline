@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod emu;
+pub mod hotkeys;
 pub mod keymap;
 pub mod pacing;
 pub mod pads;
@@ -33,6 +34,7 @@ use crate::roms;
 use crate::screenshot::Crop;
 use config::Config;
 use emu::{Cmd, Shared};
+use hotkeys::Hot;
 use keymap::Keyboard;
 use ui::{Action, RomAction, RomDialog, Ui, View};
 
@@ -263,6 +265,7 @@ impl App {
         if let Some(r) = &mut self.renderer {
             r.crop = Crop::by_name(&self.cfg.video.crop).unwrap_or(r.crop);
             r.integer = self.cfg.video.integer_scale;
+            r.set_palette(palette_rgb(&self.cfg.video.palette));
         }
         self.keyboard.mode = self.cfg.input.keyboard;
         self.keyboard.numpad_joy = self.cfg.input.numpad_joystick;
@@ -306,40 +309,73 @@ impl App {
         self.send_keys();
     }
 
-    /// Hotkeys (F9-F12 are never passed to the C64). Returns whether handled.
-    fn hotkey(&mut self, code: KeyCode) -> bool {
-        match code {
-            KeyCode::F9 if self.mods.control_key() => {
-                self.send(Cmd::TapeKey(badline_core::c64::datasette::Button::Play));
+    /// Run a hotkey action.
+    fn run_hot(&mut self, h: Hot) {
+        use badline_core::c64::datasette::Button as Tape;
+        match h {
+            Hot::Menu => self.toggle_overlay(),
+            Hot::Warp => {
+                self.warp = !self.warp;
+                self.send(Cmd::Warp(self.warp));
             }
-            KeyCode::F10 if self.mods.control_key() => {
-                self.send(Cmd::TapeKey(badline_core::c64::datasette::Button::Stop));
-            }
-            KeyCode::F9 => {
+            Hot::Fullscreen => self.fullscreen(),
+            Hot::SwapPorts => {
                 self.cfg.input.swap_ports = !self.cfg.input.swap_ports;
                 self.apply_config();
                 self.save_config();
                 let p = pads::port_of_pad(0, self.cfg.input.swap_ports) + 1;
                 self.shared.notice(format!("pad 1 → port {p}"));
             }
-            KeyCode::F10 => {
-                self.warp = !self.warp;
-                self.send(Cmd::Warp(self.warp));
+            Hot::Reset => self.send(Cmd::Reset),
+            Hot::PowerCycle => self.send(Cmd::HardReset),
+            Hot::Pause => self.toggle_pause(),
+            Hot::Screenshot => self.screenshot(),
+            Hot::Paste => {
+                if let Some(text) = self.egui.as_mut().and_then(|e| e.clipboard_text()) {
+                    // Release CTRL first, or every pasted key would be a CTRL chord.
+                    self.keyboard.clear();
+                    self.send_keys();
+                    self.send(Cmd::Paste(text));
+                }
             }
-            KeyCode::F11 if self.mods.control_key() => self.screenshot(),
-            KeyCode::F11 => self.fullscreen(),
-            KeyCode::Pause => self.toggle_pause(),
-            KeyCode::F12 if self.mods.control_key() => {
-                self.send(if self.mods.shift_key() {
-                    Cmd::HardReset
-                } else {
-                    Cmd::Reset
-                });
+            Hot::TapePlay => self.send(Cmd::TapeKey(Tape::Play)),
+            Hot::TapeStop => self.send(Cmd::TapeKey(Tape::Stop)),
+            Hot::CycleCrop => {
+                let order = ["visible", "full", "window"];
+                let i = order.iter().position(|&c| c == self.cfg.video.crop);
+                let next = order[i.map_or(0, |i| (i + 1) % order.len())];
+                self.cfg.video.crop = next.into();
+                self.apply_config();
+                self.save_config();
+                self.shared.notice(format!("picture: {next}"));
             }
-            KeyCode::F12 => self.toggle_overlay(),
-            _ => return false,
+            Hot::CyclePalette => {
+                let names = badline_core::c64::palette::NAMES;
+                let i = names.iter().position(|&n| n == self.cfg.video.palette);
+                let next = names[i.map_or(0, |i| (i + 1) % names.len())];
+                self.cfg.video.palette = next.into();
+                self.apply_config();
+                self.save_config();
+                self.shared.notice(format!("palette: {next}"));
+            }
         }
-        true
+    }
+
+    /// Gamepad buttons: binding capture or hotkeys.
+    fn pad_buttons(&mut self) {
+        for b in self.pads.take_pressed() {
+            if let Some(h) = self.ui.capturing_pad() {
+                if let Some(name) = hotkeys::pad_button_name(b) {
+                    self.cfg.hotkeys.set_pad(h, name.into());
+                    self.ui.capture_done();
+                    self.save_config();
+                }
+                continue;
+            }
+            if let Some(h) = self.cfg.hotkeys.action_for_pad(b) {
+                self.run_hot(h);
+            }
+        }
     }
 
     /// Save the newest frame as PNG (picture area of the video settings) into the
@@ -350,7 +386,8 @@ impl App {
         };
         let crop = Crop::by_name(&self.cfg.video.crop).unwrap_or(Crop::by_name("visible").unwrap());
         let dir = self.cfg.video.screenshot_dir();
-        let res = crate::screenshot::png(&frame.pixels, crop, 1).and_then(|png| {
+        let rgb = palette_rgb(&self.cfg.video.palette);
+        let res = crate::screenshot::png_with(&frame.pixels, crop, 1, rgb).and_then(|png| {
             std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             let path = config::next_screenshot(&dir);
             std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -386,16 +423,43 @@ impl App {
             return;
         };
         let down = ev.state == ElementState::Pressed;
-        if matches!(
+        let modifier = matches!(
             code,
-            KeyCode::F9 | KeyCode::F10 | KeyCode::F11 | KeyCode::F12 | KeyCode::Pause
-        ) {
-            if down && !ev.repeat {
-                self.hotkey(code);
+            KeyCode::ControlLeft
+                | KeyCode::ControlRight
+                | KeyCode::ShiftLeft
+                | KeyCode::ShiftRight
+                | KeyCode::AltLeft
+                | KeyCode::AltRight
+                | KeyCode::SuperLeft
+                | KeyCode::SuperRight
+        );
+        // Binding capture on the keys page: the next chord becomes the binding.
+        if let Some(h) = self.ui.capturing_key() {
+            if down && !ev.repeat && !modifier {
+                if code != KeyCode::Escape {
+                    let chord = hotkeys::Chord::new(self.mods, code);
+                    self.cfg.hotkeys.set_chords(h, vec![chord.text()]);
+                    self.save_config();
+                }
+                self.ui.capture_done();
             }
             return;
         }
-        if self.ui.open || self.rom_dialog.is_some() {
+        let ui_keys = self.ui.open || self.rom_dialog.is_some();
+        if let Some(h) = self
+            .cfg
+            .hotkeys
+            .action_for_key(hotkeys::Chord::new(self.mods, code))
+            // With the overlay open, text-editing chords belong to egui.
+            .filter(|&h| !ui_keys || (!hotkeys::is_text_key(code) && h != Hot::Paste))
+        {
+            if down && !ev.repeat && (self.rom_dialog.is_none() || h == Hot::Fullscreen) {
+                self.run_hot(h);
+            }
+            return;
+        }
+        if ui_keys {
             if down && code == KeyCode::Escape && self.ui.open && !self.ui.prompting() {
                 self.toggle_overlay();
             }
@@ -403,22 +467,6 @@ impl App {
         }
         // The C64 KERNAL repeats keys itself: ignore host auto-repeat.
         if ev.repeat {
-            return;
-        }
-        // Ctrl+P pauses (for keyboards without a Pause key; CTRL+P does nothing on
-        // the C64).
-        if down && code == KeyCode::KeyP && self.mods.control_key() {
-            self.toggle_pause();
-            return;
-        }
-        // Ctrl+V types the clipboard text (CTRL+V does nothing on the C64).
-        if down && code == KeyCode::KeyV && self.mods.control_key() {
-            if let Some(text) = self.egui.as_mut().and_then(|e| e.clipboard_text()) {
-                // Release CTRL first, or every pasted key would be a CTRL chord.
-                self.keyboard.clear();
-                self.send_keys();
-                self.send(Cmd::Paste(text));
-            }
             return;
         }
         let changed = if down {
@@ -457,9 +505,7 @@ impl App {
                         self.shared.notice("downloading ROMs…".into());
                     }
                 }
-                Action::SwapPorts => {
-                    self.hotkey(KeyCode::F9);
-                }
+                Action::SwapPorts => self.run_hot(Hot::SwapPorts),
                 Action::Config => {
                     self.apply_config();
                     self.save_config();
@@ -537,6 +583,7 @@ impl App {
         if self.pads.poll() {
             self.pad_names = self.pads.names();
         }
+        self.pad_buttons();
         if self.tx.is_some() {
             self.send_joy(false);
         }
@@ -773,11 +820,26 @@ impl ApplicationHandler for App {
         // stands still: redraw only after window events (input for the overlay,
         // resize, expose), so a paused emulator costs next to no CPU.
         if self.shared.paused.load(Ordering::Relaxed) && !self.dirty {
+            // Still listen to the pads (a pad button may resume), 20 times a second.
+            if self.pads.poll() {
+                self.pad_names = self.pads.names();
+            }
+            self.pad_buttons();
+            _event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(50),
+            ));
             return;
         }
+        _event_loop.set_control_flow(winit::event_loop::ControlFlow::Wait);
         self.dirty = false;
         if let Some(r) = &self.renderer {
             r.window.request_redraw();
         }
     }
+}
+
+/// RGB values of the configured palette (Colodore if the name is unknown).
+fn palette_rgb(name: &str) -> [[u8; 3]; 16] {
+    badline_core::c64::palette::by_name(name)
+        .unwrap_or_else(|| badline_core::c64::palette::by_name("colodore").unwrap())
 }

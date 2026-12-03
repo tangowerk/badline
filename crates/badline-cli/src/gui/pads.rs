@@ -12,6 +12,8 @@ pub struct Pads {
     gilrs: Option<Gilrs>,
     /// Connected pads in connection order.
     order: Vec<GamepadId>,
+    /// Buttons pressed since the last [`Pads::take_pressed`] (any pad).
+    pressed: Vec<Button>,
     pub error: Option<String>,
 }
 
@@ -23,12 +25,14 @@ impl Pads {
                 Pads {
                     gilrs: Some(g),
                     order,
+                    pressed: Vec::new(),
                     error: None,
                 }
             }
             Err(e) => Pads {
                 gilrs: None,
                 order: Vec::new(),
+                pressed: Vec::new(),
                 error: Some(format!("gamepads unavailable: {e}")),
             },
         }
@@ -49,10 +53,16 @@ impl Pads {
                     }
                 }
                 gilrs::EventType::Disconnected => self.order.retain(|&id| id != ev.id),
+                gilrs::EventType::ButtonPressed(b, _) => self.pressed.push(b),
                 _ => {}
             }
         }
         changed
+    }
+
+    /// Buttons pressed since the last call (hotkeys, binding capture).
+    pub fn take_pressed(&mut self) -> Vec<Button> {
+        std::mem::take(&mut self.pressed)
     }
 
     /// Joystick bits of pad `n` (0 = pad 1).

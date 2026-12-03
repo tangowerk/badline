@@ -1,0 +1,393 @@
+//! Rebindable hotkeys: every frontend action can sit on a key chord and/or a gamepad
+//! button. Bindings live in the config as text ("Ctrl+F12", "Select") so they stay
+//! readable and editable by hand. Mind the keyboard maps: left Ctrl is the C= key in
+//! the symbolic and positional maps, so a Ctrl+letter chord hides C=+letter.
+
+use std::collections::BTreeMap;
+
+use egui_winit::winit::keyboard::{KeyCode, ModifiersState};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Hot {
+    Menu,
+    Warp,
+    Fullscreen,
+    SwapPorts,
+    Reset,
+    PowerCycle,
+    Pause,
+    Screenshot,
+    Paste,
+    TapePlay,
+    TapeStop,
+    /// Picture area: visible → full → window (zooms the border away).
+    CycleCrop,
+    /// Colour palette: Colodore → Pepto.
+    CyclePalette,
+}
+
+impl Hot {
+    pub const ALL: [Hot; 13] = [
+        Hot::Menu,
+        Hot::Warp,
+        Hot::Fullscreen,
+        Hot::SwapPorts,
+        Hot::Reset,
+        Hot::PowerCycle,
+        Hot::Pause,
+        Hot::Screenshot,
+        Hot::Paste,
+        Hot::TapePlay,
+        Hot::TapeStop,
+        Hot::CycleCrop,
+        Hot::CyclePalette,
+    ];
+
+    /// Config key.
+    pub fn id(self) -> &'static str {
+        match self {
+            Hot::Menu => "menu",
+            Hot::Warp => "warp",
+            Hot::Fullscreen => "fullscreen",
+            Hot::SwapPorts => "swap_ports",
+            Hot::Reset => "reset",
+            Hot::PowerCycle => "power_cycle",
+            Hot::Pause => "pause",
+            Hot::Screenshot => "screenshot",
+            Hot::Paste => "paste",
+            Hot::TapePlay => "tape_play",
+            Hot::TapeStop => "tape_stop",
+            Hot::CycleCrop => "cycle_crop",
+            Hot::CyclePalette => "cycle_palette",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Hot::Menu => "menu overlay on / off",
+            Hot::Warp => "warp",
+            Hot::Fullscreen => "fullscreen",
+            Hot::SwapPorts => "swap joystick ports",
+            Hot::Reset => "reset",
+            Hot::PowerCycle => "power cycle",
+            Hot::Pause => "pause / resume",
+            Hot::Screenshot => "screenshot",
+            Hot::Paste => "paste clipboard text",
+            Hot::TapePlay => "datasette PLAY",
+            Hot::TapeStop => "datasette STOP",
+            Hot::CycleCrop => "picture area / border zoom",
+            Hot::CyclePalette => "colour palette",
+        }
+    }
+
+    /// Default key chords (several allowed) and pad button.
+    fn defaults(self) -> (&'static [&'static str], &'static str) {
+        match self {
+            Hot::Menu => (&["F12"], "Mode"),
+            Hot::Warp => (&["F10"], ""),
+            Hot::Fullscreen => (&["F11"], ""),
+            Hot::SwapPorts => (&["F9"], ""),
+            Hot::Reset => (&["Ctrl+F12"], ""),
+            Hot::PowerCycle => (&["Ctrl+Shift+F12"], ""),
+            Hot::Pause => (&["Pause", "Alt+P"], ""),
+            Hot::Screenshot => (&["Ctrl+F11"], ""),
+            Hot::Paste => (&["Ctrl+V"], ""),
+            Hot::TapePlay => (&["Ctrl+F9"], ""),
+            Hot::TapeStop => (&["Ctrl+F10"], ""),
+            Hot::CycleCrop => (&["Alt+F11"], ""),
+            Hot::CyclePalette => (&["Alt+F12"], ""),
+        }
+    }
+}
+
+/// A key chord: modifiers + key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chord {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: KeyCode,
+}
+
+impl Chord {
+    pub fn new(mods: ModifiersState, key: KeyCode) -> Chord {
+        Chord {
+            ctrl: mods.control_key(),
+            shift: mods.shift_key(),
+            alt: mods.alt_key(),
+            key,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Chord> {
+        let mut c = Chord {
+            ctrl: false,
+            shift: false,
+            alt: false,
+            key: KeyCode::F12,
+        };
+        let mut key = None;
+        for part in s.split('+').map(str::trim) {
+            match part.to_ascii_lowercase().as_str() {
+                "ctrl" => c.ctrl = true,
+                "shift" => c.shift = true,
+                "alt" => c.alt = true,
+                _ => key = Some(key_by_name(part)?),
+            }
+        }
+        c.key = key?;
+        Some(c)
+    }
+
+    pub fn text(&self) -> String {
+        let mut s = String::new();
+        for (on, m) in [
+            (self.ctrl, "Ctrl+"),
+            (self.alt, "Alt+"),
+            (self.shift, "Shift+"),
+        ] {
+            if on {
+                s.push_str(m);
+            }
+        }
+        s.push_str(&key_name(self.key).unwrap_or_else(|| format!("{:?}", self.key)));
+        s
+    }
+}
+
+/// Keys that can carry a hotkey, with their names in the config.
+fn named_keys() -> Vec<(String, KeyCode)> {
+    use KeyCode::*;
+    let mut v: Vec<(String, KeyCode)> = [
+        F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12, F13, F14, F15, F16, F17, F18, F19, F20,
+        F21, F22, F23, F24,
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, &k)| (format!("F{}", i + 1), k))
+    .collect();
+    let letters = [
+        KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO,
+        KeyP, KeyQ, KeyR, KeyS, KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ,
+    ];
+    for (i, &k) in letters.iter().enumerate() {
+        v.push((((b'A' + i as u8) as char).to_string(), k));
+    }
+    let digits = [
+        Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    ];
+    for (i, &k) in digits.iter().enumerate() {
+        v.push((i.to_string(), k));
+    }
+    for (n, k) in [
+        ("Pause", Pause),
+        ("ScrollLock", ScrollLock),
+        ("PrintScreen", PrintScreen),
+        ("Insert", Insert),
+        ("Delete", Delete),
+        ("Home", Home),
+        ("End", End),
+        ("PageUp", PageUp),
+        ("PageDown", PageDown),
+        ("Tab", Tab),
+        ("Space", Space),
+        ("Enter", Enter),
+        ("Backspace", Backspace),
+        ("Up", ArrowUp),
+        ("Down", ArrowDown),
+        ("Left", ArrowLeft),
+        ("Right", ArrowRight),
+    ] {
+        v.push((n.to_string(), k));
+    }
+    v
+}
+
+fn key_by_name(name: &str) -> Option<KeyCode> {
+    named_keys()
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, k)| k)
+}
+
+fn key_name(key: KeyCode) -> Option<String> {
+    named_keys()
+        .into_iter()
+        .find(|&(_, k)| k == key)
+        .map(|(n, _)| n)
+}
+
+/// Keys a text field uses (letters, digits, editing keys): with the overlay open,
+/// chords on them go to egui instead of firing hotkeys.
+pub fn is_text_key(key: KeyCode) -> bool {
+    use KeyCode::*;
+    let name = key_name(key).unwrap_or_default();
+    (name.len() == 1 && name.chars().all(|c| c.is_ascii_alphanumeric()))
+        || matches!(
+            key,
+            Space
+                | Enter
+                | Backspace
+                | Tab
+                | Delete
+                | Home
+                | End
+                | ArrowUp
+                | ArrowDown
+                | ArrowLeft
+                | ArrowRight
+                | Insert
+        )
+}
+
+/// Gamepad buttons by config name (gilrs names).
+pub const PAD_BUTTONS: [(&str, gilrs::Button); 13] = [
+    ("South", gilrs::Button::South),
+    ("East", gilrs::Button::East),
+    ("North", gilrs::Button::North),
+    ("West", gilrs::Button::West),
+    ("L1", gilrs::Button::LeftTrigger),
+    ("L2", gilrs::Button::LeftTrigger2),
+    ("R1", gilrs::Button::RightTrigger),
+    ("R2", gilrs::Button::RightTrigger2),
+    ("Select", gilrs::Button::Select),
+    ("Start", gilrs::Button::Start),
+    ("Mode", gilrs::Button::Mode),
+    ("LeftThumb", gilrs::Button::LeftThumb),
+    ("RightThumb", gilrs::Button::RightThumb),
+];
+
+pub fn pad_button_name(b: gilrs::Button) -> Option<&'static str> {
+    PAD_BUTTONS.iter().find(|p| p.1 == b).map(|p| p.0)
+}
+
+/// Bindings in the config: `keys.<action> = ["Ctrl+F12"]`, `pad.<action> = "Start"`.
+/// Missing actions take their defaults; an empty list / string unbinds.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub keys: BTreeMap<String, Vec<String>>,
+    pub pad: BTreeMap<String, String>,
+}
+
+impl HotkeyConfig {
+    pub fn chords(&self, h: Hot) -> Vec<String> {
+        match self.keys.get(h.id()) {
+            Some(v) => v.clone(),
+            None => h.defaults().0.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    pub fn pad_button(&self, h: Hot) -> String {
+        match self.pad.get(h.id()) {
+            Some(b) => b.clone(),
+            None => h.defaults().1.to_string(),
+        }
+    }
+
+    pub fn set_chords(&mut self, h: Hot, chords: Vec<String>) {
+        self.keys.insert(h.id().to_string(), chords);
+    }
+
+    pub fn set_pad(&mut self, h: Hot, button: String) {
+        self.pad.insert(h.id().to_string(), button);
+    }
+
+    /// Back to the defaults.
+    pub fn reset(&mut self) {
+        self.keys.clear();
+        self.pad.clear();
+    }
+
+    /// The action a key chord triggers. Exact modifier match, so Ctrl+F12 and F12
+    /// are different chords.
+    pub fn action_for_key(&self, chord: Chord) -> Option<Hot> {
+        Hot::ALL.into_iter().find(|&h| {
+            self.chords(h)
+                .iter()
+                .filter_map(|s| Chord::parse(s))
+                .any(|c| c == chord)
+        })
+    }
+
+    /// The action a pad button triggers.
+    pub fn action_for_pad(&self, button: gilrs::Button) -> Option<Hot> {
+        let name = pad_button_name(button)?;
+        Hot::ALL
+            .into_iter()
+            .find(|&h| self.pad_button(h).eq_ignore_ascii_case(name))
+    }
+
+    /// Whether `key` is part of any binding (such keys never reach the C64 while a
+    /// chord with them fires).
+    pub fn binds_key(&self, key: KeyCode) -> bool {
+        Hot::ALL.into_iter().any(|h| {
+            self.chords(h)
+                .iter()
+                .filter_map(|s| Chord::parse(s))
+                .any(|c| c.key == key)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chord_text_round_trip() {
+        for s in [
+            "F12",
+            "Ctrl+F12",
+            "Ctrl+Shift+F12",
+            "Ctrl+P",
+            "Pause",
+            "Alt+F11",
+            "Ctrl+0",
+        ] {
+            assert_eq!(Chord::parse(s).unwrap().text(), s);
+        }
+        assert_eq!(
+            Chord::parse("shift+ctrl+f12").unwrap().text(),
+            "Ctrl+Shift+F12"
+        );
+        assert!(Chord::parse("Ctrl+").is_none());
+        assert!(Chord::parse("Hyper+X").is_none());
+    }
+
+    #[test]
+    fn defaults_and_overrides() {
+        let mut c = HotkeyConfig::default();
+        let ch = |s| Chord::parse(s).unwrap();
+        assert_eq!(c.action_for_key(ch("F12")), Some(Hot::Menu));
+        assert_eq!(c.action_for_key(ch("Ctrl+F12")), Some(Hot::Reset));
+        assert_eq!(
+            c.action_for_key(ch("Ctrl+Shift+F12")),
+            Some(Hot::PowerCycle)
+        );
+        assert_eq!(c.action_for_key(ch("Alt+P")), Some(Hot::Pause));
+        assert_eq!(c.action_for_key(ch("Ctrl+P")), None);
+        assert_eq!(c.action_for_key(ch("F1")), None);
+        c.set_chords(Hot::Warp, vec!["Ctrl+W".into()]);
+        assert_eq!(c.action_for_key(ch("F10")), None);
+        assert_eq!(c.action_for_key(ch("Ctrl+W")), Some(Hot::Warp));
+        c.set_chords(Hot::Menu, vec![]);
+        assert_eq!(c.action_for_key(ch("F12")), None);
+        assert_eq!(c.action_for_pad(gilrs::Button::Mode), Some(Hot::Menu));
+        c.set_pad(Hot::Warp, "Select".into());
+        assert_eq!(c.action_for_pad(gilrs::Button::Select), Some(Hot::Warp));
+        c.reset();
+        assert_eq!(c.action_for_key(ch("F10")), Some(Hot::Warp));
+    }
+
+    #[test]
+    fn config_round_trip() {
+        let mut c = HotkeyConfig::default();
+        c.set_chords(Hot::Pause, vec!["Ctrl+Space".into()]);
+        c.set_pad(Hot::Menu, "Start".into());
+        let s = toml::to_string(&c).unwrap();
+        let back: HotkeyConfig = toml::from_str(&s).unwrap();
+        assert_eq!(back, c);
+    }
+}

@@ -30,15 +30,6 @@ pub const MEDIA_EXT: [&str; 11] = [
 ];
 /// How long the start hotkey card stays.
 const HINTS_TIME: std::time::Duration = std::time::Duration::from_secs(12);
-const START_HINTS: &[(&str, &str)] = &[
-    ("F12", "menu (media, drives, settings)"),
-    ("F10", "warp"),
-    ("F11", "fullscreen"),
-    ("F9", "swap joystick ports"),
-    ("Ctrl+F12", "reset"),
-    ("Ctrl+V", "paste text"),
-    ("Pause / Ctrl+P", "pause"),
-];
 const DISK_EXT: [&str; 6] = ["d64", "g64", "scp", "p64", "nib", "nbz"];
 
 fn pixel() -> FontFamily {
@@ -161,6 +152,8 @@ pub struct View<'a> {
 
 pub struct Ui {
     pub open: bool,
+    /// Keys page: waiting for a key chord (false) or pad button (true) to bind.
+    capture: Option<(super::hotkeys::Hot, bool)>,
     /// The start hotkey card shows until then (or until the overlay opens).
     hints_until: Option<std::time::Instant>,
     /// Screenshot folder being edited on the video page.
@@ -185,6 +178,7 @@ impl Ui {
             .unwrap_or_default();
         Ui {
             open: false,
+            capture: None,
             hints_until: Some(std::time::Instant::now() + HINTS_TIME),
             shot_dir: None,
             page: Page::Media,
@@ -194,6 +188,20 @@ impl Ui {
             pick_for: None,
             actions: Vec::new(),
         }
+    }
+
+    /// The action waiting for a key chord on the keys page.
+    pub fn capturing_key(&self) -> Option<super::hotkeys::Hot> {
+        self.capture.filter(|c| !c.1 && self.open).map(|c| c.0)
+    }
+
+    /// The action waiting for a pad button on the keys page.
+    pub fn capturing_pad(&self) -> Option<super::hotkeys::Hot> {
+        self.capture.filter(|c| c.1 && self.open).map(|c| c.0)
+    }
+
+    pub fn capture_done(&mut self) {
+        self.capture = None;
     }
 
     pub fn toggle(&mut self) {
@@ -311,6 +319,93 @@ impl Ui {
     }
 
     /// Traffic lights with advice (Machine page and the start card).
+    /// Hotkeys: one row per action with its key chords and pad button, each
+    /// rebindable (click, then press the key / button; Esc cancels).
+    fn keys_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config) {
+        use super::hotkeys::Hot;
+        heading(
+            ui,
+            "Hotkeys",
+            "click a binding, then press the new key or pad button",
+        );
+        let mut changed = false;
+        if ui
+            .checkbox(&mut cfg.ui.start_hints, "Show the hotkeys at start")
+            .changed()
+        {
+            changed = true;
+        }
+        egui::Grid::new("hotkeys")
+            .num_columns(4)
+            .spacing([10.0, 3.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for h in Hot::ALL {
+                    ui.label(RichText::new(h.label()).color(MUTED));
+                    let keys = cfg.hotkeys.chords(h).join(" / ");
+                    let cap = self.capture;
+                    let waiting = |pad| cap == Some((h, pad));
+                    let kt = if waiting(false) {
+                        "press a key…".to_string()
+                    } else if keys.is_empty() {
+                        "–".to_string()
+                    } else {
+                        keys
+                    };
+                    if ui
+                        .add(egui::Button::selectable(
+                            waiting(false),
+                            RichText::new(kt).monospace(),
+                        ))
+                        .on_hover_text("click, then press the new chord (Esc cancels)")
+                        .clicked()
+                    {
+                        self.capture = Some((h, false));
+                    }
+                    let pb = cfg.hotkeys.pad_button(h);
+                    let pt = if waiting(true) {
+                        "press a button…".to_string()
+                    } else if pb.is_empty() {
+                        "pad –".to_string()
+                    } else {
+                        format!("pad {pb}")
+                    };
+                    if ui
+                        .add(egui::Button::selectable(
+                            waiting(true),
+                            RichText::new(pt).monospace(),
+                        ))
+                        .on_hover_text("click, then press a gamepad button")
+                        .clicked()
+                    {
+                        self.capture = Some((h, true));
+                    }
+                    if ui.small_button("×").on_hover_text("unbind").clicked() {
+                        cfg.hotkeys.set_chords(h, Vec::new());
+                        cfg.hotkeys.set_pad(h, String::new());
+                        self.capture = None;
+                        changed = true;
+                    }
+                    ui.end_row();
+                }
+            });
+        ui.horizontal(|ui| {
+            if ui.button("Defaults").clicked() {
+                cfg.hotkeys.reset();
+                self.capture = None;
+                changed = true;
+            }
+            if self.capture.is_some() && ui.button("Cancel").clicked() {
+                self.capture = None;
+            }
+        });
+        if changed {
+            self.actions.push(Action::Config);
+        }
+        ui.add_space(10.0);
+        keys_page_rest(ui, cfg);
+    }
+
     fn system_check(&mut self, ui: &mut egui::Ui, v: &View) {
         use super::syscheck::Level;
         egui::Grid::new(ui.next_auto_id())
@@ -387,7 +482,25 @@ impl Ui {
                         if cfg.ui.start_hints {
                             ui.label(px("Hotkeys", 15.0).color(Color32::WHITE));
                             ui.add_space(4.0);
-                            table(ui, "start-hot", START_HINTS);
+                            use super::hotkeys::Hot;
+                            let rows: Vec<(String, &str)> = [
+                                Hot::Menu,
+                                Hot::Warp,
+                                Hot::Fullscreen,
+                                Hot::SwapPorts,
+                                Hot::Reset,
+                                Hot::Paste,
+                                Hot::Pause,
+                            ]
+                            .into_iter()
+                            .filter_map(|h| {
+                                let k = cfg.hotkeys.chords(h).join(" / ");
+                                (!k.is_empty()).then_some((k, h.label()))
+                            })
+                            .collect();
+                            let rows: Vec<(&str, &str)> =
+                                rows.iter().map(|(k, l)| (k.as_str(), *l)).collect();
+                            table(ui, "start-hot", &rows);
                             ui.add_space(6.0);
                         }
                         ui.horizontal(|ui| {
@@ -602,7 +715,7 @@ impl Ui {
             Page::Input => self.input_page(ui, cfg, v),
             Page::Video => self.video_page(ui, cfg, v),
             Page::Audio => self.audio_page(ui, cfg, v),
-            Page::Keys => keys_page(ui, cfg, &mut self.actions),
+            Page::Keys => self.keys_page(ui, cfg),
         }
     }
 
@@ -1077,7 +1190,7 @@ impl Ui {
             }
             if ui
                 .add(egui::Button::selectable(v.paused, px("Pause", 14.0)))
-                .on_hover_text("Pause key or Ctrl+P")
+                .on_hover_text("Pause key or Alt+P (rebindable on the keys page)")
                 .clicked()
             {
                 self.emu(Cmd::Pause(!v.paused));
@@ -1417,28 +1530,7 @@ pub fn volume(cfg: &Config) -> f32 {
     }
 }
 
-fn keys_page(ui: &mut egui::Ui, cfg: &mut Config, actions: &mut Vec<Action>) {
-    heading(ui, "Hotkeys", "fixed for now");
-    if ui
-        .checkbox(&mut cfg.ui.start_hints, "Show the hotkeys at start")
-        .changed()
-    {
-        actions.push(Action::Config);
-    }
-    let rows: &[(&str, &str)] = &[
-        ("F9", "swap joystick ports"),
-        ("F10", "warp"),
-        ("Ctrl+F9", "datasette PLAY"),
-        ("Ctrl+F10", "datasette STOP"),
-        ("F11", "fullscreen"),
-        ("F12 / Esc", "overlay on / off"),
-        ("Ctrl+F12", "reset"),
-        ("Ctrl+Shift+F12", "power cycle"),
-        ("Ctrl+F11", "screenshot (folder: Video page)"),
-        ("Pause / Ctrl+P", "pause / resume"),
-        ("Ctrl+V", "type the clipboard text"),
-    ];
-    table(ui, "hot", rows);
+fn keys_page_rest(ui: &mut egui::Ui, cfg: &mut Config) {
     ui.add_space(10.0);
     heading(
         ui,

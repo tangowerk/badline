@@ -73,6 +73,8 @@ pub struct VideoConfig {
     pub status_line: bool,
     /// On-screen display: messages and warp/pause badges in the picture.
     pub osd: bool,
+    /// Colour palette ("colodore" or "pepto").
+    pub palette: String,
     /// Folder for screenshots (Ctrl+F11); none = [`default_screenshot_dir`].
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -85,6 +87,7 @@ impl Default for VideoConfig {
             integer_scale: false,
             status_line: true,
             osd: true,
+            palette: "colodore".into(),
             screenshot_dir: None,
         }
     }
@@ -211,6 +214,7 @@ impl Default for UiConfig {
 #[serde(default)]
 pub struct Config {
     pub ui: UiConfig,
+    pub hotkeys: super::hotkeys::HotkeyConfig,
     pub machine: MachineConfig,
     pub input: InputConfig,
     pub video: VideoConfig,

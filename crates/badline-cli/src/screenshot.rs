@@ -41,8 +41,18 @@ impl Crop {
     }
 }
 
-/// Encode a cropped, integer-scaled indexed PNG.
+/// Encode a cropped, integer-scaled indexed PNG (Colodore palette).
 pub fn png(fb: &[u8], crop: Crop, scale: usize) -> Result<Vec<u8>, String> {
+    png_with(fb, crop, scale, colodore(PaletteParams::default()))
+}
+
+/// [`png`] with another palette.
+pub fn png_with(
+    fb: &[u8],
+    crop: Crop,
+    scale: usize,
+    palette: [[u8; 3]; 16],
+) -> Result<Vec<u8>, String> {
     let scale = scale.clamp(1, 8);
     let (w, h) = (crop.w * scale, crop.h * scale);
     let mut data = Vec::with_capacity(w * h);
@@ -60,7 +70,7 @@ pub fn png(fb: &[u8], crop: Crop, scale: usize) -> Result<Vec<u8>, String> {
     let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
     enc.set_color(png::ColorType::Indexed);
     enc.set_depth(png::BitDepth::Eight);
-    enc.set_palette(colodore(PaletteParams::default()).concat());
+    enc.set_palette(palette.concat());
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(&data).map_err(|e| e.to_string())?;
     writer.finish().map_err(|e| e.to_string())?;
