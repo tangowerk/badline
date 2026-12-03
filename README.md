@@ -60,8 +60,12 @@ no crackling.
 | F9 | swap joystick ports |
 | Ctrl+F12 / Ctrl+Shift+F12 | reset / power cycle |
 | Ctrl+F11 | screenshot (PNG into `Pictures/badline`, folder set on the Video page) |
-| Pause / Ctrl+P | pause / resume (a paused emulator uses next to no CPU) |
+| Pause / Alt+P | pause / resume (a paused emulator uses next to no CPU) |
 | Ctrl+V | type the clipboard text (letter case follows the C64's character set) |
+| Alt+F11 / Alt+F12 | picture area (zoom the border away) / colour palette (Colodore, Pepto) |
+
+All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
+(the guide button opens the menu by default).
 
 - **Keyboard**: *symbolic* (default) – types what your host layout prints, so `"`
   is `"` on German and US keyboards alike; *positional* – keys by position;

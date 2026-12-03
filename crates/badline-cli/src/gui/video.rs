@@ -100,13 +100,7 @@ impl Renderer {
         surface.configure(&device, &config);
 
         let srgb = config.format.is_srgb();
-        let palette = colodore(PaletteParams::default()).map(|[r, g, b]| {
-            let c = |v: u8| {
-                let v = v as f32 / 255.0;
-                if srgb { srgb_to_linear(v) } else { v }
-            };
-            [c(r), c(g), c(b), 1.0]
-        });
+        let palette = shader_palette(colodore(PaletteParams::default()), srgb);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("present"),
@@ -197,6 +191,11 @@ impl Renderer {
             crop,
             integer: false,
         })
+    }
+
+    /// Switch the colour palette (RGB values; see `palette::by_name`).
+    pub fn set_palette(&mut self, rgb: [[u8; 3]; 16]) {
+        self.palette = shader_palette(rgb, self.config.format.is_srgb());
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -337,6 +336,17 @@ fn srgb_to_linear(v: f32) -> f32 {
     } else {
         ((v + 0.055) / 1.055).powf(2.4)
     }
+}
+
+/// Palette as shader colours (linear for sRGB surfaces).
+fn shader_palette(rgb: [[u8; 3]; 16], srgb: bool) -> [[f32; 4]; 16] {
+    rgb.map(|[r, g, b]| {
+        let c = |v: u8| {
+            let v = v as f32 / 255.0;
+            if srgb { srgb_to_linear(v) } else { v }
+        };
+        [c(r), c(g), c(b), 1.0]
+    })
 }
 
 #[cfg(test)]

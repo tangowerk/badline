@@ -33,6 +33,39 @@ const HUE: [Option<u8>; 16] = [
     None,
 ];
 
+/// Pepto's 2001 PAL palette ("Calculating the color palette of the VIC II"), for
+/// years the usual emulator default; the published RGB values.
+pub const PEPTO: [[u8; 3]; 16] = [
+    [0x00, 0x00, 0x00],
+    [0xFF, 0xFF, 0xFF],
+    [0x68, 0x37, 0x2B],
+    [0x70, 0xA4, 0xB2],
+    [0x6F, 0x3D, 0x86],
+    [0x58, 0x8D, 0x43],
+    [0x35, 0x28, 0x79],
+    [0xB8, 0xC7, 0x6F],
+    [0x6F, 0x4F, 0x25],
+    [0x43, 0x39, 0x00],
+    [0x9A, 0x67, 0x59],
+    [0x44, 0x44, 0x44],
+    [0x6C, 0x6C, 0x6C],
+    [0x9A, 0xD2, 0x84],
+    [0x6C, 0x5E, 0xB5],
+    [0x95, 0x95, 0x95],
+];
+
+/// Palette names for frontends, default first.
+pub const NAMES: [&str; 2] = ["colodore", "pepto"];
+
+/// RGB values of a named palette (see [`NAMES`]).
+pub fn by_name(name: &str) -> Option<[[u8; 3]; 16]> {
+    match name {
+        "colodore" => Some(colodore(PaletteParams::default())),
+        "pepto" => Some(PEPTO),
+        _ => None,
+    }
+}
+
 /// Picture controls in percent, like a monitor's knobs (defaults 50/100/50).
 #[derive(Clone, Copy, Debug)]
 pub struct PaletteParams {
