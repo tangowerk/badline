@@ -78,13 +78,15 @@ impl Light {
         self.mode == Mode::Bfi && self.phase >= self.lit
     }
 
-    /// Light gain for the lit parts: `k / lit` at full `compensation` (0..1).
+    /// Light gain for the lit parts: `k / lit` at `compensation` 1; up to 2 for
+    /// slow panels that lose part of the lit refresh (VA: 25 % instead of 50 %
+    /// light at 100 Hz, measured M13 S5).
     pub fn gain(&self, compensation: f32) -> f32 {
         if self.mode == Mode::Full {
             return 1.0;
         }
         let full = self.k as f32 / self.lit as f32;
-        1.0 + compensation.clamp(0.0, 1.0) * (full - 1.0)
+        1.0 + compensation.clamp(0.0, 2.0) * (full - 1.0)
     }
 
     /// Present log label: `-`, or `b`/`d`/`s` (BFI lit, BFI dark, scan) with
