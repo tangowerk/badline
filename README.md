@@ -83,6 +83,7 @@ instead. Alt+T shows the display telemetry (strategy, rates, jitter, speed, audi
 | Alt+D / Alt+B / Alt+T | display setup / black frame insertion / display telemetry |
 | Alt+S / Alt+L | save a state (a new entry each time) / load the newest |
 | Alt+1 … Alt+9 | load the newest … ninth newest state |
+| Alt+PageUp / Alt+PageDown / Alt+M | volume up / down / sound on-off |
 
 Saved states keep the whole machine with its disks, cartridge and tape; loading one
 never writes to your image files by itself (changed disks go through the usual

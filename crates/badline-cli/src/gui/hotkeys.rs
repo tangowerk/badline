@@ -35,10 +35,16 @@ pub enum Hot {
     SaveState,
     /// Load the n-th newest state (1 = newest).
     LoadState(u8),
+    /// Output volume +10 %.
+    VolumeUp,
+    /// Output volume −10 %.
+    VolumeDown,
+    /// Sound on / off.
+    Mute,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 26] = [
+    pub const ALL: [Hot; 29] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -65,6 +71,9 @@ impl Hot {
         Hot::LoadState(7),
         Hot::LoadState(8),
         Hot::LoadState(9),
+        Hot::VolumeUp,
+        Hot::VolumeDown,
+        Hot::Mute,
     ];
 
     /// Config key.
@@ -87,6 +96,9 @@ impl Hot {
             Hot::Bfi => "bfi",
             Hot::Telemetry => "telemetry",
             Hot::SaveState => "save_state",
+            Hot::VolumeUp => "volume_up",
+            Hot::VolumeDown => "volume_down",
+            Hot::Mute => "mute",
             Hot::LoadState(n) => {
                 const IDS: [&str; 9] = [
                     "load_state",
@@ -123,6 +135,9 @@ impl Hot {
             Hot::Bfi => "black frame insertion on / off",
             Hot::Telemetry => "display telemetry on / off",
             Hot::SaveState => "save state (new entry)",
+            Hot::VolumeUp => "volume up",
+            Hot::VolumeDown => "volume down",
+            Hot::Mute => "sound on / off",
             Hot::LoadState(n) => {
                 const LABELS: [&str; 9] = [
                     "load newest state",
@@ -160,6 +175,9 @@ impl Hot {
             Hot::Bfi => (&["Alt+B"], ""),
             Hot::Telemetry => (&["Alt+T"], ""),
             Hot::SaveState => (&["Alt+S"], ""),
+            Hot::VolumeUp => (&["Alt+PageUp"], ""),
+            Hot::VolumeDown => (&["Alt+PageDown"], ""),
+            Hot::Mute => (&["Alt+M"], ""),
             Hot::LoadState(n) => {
                 const KEYS: [&[&str]; 9] = [
                     &["Alt+L", "Alt+1"],
