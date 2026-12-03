@@ -27,6 +27,11 @@ const WARMUP: f64 = 1.0;
 /// First retry of a strategy that failed transiently (s); doubles up to
 /// [`RETRY_MAX`].
 const RETRY_FIRST: f64 = 30.0;
+/// A first VRR failure in an environment is retried after this long before it is
+/// remembered: Hyprland reports VRR active a moment before the panel follows
+/// (M13 S5 live test: ~half the fullscreen starts at 120 Hz flipped on the fixed
+/// grid for the first seconds and then followed).
+const VRR_RECHECK: f64 = 5.0;
 const RETRY_MAX: f64 = 480.0;
 /// The OS rate is taken as the measured one when they agree this well (the OS
 /// number comes from the exact mode timing; the measurement scatters ~0.01 %).
@@ -113,6 +118,8 @@ pub struct DisplaySync {
     trial: Option<Kind>,
     /// Lock: finish time minus deadline of recent frames (latency tuning).
     overshoots: std::collections::VecDeque<f64>,
+    /// VRR failed once in this environment (a second failure is remembered).
+    vrr_strike: bool,
     /// Rate waiting to be learned: value and since when it holds (s).
     learn_cand: Option<(f64, f64)>,
 }
@@ -146,6 +153,7 @@ impl DisplaySync {
             last_idx: None,
             notices: Vec::new(),
             retries: Vec::new(),
+            vrr_strike: false,
             presented: Presentations::default(),
             feedback: false,
             trial: None,
@@ -193,6 +201,7 @@ impl DisplaySync {
         self.learned = learned.clone();
         self.learned_dirty = false;
         self.retries.clear();
+        self.vrr_strike = false;
         let learned = Some(learned);
         self.facts = host::facts(
             self.target,
@@ -288,6 +297,7 @@ impl DisplaySync {
         self.learned.excluded.clear();
         self.facts.failed.clear();
         self.retries.clear();
+        self.vrr_strike = false;
         self.learned_dirty = true;
         self.trial = None;
         self.restart(now, "setup");
@@ -449,6 +459,13 @@ impl DisplaySync {
             Verdict::RefreshChanged(hz) => {
                 self.learned.refresh = Some(hz);
                 format!("display runs at {hz:.3} Hz")
+            }
+            Verdict::Failed(Kind::Vrr, why) if !self.vrr_strike => {
+                self.vrr_strike = true;
+                self.retries.retain(|r| r.0 != Kind::Vrr);
+                self.retries
+                    .push((Kind::Vrr, now + VRR_RECHECK, VRR_RECHECK));
+                format!("{why} – checking again")
             }
             Verdict::Failed(k, why) => {
                 if persistent(k) {
@@ -798,6 +815,47 @@ mod tests {
             t2 += step;
         }
         assert_ne!(s.decision().to_string(), "vrr2");
+    }
+
+    /// A first VRR failure (panel not following yet) is checked again after
+    /// `VRR_RECHECK`; only a second failure goes into the profile.
+    #[test]
+    fn vrr_failure_is_rechecked_before_it_is_remembered() {
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        let mut d = display(120.0);
+        d.os_vrr = Some((55.0, 120.0));
+        d.output.vrr_setting = VrrSetting::On;
+        s.set_environment(d, true, None, false, 0.0);
+        let step = Target::PAL.period() / 2.0;
+        // Flips on the fixed 120 Hz grid: the panel does not follow.
+        let grid = |s: &mut DisplaySync, from: f64, to: f64| {
+            let mut t = from;
+            while t < to {
+                let shown = (t * 120.0).ceil() / 120.0;
+                s.on_presented(Some(shown), Some(1.0 / 120.0), (true, true), shown);
+                s.on_acquire(shown);
+                t += step;
+            }
+        };
+        grid(&mut s, 0.0, 4.0);
+        assert_ne!(s.decision().to_string(), "vrr2");
+        assert!(
+            s.take_learned()
+                .is_none_or(|(_, l, _)| !l.failed.contains(&Kind::Vrr)),
+            "first failure must not be remembered"
+        );
+        // Retried after VRR_RECHECK, fails again: now it is remembered.
+        let mut retried = false;
+        let mut t = 4.0;
+        while t < 20.0 {
+            grid(&mut s, t, t + 0.1);
+            retried |= s.decision().to_string() == "vrr2";
+            t += 0.1;
+        }
+        assert!(retried, "VRR was not tried again");
+        assert_ne!(s.decision().to_string(), "vrr2");
+        let (_, l, _) = s.take_learned().unwrap();
+        assert!(l.failed.contains(&Kind::Vrr));
     }
 
     #[test]

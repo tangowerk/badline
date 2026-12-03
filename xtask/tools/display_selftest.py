@@ -94,6 +94,7 @@ def main():
                     help="screenshots in the warm-up (BFI: lit/dark refreshes, scan bands)")
     ap.add_argument("--real-audio", action="store_true",
                     help="real audio device at volume 0 (underrun check) instead of the null sink")
+    ap.add_argument("--keep-pitch", action="store_true", help="WSOLA time stretch on")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     binary = os.path.abspath(a.binary)
@@ -116,6 +117,8 @@ def main():
                 shutil.copy(base_cfg, f"{cfg}/badline/config.toml")
             if a.real_audio:
                 set_table(f"{cfg}/badline/config.toml", "audio", {"volume": "0"})
+            if a.keep_pitch:
+                set_table(f"{cfg}/badline/config.toml", "audio", {"keep_pitch": "true"})
             if a.bfi:
                 set_display(f"{cfg}/badline/config.toml",
                             {"bfi": "true", "rolling_scan": str(not a.no_scan).lower()})
