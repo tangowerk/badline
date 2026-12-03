@@ -47,10 +47,15 @@ badline game.d64           # autostart a disk (.d64/.g64/.scp/.p64/.nib/.nbz), a
 
 Files can also be dropped onto the window; zip and 7z archives are browsed like
 folders (an archive with a single C64 medium starts it right away). The picture is
-scaled sharply at the PAL pixel aspect, and Anti-Micro-Stuttering blends the 50 Hz
-frames to the display rate (`--no-anti-stutter`, `--integer-scale`,
-`--crop visible|full|window`). Audio drives the pacing, so there is no stutter and
-no crackling.
+scaled sharply at the PAL pixel aspect (`--integer-scale`,
+`--crop visible|full|window`). badline measures the display and picks the smoothest
+way to show 50 Hz frames on it: on a display running at about 100 Hz (or 50, 150 …)
+the emulation locks to its VSync (each frame shown exactly twice, speed and pitch
+change by well under 1 %), with working VRR/FreeSync it follows the emulation, and
+otherwise Anti-Micro-Stuttering blends the frames to the display rate
+(`--no-anti-stutter`). The status line shows the strategy (`lock2 99.98 Hz`,
+`vrr2`, `blend`); what was measured is remembered per monitor and mode. Audio
+follows the emulation speed, so there is no crackling.
 
 | Key | Action |
 |---|---|

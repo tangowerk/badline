@@ -1,0 +1,485 @@
+//! Display sync (M13 S2a): the timing core wired between the two GUI threads.
+//!
+//! The render thread reports each swapchain acquire (≈ VSync with FIFO presentation)
+//! and asks which frame the next refresh shows; the emulation thread asks when the
+//! frame it is working on must be finished and reports finished frames. Both share
+//! one [`DisplaySync`] behind a mutex (a few hundred locks per second).
+//!
+//! Runtime: [`Health`] watches the acquire timestamps; when the strategy stops
+//! holding the verdict is folded into the facts and [`decide`] runs again
+//! (downgrade at once). What was measured is kept per environment ([`Learned`],
+//! saved as a profile in the config), so the next start begins with it: the
+//! refresh rate and VRR failures (a property of the environment). A failed lock is
+//! usually transient (load, a window being dragged) – it is retried with back-off
+//! instead of being remembered.
+
+use crate::timing::health::{Health, Telemetry, Verdict};
+use crate::timing::host::{self, Display, Learned};
+use crate::timing::pacer::{Pacer, Show};
+use crate::timing::{Decision, Facts, Kind, Prefs, Strategy, Target, decide};
+
+/// How often the health verdict is checked (s).
+const VERDICT_EVERY: f64 = 0.25;
+/// Timestamps right after a new decision or environment are not judged (s): moving
+/// the window between monitors stalls the output for a moment.
+const WARMUP: f64 = 1.0;
+/// First retry of a strategy that failed transiently (s); doubles up to
+/// [`RETRY_MAX`].
+const RETRY_FIRST: f64 = 30.0;
+const RETRY_MAX: f64 = 480.0;
+/// The OS rate is taken as the measured one when they agree this well (the OS
+/// number comes from the exact mode timing; the measurement scatters ~0.01 %).
+const OS_RATE_MATCH: f64 = 0.001;
+/// A measured refresh rate is learned after this long without a verdict (s).
+const LEARN_AFTER: f64 = 5.0;
+/// Render + compositor time before a VSync: the render thread stops waiting for a
+/// frame this long before the refresh it is meant for (s).
+pub const RENDER_GUARD: f64 = 0.003;
+
+/// What the render thread should show after an acquire.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Plan {
+    /// Whatever is newest (warp, pause, no schedule yet).
+    Newest,
+    /// Frames by time: blended (fallback D below 200 Hz) or whole (`cadence`).
+    ByTime { cadence: bool },
+    /// Lock: frame `n` (or a black refresh after it), wait for it until `until`.
+    Frame { n: u64, dark: bool, until: f64 },
+    /// VRR: present each new frame when it is done, `repeat` times per frame
+    /// period (LFC).
+    Vrr { repeat: u32, period: f64 },
+}
+
+pub struct DisplaySync {
+    target: Target,
+    prefs: Prefs,
+    facts: Facts,
+    display: Option<Display>,
+    fullscreen: bool,
+    key: String,
+    learned: Learned,
+    learned_dirty: bool,
+    pacer: Pacer,
+    health: Health,
+    /// Bumped with every new schedule.
+    generation: u64,
+    /// Start of the current decision and the last verdict check (s).
+    since: f64,
+    checked: f64,
+    last_done: Option<(u64, f64)>,
+    /// Refresh index of the last acquire (lock).
+    last_idx: Option<i64>,
+    notices: Vec<String>,
+    /// Transient failures: kind, when to try it again, current back-off (s).
+    retries: Vec<(Kind, f64, f64)>,
+}
+
+/// Failures that describe the environment (kept in the profile); others are
+/// retried.
+fn persistent(k: Kind) -> bool {
+    k == Kind::Vrr
+}
+
+impl DisplaySync {
+    pub fn new(target: Target, prefs: Prefs, now: f64) -> DisplaySync {
+        let facts = Facts::new(target);
+        let decision = decide(&facts, &prefs);
+        DisplaySync {
+            target,
+            prefs,
+            pacer: Pacer::new(decision, target, None, now, 0),
+            health: Health::new(decision, target, None),
+            facts,
+            display: None,
+            fullscreen: false,
+            key: String::new(),
+            learned: Learned::default(),
+            learned_dirty: false,
+            generation: 0,
+            since: now,
+            checked: now,
+            last_done: None,
+            last_idx: None,
+            notices: Vec::new(),
+            retries: Vec::new(),
+        }
+    }
+
+    pub fn decision(&self) -> Decision {
+        self.pacer.decision()
+    }
+
+    pub fn facts(&self) -> &Facts {
+        &self.facts
+    }
+
+    pub fn display(&self) -> Option<&Display> {
+        self.display.as_ref()
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The window is on a (new) display or changed its state: new facts, new
+    /// decision. `learned` = the profile saved for this environment, if any.
+    pub fn set_environment(
+        &mut self,
+        display: Display,
+        fullscreen: bool,
+        learned: Option<Learned>,
+        mode_switch_ok: bool,
+        now: f64,
+    ) {
+        self.key = display.key(fullscreen);
+        let mut learned = learned.unwrap_or_default();
+        learned.failed.retain(|&k| persistent(k));
+        self.learned = learned.clone();
+        self.learned_dirty = false;
+        self.retries.clear();
+        let learned = Some(learned);
+        self.facts = host::facts(
+            self.target,
+            &display,
+            fullscreen,
+            learned.as_ref(),
+            mode_switch_ok,
+        );
+        self.display = Some(display);
+        self.fullscreen = fullscreen;
+        self.restart(now, "display");
+    }
+
+    /// New user preferences (override, BFI, mode switch).
+    pub fn set_prefs(&mut self, prefs: Prefs, now: f64) {
+        if prefs != self.prefs {
+            self.prefs = prefs;
+            self.restart(now, "settings");
+        }
+    }
+
+    /// Decide again and start a new schedule (the frame after the last finished one
+    /// is the first of it).
+    fn restart(&mut self, now: f64, why: &str) {
+        let old = self.pacer.decision();
+        let d = decide(&self.facts, &self.prefs);
+        let next = self.last_done.map_or(0, |(n, _)| n + 1);
+        let mut pacer = Pacer::new(d, self.target, self.facts.refresh, now, next);
+        pacer.margin = self.pacer.margin.min(pacer.max_margin);
+        self.pacer = pacer;
+        self.health = Health::new(d, self.target, self.facts.refresh);
+        self.generation += 1;
+        self.since = now;
+        self.checked = now;
+        self.last_idx = None;
+        if d.to_string() != old.to_string() {
+            self.notices.push(format!("display: {old} → {d} ({why})"));
+        }
+    }
+
+    /// Display output was interrupted (pause, hidden window): forget the timestamp
+    /// history so the gap is not judged as missed VSyncs.
+    pub fn resume(&mut self, now: f64) {
+        self.health = Health::new(self.pacer.decision(), self.target, self.facts.refresh);
+        self.since = now;
+        self.checked = now;
+        self.last_idx = None;
+    }
+
+    /// The render thread acquired a swapchain image at `t`; returns what to show.
+    pub fn on_acquire(&mut self, t: f64) -> Plan {
+        let d = self.pacer.decision();
+        if t - self.since >= WARMUP {
+            self.health.observe(t);
+        }
+        if d.strategy.kind() != Kind::Vrr {
+            self.last_idx = Some(self.pacer.on_vsync(t));
+        }
+        if t - self.checked >= VERDICT_EVERY && t - self.since >= WARMUP {
+            self.checked = t;
+            if let Some(v) = self.health.verdict() {
+                self.apply(v, t);
+                return Plan::Newest;
+            }
+            self.learn(t);
+            self.retry(t);
+        }
+        self.plan()
+    }
+
+    /// Give a transiently failed strategy another chance when its time has come.
+    fn retry(&mut self, t: f64) {
+        let due: Vec<Kind> = self
+            .retries
+            .iter()
+            .filter(|r| r.1 <= t)
+            .map(|r| r.0)
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        for r in &mut self.retries {
+            if r.1 <= t {
+                r.1 = f64::INFINITY;
+            }
+        }
+        self.facts.failed.retain(|k| !due.contains(k));
+        self.restart(t, "retry");
+    }
+
+    fn apply(&mut self, v: Verdict, now: f64) {
+        v.apply(&mut self.facts);
+        let why = match v {
+            Verdict::RefreshChanged(hz) => {
+                self.learned.refresh = Some(hz);
+                format!("display runs at {hz:.3} Hz")
+            }
+            Verdict::Failed(k, why) => {
+                if persistent(k) {
+                    if !self.learned.failed.contains(&k) {
+                        self.learned.failed.push(k);
+                    }
+                } else {
+                    match self.retries.iter_mut().find(|r| r.0 == k) {
+                        Some(r) => {
+                            r.2 = (r.2 * 2.0).min(RETRY_MAX);
+                            r.1 = now + r.2;
+                        }
+                        None => self.retries.push((k, now + RETRY_FIRST, RETRY_FIRST)),
+                    }
+                }
+                why.to_string()
+            }
+        };
+        self.learned_dirty = true;
+        self.restart(now, &why);
+    }
+
+    /// Keep the measured refresh rate of a steady fixed-rate display.
+    fn learn(&mut self, t: f64) {
+        let clock = self.pacer.clock();
+        if self.pacer.decision().strategy.kind() == Kind::Vrr
+            || !clock.settled()
+            || t - self.since < LEARN_AFTER
+        {
+            return;
+        }
+        let mut hz = clock.hz();
+        if let Some(os) = self.display.as_ref().and_then(|d| d.output.refresh)
+            && ((os - hz) / hz).abs() < OS_RATE_MATCH
+        {
+            hz = os;
+        }
+        if self.learned.refresh.is_none_or(|r| (r - hz).abs() > 0.002) {
+            self.learned.refresh = Some(hz);
+            self.learned_dirty = true;
+        }
+    }
+
+    fn plan(&self) -> Plan {
+        let d = self.pacer.decision();
+        match d.strategy {
+            Strategy::Vrr { repeat } => Plan::Vrr {
+                repeat,
+                period: self.target.period() / self.pacer.speed(),
+            },
+            Strategy::Lock { .. } | Strategy::ModeSwitch { .. } => {
+                let Some(idx) = self.last_idx else {
+                    return Plan::Newest;
+                };
+                // The image acquired now is shown on the next refresh.
+                match self.pacer.show(idx + 1) {
+                    Some(s) => Plan::Frame {
+                        n: s.frame(),
+                        dark: matches!(s, Show::Dark(_)),
+                        until: self.pacer.clock().predict(idx + 1) - RENDER_GUARD,
+                    },
+                    None => Plan::Newest,
+                }
+            }
+            Strategy::Cadence { .. } => Plan::ByTime { cadence: true },
+            Strategy::Blend => Plan::ByTime { cadence: false },
+        }
+    }
+
+    /// Deadline (s) of the point `frac` (0..1) into frame `n` (emulation thread).
+    pub fn due_at(&self, n: u64, frac: f64) -> f64 {
+        self.pacer.due_at(n, frac)
+    }
+
+    /// Frame `n` was finished at `t` (emulation thread).
+    pub fn completed(&mut self, n: u64, t: f64) {
+        self.last_done = Some((n, t));
+        self.pacer.completed(n, t);
+    }
+
+    /// Restart the schedule from `now` with frame `next` (after warp, a stall).
+    pub fn rebase(&mut self, now: f64, next: u64) {
+        self.pacer.rebase(now, next);
+        self.last_idx = None;
+    }
+
+    /// Emulation speed factor (audio follows it).
+    pub fn speed(&self) -> f64 {
+        self.pacer.speed()
+    }
+
+    pub fn telemetry(&self, audio_fill: usize) -> Telemetry {
+        Telemetry::new(&self.pacer, &self.health, audio_fill)
+    }
+
+    /// Notices for the status line (strategy changes).
+    pub fn take_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// The profile of the current environment, once something new was learned.
+    pub fn take_learned(&mut self) -> Option<(String, Learned, Decision)> {
+        if !self.learned_dirty || self.key.is_empty() {
+            return None;
+        }
+        self.learned_dirty = false;
+        Some((
+            self.key.clone(),
+            self.learned.clone(),
+            self.pacer.decision(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timing::host::{Output, VrrSetting};
+
+    fn display(hz: f64) -> Display {
+        Display {
+            output: Output {
+                name: "DP-9".into(),
+                description: "Test".into(),
+                w: 1920,
+                h: 1080,
+                refresh: Some(hz),
+                vrr_setting: VrrSetting::Off,
+                ..Output::default()
+            },
+            edid: None,
+        }
+    }
+
+    /// Drive the sync like the two threads would: VSyncs at `hz`, frames finished
+    /// at their deadlines. Returns the frames the refreshes after `skip` s show.
+    fn run(s: &mut DisplaySync, hz: f64, seconds: f64, skip: f64) -> Vec<u64> {
+        let mut shown = Vec::new();
+        let mut n = s.last_done.map_or(0, |(n, _)| n + 1);
+        let period = 1.0 / hz;
+        let mut next_vsync = (s.since / period).ceil() * period;
+        let mut t = s.since;
+        while t < seconds {
+            let due = s.due_at(n, 1.0);
+            if due <= next_vsync {
+                t = due.max(t);
+                s.completed(n, t);
+                n += 1;
+            } else {
+                t = next_vsync;
+                if let Plan::Frame { n: f, .. } = s.on_acquire(t)
+                    && t > skip
+                {
+                    shown.push(f.min(n.saturating_sub(1)));
+                }
+                next_vsync += period;
+            }
+        }
+        shown
+    }
+
+    #[test]
+    fn locks_two_refreshes_per_frame_at_99_982_hz() {
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        s.set_environment(display(99.982), false, None, false, 0.0);
+        assert_eq!(s.decision().to_string(), "lock2");
+        let shown = run(&mut s, 99.982, 20.0, 3.0);
+        // Every frame exactly twice, none skipped.
+        let (first, last) = (shown[0], *shown.last().unwrap());
+        for f in first + 1..last {
+            let c = shown.iter().filter(|&&x| x == f).count();
+            assert_eq!(c, 2, "frame {f} shown {c} times");
+        }
+        assert!((s.speed() - 0.99727).abs() < 0.0002, "{}", s.speed());
+        // The measured rate is learned for the profile.
+        let (key, l, d) = s.take_learned().unwrap();
+        assert!(key.contains("DP-9"));
+        assert!((l.refresh.unwrap() - 99.982).abs() < 0.002);
+        assert_eq!(d.to_string(), "lock2");
+    }
+
+    #[test]
+    fn wrong_os_rate_is_corrected_by_measurement() {
+        // The OS says 60 Hz (blend), the display really runs 100 Hz → lock2.
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        s.set_environment(display(60.0), false, None, false, 0.0);
+        assert_eq!(s.decision().to_string(), "blend");
+        let _ = run(&mut s, 100.0, 4.0, 4.0);
+        assert_eq!(s.decision().to_string(), "lock2");
+        assert_eq!(s.take_notices().len(), 1);
+        let (_, l, _) = s.take_learned().unwrap();
+        assert!((l.refresh.unwrap() - 100.0).abs() < 0.01);
+    }
+
+    /// Feed acquires at `hz` from `from` to `to`, skipping VSyncs in `gap`.
+    fn vsyncs(s: &mut DisplaySync, hz: f64, from: f64, to: f64, gap: (f64, f64)) {
+        let mut t = from;
+        while t < to {
+            if !(gap.0..gap.1).contains(&t) {
+                s.on_acquire(t);
+            }
+            t += 1.0 / hz;
+        }
+    }
+
+    #[test]
+    fn stall_right_after_a_monitor_change_is_not_judged() {
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        s.set_environment(display(99.982), false, None, false, 0.0);
+        assert_eq!(s.take_notices().len(), 1, "blend → lock2");
+        // The compositor stalls the surface for 0.3 s while the window moves.
+        vsyncs(&mut s, 99.982, 0.0, 6.0, (0.2, 0.5));
+        assert_eq!(s.decision().to_string(), "lock2");
+        assert!(s.take_notices().is_empty());
+    }
+
+    #[test]
+    fn failed_lock_is_retried_not_remembered() {
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        s.set_environment(display(99.982), false, None, false, 0.0);
+        // A load spike: VSyncs missed for half a second after the warm-up.
+        vsyncs(&mut s, 99.982, 0.0, 5.0, (2.0, 2.5));
+        assert_eq!(s.decision().to_string(), "blend");
+        let (_, l, _) = s.take_learned().unwrap();
+        assert!(l.failed.is_empty(), "lock failure must not be persisted");
+        // 30 s later the lock is tried again and holds.
+        vsyncs(&mut s, 99.982, 5.0, 40.0, (0.0, 0.0));
+        assert_eq!(s.decision().to_string(), "lock2");
+        let notes = s.take_notices();
+        assert!(notes.last().unwrap().contains("retry"), "{notes:?}");
+        // The measured rate equals the OS rate → the exact OS number is kept.
+        let (_, l, _) = s.take_learned().unwrap();
+        assert_eq!(l.refresh, Some(99.982));
+    }
+
+    #[test]
+    fn old_profiles_with_a_lock_failure_still_lock() {
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        let l = Learned {
+            refresh: Some(99.98),
+            failed: vec![Kind::Lock],
+        };
+        s.set_environment(display(99.982), false, Some(l), false, 0.0);
+        assert_eq!(s.decision().to_string(), "lock2");
+    }
+}

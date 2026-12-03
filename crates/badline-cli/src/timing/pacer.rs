@@ -134,9 +134,14 @@ impl Pacer {
     pub fn on_vsync(&mut self, t: f64) -> i64 {
         let idx = self.clock.observe(t);
         if self.clock.restarts() != self.clock_restarts {
+            self.clock_restarts = self.clock.restarts();
+            // Free-running schedules don't depend on the VSync grid (re-basing them
+            // from a frame that finished early would speed the emulation up).
+            if self.lock_k().is_none() {
+                return idx;
+            }
             // The display's rate changed: the old grid is meaningless; run free from
             // the last finished frame until re-anchored.
-            self.clock_restarts = self.clock.restarts();
             self.anchor = None;
             if let Some((n, t_done)) = self.last_done {
                 self.frame0 = n + 1;
@@ -513,5 +518,32 @@ mod tests {
             // Every interval is inside the display's VRR range (55-120 Hz).
             assert!((1.0 / 120.0..=1.0 / 55.0).contains(&(w[1] - w[0])));
         }
+    }
+
+    /// Clock restarts (a display much faster than assumed, no VSync at all) must not
+    /// shift a free-running schedule: frames finishing up to a chunk early would
+    /// otherwise speed the emulation up.
+    #[test]
+    fn free_running_ignores_clock_restarts() {
+        let target = Target::PAL;
+        let f = Facts::new(target);
+        let d = decide(&f, &Prefs::default());
+        assert_eq!(d.to_string(), "blend");
+        let mut p = Pacer::new(d, target, None, 0.0, 0);
+        let mut rng = Lcg(7);
+        let mut t = 0.0;
+        let mut n = 0;
+        // "VSyncs" every ~3 ms with jitter, frames done 1 ms before their deadline.
+        while t < 20.0 {
+            let due = p.due(n) - 0.001;
+            if t >= due {
+                p.completed(n, due);
+                n += 1;
+            }
+            p.on_vsync(t);
+            t += 0.003 + 0.002 * rng.next();
+        }
+        let speed = n as f64 / (t * target.hz);
+        assert!((speed - 1.0).abs() < 0.002, "speed {speed}");
     }
 }
