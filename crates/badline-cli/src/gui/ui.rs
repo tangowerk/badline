@@ -25,9 +25,7 @@ const WARN: Color32 = Color32::from_rgb(0xFF, 0xCF, 0x7A);
 pub const STATUS_H: f32 = 24.0;
 
 /// File types the browser offers.
-pub const MEDIA_EXT: [&str; 11] = [
-    "prg", "t64", "tap", "crt", "d64", "g64", "scp", "p64", "nib", "nbz", "sid",
-];
+pub const MEDIA_EXT: [&str; 11] = crate::archive::MEDIA_EXT;
 /// How long the start hotkey card stays.
 const HINTS_TIME: std::time::Duration = std::time::Duration::from_secs(12);
 const DISK_EXT: [&str; 6] = ["d64", "g64", "scp", "p64", "nib", "nbz"];
@@ -2060,7 +2058,7 @@ enum Entry {
 
 /// Where archive members are extracted to before they are opened.
 pub fn archive_cache() -> PathBuf {
-    std::env::temp_dir().join("badline-archives")
+    crate::archive::cache_dir()
 }
 
 impl FileBrowser {

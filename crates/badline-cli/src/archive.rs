@@ -7,6 +7,66 @@ use std::path::{Path, PathBuf};
 /// Archive file extensions (lower case).
 pub const EXT: [&str; 2] = ["zip", "7z"];
 
+/// C64 media types an archive member can be opened as.
+pub const MEDIA_EXT: [&str; 11] = [
+    "prg", "t64", "tap", "crt", "d64", "g64", "scp", "p64", "nib", "nbz", "sid",
+];
+
+/// Folder extracted members go to.
+pub fn cache_dir() -> PathBuf {
+    std::env::temp_dir().join("badline-archives")
+}
+
+/// Open a path that may point into an archive (CLI and MCP):
+/// - `game.zip` with exactly one member of type `exts` → that member, extracted;
+/// - `game.zip/disk2.d64` (a path below an archive file) → that member, extracted;
+/// - anything else is returned as it is.
+///
+/// Extracted copies live in [`cache_dir`]; writing them back does not change the
+/// archive.
+pub fn resolve(path: &Path, exts: &[&str]) -> Result<PathBuf, String> {
+    if path.is_file() {
+        if !is_archive(path) {
+            return Ok(path.to_path_buf());
+        }
+        let found = media(path, exts)?;
+        return match found.as_slice() {
+            [one] => extract(path, one, &cache_dir()),
+            [] => Err(format!("{}: no C64 medium inside", path.display())),
+            many => Err(format!(
+                "{}: {} media inside – name one as {}/<member>: {}",
+                path.display(),
+                many.len(),
+                path.display(),
+                many.join(", ")
+            )),
+        };
+    }
+    // `archive.zip/inner/member`: the first existing ancestor must be an archive.
+    for anc in path.ancestors().skip(1) {
+        if anc.as_os_str().is_empty() {
+            break;
+        }
+        if anc.is_file() {
+            if !is_archive(anc) {
+                break;
+            }
+            let member = path
+                .strip_prefix(anc)
+                .map_err(|e| e.to_string())?
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            return extract(anc, &member, &cache_dir());
+        }
+        if anc.exists() {
+            break;
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
 /// Members larger than this are skipped (no C64 medium comes close).
 const MAX_MEMBER: u64 = 64 << 20;
 
@@ -120,6 +180,40 @@ pub fn media(path: &Path, exts: &[&str]) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn resolve_single_member_and_inner_path() {
+        let dir = std::env::temp_dir().join(format!("badline-res-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let one = dir.join("one.zip");
+        let two = dir.join("two.zip");
+        for (zp, names) in [
+            (&one, &["a.d64", "readme.txt"][..]),
+            (&two, &["x/b.d64", "c.d64"][..]),
+        ] {
+            let mut w = zip::ZipWriter::new(std::fs::File::create(zp).unwrap());
+            for n in names {
+                w.start_file(*n, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                w.write_all(n.as_bytes()).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let d = ["d64"];
+        let p = resolve(&one, &d).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"a.d64");
+        let e = resolve(&two, &d).unwrap_err();
+        assert!(e.contains("x/b.d64") && e.contains("c.d64"), "{e}");
+        let p = resolve(&two.join("x/b.d64"), &d).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"x/b.d64");
+        assert!(resolve(&two.join("nope.d64"), &d).is_err());
+        // Plain paths pass through untouched (existing or not).
+        assert_eq!(
+            resolve(&dir.join("plain.prg"), &d).unwrap(),
+            dir.join("plain.prg")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn zip_list_and_extract() {
