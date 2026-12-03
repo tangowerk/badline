@@ -20,8 +20,8 @@ use badline_core::media::Disk;
 use badline_core::vdrive::{Storage, VDrive};
 
 use super::config::DriveMode;
-use super::pacing::RateControl;
 use super::sound::Audio;
+use crate::timing::audio::RateControl;
 use crate::util;
 
 /// Audio latency target (KC: ~20 ms).

@@ -4,13 +4,12 @@
 //! Threads: the emulation thread ([`emu`]) runs the C64 at PAL speed and publishes
 //! frames and a status snapshot; the main thread runs the winit event loop, renders
 //! per VSync (picture + egui) and forwards input. 50 Hz frames on other refresh rates
-//! are blended by time ([`pacing`]).
+//! are blended by time ([`crate::timing`]).
 
 pub mod config;
 pub mod emu;
 pub mod hotkeys;
 pub mod keymap;
-pub mod pacing;
 pub mod pads;
 pub mod sound;
 pub mod syscheck;
@@ -693,7 +692,7 @@ impl App {
         } else if self.cfg.video.anti_stutter && !warp {
             let times: Vec<Duration> = frames.iter().map(|f| f.at).collect();
             let t = self.shared.epoch.elapsed().saturating_sub(BLEND_DELAY);
-            Some(pacing::blend_pair(&times, t).unwrap_or((0, 0, 0.0)))
+            Some(crate::timing::blend::blend_pair(&times, t).unwrap_or((0, 0, 0.0)))
         } else {
             Some((frames.len() - 1, frames.len() - 1, 0.0))
         };

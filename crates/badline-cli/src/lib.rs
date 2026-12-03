@@ -10,4 +10,5 @@ pub mod gui;
 pub mod roms;
 pub mod screenshot;
 pub mod testprogs;
+pub mod timing;
 pub mod util;
