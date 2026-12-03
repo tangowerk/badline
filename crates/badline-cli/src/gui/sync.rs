@@ -32,6 +32,12 @@ const RETRY_MAX: f64 = 480.0;
 const OS_RATE_MATCH: f64 = 0.001;
 /// A measured refresh rate is learned after this long without a verdict (s).
 const LEARN_AFTER: f64 = 5.0;
+/// A new measured rate must hold this long (within [`LEARN_TOL`]) before it
+/// replaces the learned one – a clock pulled off by a stall (screenshot, exit)
+/// was stored once (s).
+const LEARN_STEADY: f64 = 10.0;
+/// Relative tolerance of a steady measurement (the clock scatters ~0.01 %).
+const LEARN_TOL: f64 = 0.0002;
 /// Render + compositor time before a VSync: the render thread stops waiting for a
 /// frame this long before the refresh it is meant for (s).
 pub const RENDER_GUARD: f64 = 0.003;
@@ -106,6 +112,8 @@ pub struct DisplaySync {
     trial: Option<Kind>,
     /// Lock: finish time minus deadline of recent frames (latency tuning).
     overshoots: std::collections::VecDeque<f64>,
+    /// Rate waiting to be learned: value and since when it holds (s).
+    learn_cand: Option<(f64, f64)>,
 }
 
 /// Failures that describe the environment (kept in the profile); others are
@@ -129,6 +137,7 @@ impl DisplaySync {
             key: String::new(),
             learned: Learned::default(),
             learned_dirty: false,
+            learn_cand: None,
             generation: 0,
             since: now,
             checked: now,
@@ -472,9 +481,24 @@ impl DisplaySync {
         {
             hz = os;
         }
-        if self.learned.refresh.is_none_or(|r| (r - hz).abs() > 0.002) {
-            self.learned.refresh = Some(hz);
-            self.learned_dirty = true;
+        if self
+            .learned
+            .refresh
+            .is_some_and(|r| (r - hz).abs() <= 0.002)
+        {
+            self.learn_cand = None;
+            return;
+        }
+        match self.learn_cand {
+            // Same rate since this decision started: learn it once it held.
+            Some((c, from)) if from >= self.since && ((c - hz) / c).abs() <= LEARN_TOL => {
+                if t - from >= LEARN_STEADY {
+                    self.learned.refresh = Some(hz);
+                    self.learned_dirty = true;
+                    self.learn_cand = None;
+                }
+            }
+            _ => self.learn_cand = Some((hz, t)),
         }
     }
 
@@ -647,6 +671,26 @@ mod tests {
             }
             t += 1.0 / hz;
         }
+    }
+
+    #[test]
+    fn a_short_rate_drift_is_not_learned() {
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        let l = Learned {
+            refresh: Some(99.982),
+            ..Learned::default()
+        };
+        s.set_environment(display(99.982), false, Some(l), false, 0.0);
+        let _ = s.take_learned();
+        // The clock is pulled 0.2 % off for 6 s (screenshots, exit), then recovers.
+        vsyncs(&mut s, 99.982, 0.0, 10.0, (0.0, 0.0));
+        vsyncs(&mut s, 100.2, 10.0, 16.0, (0.0, 0.0));
+        let drifted = s.take_learned().map(|(_, l, _)| l.refresh);
+        assert!(drifted.is_none(), "learned {drifted:?}");
+        // A rate that really changed and holds is learned.
+        vsyncs(&mut s, 100.2, 16.0, 40.0, (0.0, 0.0));
+        let (_, l, _) = s.take_learned().unwrap();
+        assert!((l.refresh.unwrap() - 100.2).abs() < 0.01, "{:?}", l.refresh);
     }
 
     #[test]
