@@ -9,6 +9,7 @@
 //! resort). See SPEC "Decisions (#34 display timing)".
 
 pub mod audio;
+pub mod bfi;
 pub mod blend;
 pub mod clock;
 pub mod edid;
@@ -97,6 +98,8 @@ pub struct Prefs {
     pub mode_switch: bool,
     /// Black frame insertion (flickers; off by default).
     pub bfi: bool,
+    /// BFI with k ≥ [`bfi::SCAN_FROM_K`] refreshes per frame runs as a rolling scan.
+    pub scan: bool,
     /// Use this strategy kind whenever it is possible.
     pub force: Option<Kind>,
 }
@@ -106,6 +109,7 @@ impl Default for Prefs {
         Prefs {
             mode_switch: true,
             bfi: false,
+            scan: true,
             force: None,
         }
     }
@@ -189,8 +193,11 @@ pub struct Decision {
     pub strategy: Strategy,
     /// Emulation speed factor (1.0 = nominal; a lock to 99.982 Hz runs at 0.9973).
     pub speed: f64,
-    /// Black refreshes after each lit one (BFI), 0 = off.
+    /// BFI: unlit refreshes per frame (per picture row for the rolling scan),
+    /// 0 = off.
     pub bfi_dark: u32,
+    /// BFI runs as a rolling scan.
+    pub scan: bool,
 }
 
 impl Decision {
@@ -199,12 +206,22 @@ impl Decision {
             strategy,
             speed,
             bfi_dark: 0,
+            scan: false,
+        }
+    }
+
+    /// Lighting of refresh `phase` of a frame (lock strategies).
+    pub fn light(&self, phase: u32) -> bfi::Light {
+        match self.strategy.lock_k() {
+            Some(k) => bfi::Light::new(k, self.bfi_dark, self.scan, phase),
+            None => bfi::Light::FULL,
         }
     }
 }
 
 /// Compact tag (scenario tables, telemetry, test reports): `vrr2`, `lock2`,
-/// `mode100/2`, `cadence`, `blend`; `+bfi1` when black frames are inserted.
+/// `mode100/2`, `cadence`, `blend`; `+bfi1` when black frames are inserted (one
+/// lit refresh, one dark), `+scan2` for a rolling scan (each row lit 2 refreshes).
 impl fmt::Display for Decision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.strategy {
@@ -215,7 +232,10 @@ impl fmt::Display for Decision {
             Strategy::Blend => write!(f, "blend")?,
         }
         if self.bfi_dark > 0 {
-            write!(f, "+bfi{}", self.bfi_dark)?;
+            match self.strategy.lock_k() {
+                Some(k) if self.scan => write!(f, "+scan{}", k - self.bfi_dark)?,
+                _ => write!(f, "+bfi{}", self.bfi_dark)?,
+            }
         }
         Ok(())
     }
@@ -249,7 +269,12 @@ pub fn candidates(f: &Facts, p: &Prefs) -> Vec<Decision> {
             && let Some(k) = d.strategy.lock_k()
             && k >= 2
         {
-            d.bfi_dark = k - 1;
+            if p.scan && k >= bfi::SCAN_FROM_K {
+                d.bfi_dark = k - bfi::scan_lit(k);
+                d.scan = true;
+            } else {
+                d.bfi_dark = k - 1;
+            }
         }
         d
     };

@@ -119,6 +119,8 @@ pub enum Action {
     SwapPorts,
     /// Settings changed (apply renderer/keyboard options, save later).
     Config,
+    /// Black frame insertion was switched (apply, then tell whether it is active).
+    Bfi,
     Quit,
 }
 
@@ -1372,6 +1374,41 @@ impl Ui {
                 "Offer the display setup on new displays",
             )
             .changed();
+        ui.add_space(8.0);
+        if ui
+            .checkbox(
+                &mut cfg.display.bfi,
+                "Black frame insertion (Alt+B) – sharper motion, darker, flickers",
+            )
+            .on_hover_text(
+                "Needs a fixed 100 Hz+ display locked to the C64 (100, 150, 200 Hz …). \
+                 Not for people sensitive to flicker.",
+            )
+            .changed()
+        {
+            self.actions.push(Action::Bfi);
+        }
+        if cfg.display.bfi {
+            ui.label(
+                RichText::new("Warning: flickers at 50 Hz – stop if it strains your eyes")
+                    .color(Color32::from_rgb(0xE0, 0xB0, 0x40)),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Brightness compensation");
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut cfg.display.bfi_compensation, 0.0..=1.0)
+                            .show_value(false),
+                    )
+                    .changed();
+            });
+            changed |= ui
+                .checkbox(
+                    &mut cfg.display.rolling_scan,
+                    "Rolling scan from 200 Hz (CRT-like beam, experimental)",
+                )
+                .changed();
+        }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui

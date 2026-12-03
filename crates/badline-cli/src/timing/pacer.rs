@@ -22,20 +22,12 @@ pub const MARGIN_STEP: f64 = 0.001;
 /// A frame finished later than this before its VSync counts as late.
 const LATE_GUARD: f64 = 0.0005;
 
-/// What a refresh shows (lock strategies).
+/// What a refresh shows (lock strategies): frame `n` in its `phase`-th refresh
+/// (0..k; BFI lights it by phase, see [`Decision::light`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Show {
-    Frame(u64),
-    /// BFI: a black refresh after frame `n`.
-    Dark(u64),
-}
-
-impl Show {
-    pub fn frame(self) -> u64 {
-        match self {
-            Show::Frame(n) | Show::Dark(n) => n,
-        }
-    }
+pub struct Show {
+    pub n: u64,
+    pub phase: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -224,14 +216,10 @@ impl Pacer {
             // have been shown – never step back to them.
             return None;
         }
-        let n = self.frame0 as i64 + rel / k;
-        // BFI: the last `bfi_dark` refreshes of each frame are black.
-        let phase = rel.rem_euclid(k);
-        let n = n.max(0) as u64;
-        Some(if phase > 0 && phase + self.decision.bfi_dark as i64 >= k {
-            Show::Dark(n)
-        } else {
-            Show::Frame(n)
+        let n = (self.frame0 as i64 + rel / k).max(0) as u64;
+        Some(Show {
+            n,
+            phase: rel.rem_euclid(k) as u32,
         })
     }
 
@@ -367,7 +355,7 @@ mod tests {
                 idx
             };
             if let Some(s) = p.show(idx) {
-                let n = s.frame().min(newest.unwrap_or(0));
+                let n = s.n.min(newest.unwrap_or(0));
                 if t > 2.0 {
                     shown.push(n);
                 }
@@ -535,18 +523,18 @@ mod tests {
         let mut p = Pacer::new(d, Target::PAL, Some(150.0), 0.0, 10);
         let a = p.on_vsync(0.0);
         let first = (a..a + 20)
-            .find(|&i| p.show(i) == Some(Show::Frame(10)))
+            .find(|&i| p.show(i) == Some(Show { n: 10, phase: 0 }))
             .unwrap();
-        let seq: Vec<Show> = (first..first + 6).map(|i| p.show(i).unwrap()).collect();
+        let seq: Vec<String> = (first..first + 6)
+            .map(|i| {
+                let s = p.show(i).unwrap();
+                format!("{} {}", s.n, d.light(s.phase).label())
+            })
+            .collect();
         assert_eq!(
             seq,
             [
-                Show::Frame(10),
-                Show::Dark(10),
-                Show::Dark(10),
-                Show::Frame(11),
-                Show::Dark(11),
-                Show::Dark(11)
+                "10 b0/3", "10 d1/3", "10 d2/3", "11 b0/3", "11 d1/3", "11 d2/3"
             ]
         );
     }

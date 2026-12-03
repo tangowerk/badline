@@ -358,7 +358,8 @@ impl App {
             mode_switch: self.cfg.display.match_refresh
                 && (cfg!(any(windows, target_os = "macos"))
                     || self.system.lock().unwrap().can_mode()),
-            bfi: false,
+            bfi: self.cfg.display.bfi,
+            scan: self.cfg.display.rolling_scan,
             force: self.cfg.display.force(),
         };
         let now = self.shared.now();
@@ -603,6 +604,7 @@ impl App {
             mode_switch: false,
             bfi: false,
             force: None,
+            ..Default::default()
         };
         let mode_allowed = self.allowed(&d.key(true), "mode");
         let target = self.shared.sync.lock().unwrap().target();
@@ -792,6 +794,23 @@ impl App {
             .notice(format!("smoother with a display change – {chord}: {what}"));
     }
 
+    /// BFI was switched: apply it and say whether it runs here.
+    fn bfi_changed(&mut self) {
+        self.apply_config();
+        self.save_config();
+        if !self.cfg.display.bfi {
+            self.shared.notice("black frame insertion off".into());
+            return;
+        }
+        let d = self.shared.sync.lock().unwrap().decision();
+        let msg = if d.bfi_dark > 0 {
+            format!("black frame insertion on ({d}) – flickers, stop if it strains your eyes")
+        } else {
+            format!("black frame insertion needs a fixed 100 Hz+ lock – not possible here ({d})")
+        };
+        self.shared.notice(msg);
+    }
+
     /// Run a hotkey action.
     fn run_hot(&mut self, h: Hot) {
         use badline_core::c64::datasette::Button as Tape;
@@ -838,6 +857,10 @@ impl App {
                 self.apply_config();
                 self.save_config();
                 self.shared.notice(format!("picture: {next}"));
+            }
+            Hot::Bfi => {
+                self.cfg.display.bfi = !self.cfg.display.bfi;
+                self.bfi_changed();
             }
             Hot::CyclePalette => {
                 let names = badline_core::c64::palette::NAMES;
@@ -1065,6 +1088,7 @@ impl App {
                     self.apply_config();
                     self.save_config();
                 }
+                Action::Bfi => self.bfi_changed(),
                 Action::Quit => {
                     self.exit = true;
                     event_loop.exit();
@@ -1221,7 +1245,23 @@ impl App {
         let one = |f: Option<Arc<emu::Frame>>| f.map(|f| (Arc::clone(&f), f, 0.0));
         match plan {
             sync::Plan::Newest => one(newest()),
-            sync::Plan::Frame { n, until, .. } => one(self.shared.wait_frame(n, until)),
+            sync::Plan::Frame { n, until, light } => {
+                let f = self.shared.wait_frame(n, until)?;
+                if light.mode == crate::timing::bfi::Mode::Scan {
+                    // The bottom rows still glow from the previous frame.
+                    let prev = self
+                        .shared
+                        .frames
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .find(|p| p.n + 1 == f.n)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::clone(&f));
+                    return Some((prev, f, 1.0));
+                }
+                one(Some(f))
+            }
             sync::Plan::Vrr(grid) => {
                 // The next slot on the schedule's grid; wait for its frame (a late
                 // one up to half a step), then hold the present until the slot.
@@ -1472,9 +1512,19 @@ impl App {
             pixels_per_point: out.pixels_per_point,
         };
 
+        let light = match plan {
+            sync::Plan::Frame { light, .. } => light,
+            _ => crate::timing::bfi::Light::FULL,
+        };
         let shown = self.pick_frame(plan);
         if let Some(r) = &mut self.renderer {
-            r.render(tex, shown.as_ref().map(|(a, b, w)| (&**a, &**b, *w)), paint);
+            r.render(
+                tex,
+                shown.as_ref().map(|(a, b, w)| (&**a, &**b, *w)),
+                light,
+                self.cfg.display.bfi_compensation,
+                paint,
+            );
             self.presents += 1;
             if self.present_log.active() {
                 self.present_log.push(
@@ -1486,6 +1536,7 @@ impl App {
                         frames: shown.as_ref().map(|(a, b, w)| (a.n, b.n, *w)),
                         done: shown.as_ref().map(|(_, b, _)| b.at.as_secs_f64()),
                         speed: log_speed,
+                        light,
                     },
                     self.shared.now(),
                 );

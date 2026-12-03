@@ -23,6 +23,11 @@ const RATE_CHANGE: f64 = 0.005;
 /// a lock that cannot keep up misses again and again (M13 S2c: a 30 ms hiccup when
 /// a webcam started dropped a fullscreen lock2 to blend).
 const MAX_STALLS: usize = 2;
+/// At high refresh rates the window holds many refreshes and a missed one costs
+/// only part of a C64 frame: tolerate stalls up to this share of the window's
+/// refreshes (headless 200 Hz output on llvmpipe: ~1 compositor stall per
+/// second with the frames on time – M13 S5a).
+const MAX_STALL_SHARE: f64 = 0.01;
 /// VRR: present intervals further off than this count as not followed …
 const VRR_DEV: f64 = 0.0015;
 /// … and more than this share of them fails VRR.
@@ -222,7 +227,8 @@ impl Health {
         }
         if matches!(kind, Kind::Lock | Kind::ModeSwitch) {
             let stalls = iv.iter().filter(|&&d| (d / p).round() >= 2.0).count();
-            if stalls > MAX_STALLS {
+            let allowed = MAX_STALLS.max((iv.len() as f64 * MAX_STALL_SHARE) as usize);
+            if stalls > allowed {
                 return Some(Verdict::Failed(kind, "VSyncs missed"));
             }
         }

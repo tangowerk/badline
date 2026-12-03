@@ -1,5 +1,6 @@
 // Presents the VIC-II index framebuffer: crop, PAL aspect (done by the viewport),
-// sharp scaling (nearest with a one-output-pixel smooth edge) and frame blending.
+// sharp scaling (nearest with a one-output-pixel smooth edge), frame blending and
+// black frame insertion / rolling scan (see `timing/bfi.rs`).
 
 struct Uniforms {
     // Crop in framebuffer texels: x, y, w, h.
@@ -8,6 +9,12 @@ struct Uniforms {
     view: vec4<f32>,
     // x = blend weight of tex_b, y/z = output pixels per texel (edge sharpness).
     params: vec4<f32>,
+    // BFI: x = mode (0 off, 1 lit refresh, 2 rolling scan), y = phase, z = k,
+    // w = lit refreshes per frame.
+    bfi: vec4<f32>,
+    // x = light gain, y = scan edge ramp (refreshes), z = 1 if colours are
+    // sRGB-encoded (gain must be applied in linear light).
+    bfi2: vec4<f32>,
     palette: array<vec4<f32>, 16>,
 }
 
@@ -42,6 +49,46 @@ fn sharp(t: texture_2d<u32>, uv: vec2<f32>) -> vec4<f32> {
     return mix(top, bottom, g.y);
 }
 
+fn ramp(s: f32, edge: f32) -> f32 {
+    return clamp((s - edge) / u.bfi2.y + 0.5, 0.0, 1.0);
+}
+
+// Rolling scan weights of picture row y (0..1): (current frame, previous frame).
+fn scan_weights(y: f32) -> vec2<f32> {
+    let s = y * u.bfi.z;
+    let a = u.bfi.y - u.bfi.w + 1.0;
+    let b = u.bfi.y + 1.0;
+    let t = s - u.bfi.z;
+    // Hard top edge at the picture's first row (a ramp would need the next frame).
+    let top = select(ramp(s, a), 1.0, a == 0.0);
+    return vec2<f32>(top - ramp(s, b), ramp(t, a) - ramp(t, b));
+}
+
+fn to_linear(c: vec3<f32>) -> vec3<f32> {
+    return select(pow((c + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
+}
+
+fn to_srgb(c: vec3<f32>) -> vec3<f32> {
+    return select(1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055), c * 12.92, c <= vec3<f32>(0.0031308));
+}
+
+// Light gain with a hue-preserving clip (a channel above 1 scales all down).
+fn boost(c: vec3<f32>) -> vec3<f32> {
+    var l = c;
+    if (u.bfi2.z > 0.5) {
+        l = to_linear(c);
+    }
+    l = l * u.bfi2.x;
+    let m = max(l.r, max(l.g, l.b));
+    if (m > 1.0) {
+        l = l / m;
+    }
+    if (u.bfi2.z > 0.5) {
+        return to_srgb(l);
+    }
+    return l;
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let q = (pos.xy - u.view.xy) / u.view.zw;
@@ -51,5 +98,24 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = q * u.crop.zw;
     let a = sharp(tex_a, uv);
     let b = sharp(tex_b, uv);
-    return vec4<f32>(mix(a.rgb, b.rgb, u.params.x), 1.0);
+    if (u.bfi.x < 0.5) {
+        return vec4<f32>(mix(a.rgb, b.rgb, u.params.x), 1.0);
+    }
+    if (u.bfi.x < 1.5) {
+        return vec4<f32>(boost(b.rgb), 1.0);
+    }
+    // Rolling scan: tex_b = this frame, tex_a = the previous one. Weights stay
+    // in linear light (a ramp is a time share of the refresh).
+    let w = scan_weights(q.y);
+    var na = a.rgb;
+    var nb = b.rgb;
+    if (u.bfi2.z > 0.5) {
+        na = to_linear(na);
+        nb = to_linear(nb);
+    }
+    var l = nb * w.x + na * w.y;
+    if (u.bfi2.z > 0.5) {
+        l = to_srgb(l);
+    }
+    return vec4<f32>(boost(l), 1.0);
 }

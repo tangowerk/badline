@@ -8,6 +8,7 @@ a null sink.
 
 usage: display_selftest.py <badline binary> <prg> [--rates 50,60,99.982,…]
                            [--seconds S] [--size WxH] [--out DIR] [--keep]
+                           [--bfi] [--no-scan] [--shots N]
 """
 import argparse, json, os, shutil, subprocess, sys, time
 
@@ -56,6 +57,22 @@ def stop(binary, before):
         os.kill(p, 9)
 
 
+def set_display(path, values):
+    """Set keys of the [display] table in a config file (created if missing)."""
+    lines = open(path).read().splitlines() if os.path.exists(path) else []
+    start = next((i for i, l in enumerate(lines) if l.strip() == "[display]"), None)
+    if start is None:
+        lines += ["", "[display]"]
+        start = len(lines) - 1
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("[")),
+               len(lines))
+    body = [l for l in lines[start + 1:end]
+            if l.split("=")[0].strip() not in values]
+    body = [f"{k} = {v}" for k, v in values.items()] + body
+    lines[start + 1:end] = body
+    open(path, "w").write("\n".join(lines) + "\n")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("binary")
@@ -67,6 +84,10 @@ def main():
     ap.add_argument("--keep", action="store_true", help="keep the headless output")
     ap.add_argument("--disturb", type=int, default=0,
                     help="screen captures during the measurement (stall the compositor)")
+    ap.add_argument("--bfi", action="store_true", help="black frame insertion on")
+    ap.add_argument("--no-scan", action="store_true", help="BFI without rolling scan")
+    ap.add_argument("--shots", type=int, default=1,
+                    help="screenshots in the warm-up (BFI: lit/dark refreshes, scan bands)")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     binary = os.path.abspath(a.binary)
@@ -87,6 +108,9 @@ def main():
             os.makedirs(f"{cfg}/badline")
             if os.path.exists(base_cfg):
                 shutil.copy(base_cfg, f"{cfg}/badline/config.toml")
+            if a.bfi:
+                set_display(f"{cfg}/badline/config.toml",
+                            {"bfi": "true", "rolling_scan": str(not a.no_scan).lower()})
             log = os.path.abspath(f"{a.out}/{tag}.tsv")
             stats = os.path.abspath(f"{a.out}/{tag}.stats.txt")
             cmd = (f"env XDG_CONFIG_HOME={cfg} ALSA_CONFIG_PATH={asound} "
@@ -98,6 +122,9 @@ def main():
             # capture can delay a refresh.
             time.sleep(2)
             subprocess.run(["grim", "-o", OUTPUT, f"{a.out}/{tag}.png"])
+            for i in range(1, a.shots):
+                time.sleep(0.013)
+                subprocess.run(["grim", "-o", OUTPUT, f"{a.out}/{tag}-{i}.png"])
             rest = a.seconds - 2
             for _ in range(a.disturb):
                 time.sleep(rest / (a.disturb + 1))

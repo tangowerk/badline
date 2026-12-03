@@ -1337,6 +1337,7 @@ mod tests {
                     frames: Some((f, f, 1.0)),
                     done: Some(t - 0.005),
                     speed: 1.0,
+                    light: crate::timing::bfi::Light::FULL,
                 },
                 t,
             );

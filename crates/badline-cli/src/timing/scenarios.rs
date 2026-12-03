@@ -221,11 +221,27 @@ const CATALOGUE: &[Scenario] = &[
         ..BASE
     },
     Scenario {
-        name: "BFI at 200 Hz",
+        name: "BFI at 200 Hz (rolling scan)",
         refresh: Some(200.0),
         bfi: true,
-        pal: "lock4+bfi3",
+        pal: "lock4+scan2",
         ntsc: "cadence",
+        ..BASE
+    },
+    Scenario {
+        name: "BFI at 240 Hz: NTSC scans, PAL can't lock",
+        refresh: Some(240.0),
+        bfi: true,
+        pal: "cadence",
+        ntsc: "lock4+scan2",
+        ..BASE
+    },
+    Scenario {
+        name: "BFI at 300 Hz",
+        refresh: Some(300.0),
+        bfi: true,
+        pal: "lock6+scan3",
+        ntsc: "lock5+scan2",
         ..BASE
     },
     Scenario {
@@ -266,6 +282,7 @@ fn scenario_catalogue() {
                 mode_switch: s.mode_switch,
                 bfi: s.bfi,
                 force: None,
+                ..Prefs::default()
             };
             let d = decide(&f, &p);
             let got = d.to_string();

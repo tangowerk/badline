@@ -9,9 +9,11 @@
 
 use std::fmt;
 
-/// First line of a log file.
-pub const HEADER: &str = "# badline present log v1: seq acquire flip vsync hw strategy \
-                          older newer weight done speed";
+use super::bfi::{Light, Mode};
+
+/// First line of a log file (v1 logs lack the `light` column; they still parse).
+pub const HEADER: &str = "# badline present log v2: seq acquire flip vsync hw strategy \
+                          older newer weight done speed light";
 
 /// What happened to a presented image.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -42,6 +44,8 @@ pub struct Record {
     pub done: Option<f64>,
     /// Emulation speed factor of the schedule.
     pub speed: f64,
+    /// BFI lighting of this refresh (`Light::FULL` without BFI).
+    pub light: Light,
 }
 
 fn opt<T: std::str::FromStr>(s: &str) -> Option<Option<T>> {
@@ -66,8 +70,12 @@ impl Record {
         };
         let done = self.done.map_or("-".to_string(), |d| format!("{d:.6}"));
         format!(
-            "{}\t{:.6}\t{flip}\t{vs}\t{hw}\t{}\t{a}\t{b}\t{w}\t{done}\t{:.6}",
-            self.seq, self.acquire, self.strategy, self.speed
+            "{}\t{:.6}\t{flip}\t{vs}\t{hw}\t{}\t{a}\t{b}\t{w}\t{done}\t{:.6}\t{}",
+            self.seq,
+            self.acquire,
+            self.strategy,
+            self.speed,
+            self.light.label()
         )
     }
 
@@ -77,7 +85,7 @@ impl Record {
             return None;
         }
         let f: Vec<&str> = line.trim_end().split('\t').collect();
-        if f.len() != 11 {
+        if f.len() != 11 && f.len() != 12 {
             return None;
         }
         let flip = match f[2] {
@@ -101,6 +109,10 @@ impl Record {
             frames,
             done: opt(f[9])?,
             speed: f[10].parse().ok()?,
+            light: match f.get(11) {
+                Some(l) => Light::parse(l)?,
+                None => Light::FULL,
+            },
         })
     }
 
@@ -177,6 +189,11 @@ pub struct Report {
     pub backwards: usize,
     /// Images that blend two frames.
     pub blended: usize,
+    /// BFI: images with lighting, of them fully dark, and refreshes whose phase
+    /// does not follow the previous one (or a frame change off phase 0).
+    pub bfi: usize,
+    pub dark: usize,
+    pub bfi_errors: usize,
     /// First appearance of each frame vs an even grid (whole frames).
     pub onset_rms_ms: f64,
     pub onset_max_ms: f64,
@@ -349,6 +366,21 @@ pub fn analyse(records: &[Record], skip: f64) -> Report {
         )
     });
     let blended = pics.iter().filter(|p| p.1.blended()).count();
+    // BFI: every refresh is the next phase of its frame; a new frame starts at
+    // phase 0.
+    let lit: Vec<&Record> = pics
+        .iter()
+        .map(|p| p.1)
+        .filter(|r| r.light.mode != Mode::Full)
+        .collect();
+    let bfi_errors = lit
+        .windows(2)
+        .filter(|w| {
+            let (a, b) = (&w[0].light, &w[1].light);
+            let new_frame = w[1].shown() != w[0].shown();
+            a.k != b.k || b.phase != (a.phase + 1) % a.k || new_frame != (b.phase == 0)
+        })
+        .count();
     let whole = blended * 20 < pics.len().max(1);
 
     let verdict = if pics.len() < MIN_IMAGES {
@@ -358,6 +390,7 @@ pub fn analyse(records: &[Record], skip: f64) -> Report {
     } else if skipped > 0 || backwards > 0 {
         Verdict::Skips
     } else if missed > 0
+        || bfi_errors > 0
         || (whole && onset_max > ONSET_TOLERANCE * interval)
         || (!whole && motion_rms > MOTION_TOLERANCE)
     {
@@ -382,6 +415,9 @@ pub fn analyse(records: &[Record], skip: f64) -> Report {
         skipped,
         backwards,
         blended,
+        bfi: lit.len(),
+        dark: lit.iter().filter(|r| r.light.dark()).count(),
+        bfi_errors,
         onset_rms_ms: onset_rms * 1e3,
         onset_max_ms: onset_max * 1e3,
         motion_rms,
@@ -447,6 +483,13 @@ impl fmt::Display for Report {
             "blending    {} images blended, motion rms {:.3} frames",
             self.blended, self.motion_rms
         )?;
+        if self.bfi > 0 {
+            writeln!(
+                f,
+                "bfi         {} lit images, {} dark, {} out of phase",
+                self.bfi, self.dark, self.bfi_errors
+            )?;
+        }
         if let Some((m, x)) = self.latency_ms {
             writeln!(
                 f,
@@ -476,6 +519,7 @@ mod tests {
             frames,
             done: frames.map(|(_, b, _)| b as f64 * P + 0.001),
             speed: 1.0,
+            light: Light::FULL,
         }
     }
 
@@ -499,8 +543,31 @@ mod tests {
         r.done = None;
         assert_eq!(Record::parse(&r.line()), Some(r.clone()));
         r.flip = Flip::Unknown;
-        assert_eq!(Record::parse(&r.line()), Some(r));
+        assert_eq!(Record::parse(&r.line()), Some(r.clone()));
         assert_eq!(Record::parse(HEADER), None);
+        // v1 lines (no light column) still parse.
+        let v1 = r.line().rsplit_once('\t').unwrap().0.to_string();
+        assert_eq!(Record::parse(&v1), Some(r.clone()));
+        r.light = Light::new(4, 2, true, 3);
+        assert_eq!(Record::parse(&r.line()), Some(r));
+    }
+
+    #[test]
+    fn bfi_phases_are_checked() {
+        let hz = 2.0 / P;
+        let mut recs = whole(hz, 10.0, "lock2+bfi1", |i| i / 2);
+        for (i, r) in recs.iter_mut().enumerate() {
+            r.light = Light::new(2, 1, false, i as u32 % 2);
+        }
+        let rep = analyse(&recs, 1.0);
+        assert_eq!(rep.verdict, Verdict::Smooth, "{rep}");
+        assert_eq!(rep.bfi_errors, 0);
+        assert!((rep.dark * 2).abs_diff(rep.bfi) <= 1);
+        // A dark refresh shown lit (phase stuck) is an error.
+        recs[600].light = Light::new(2, 1, false, 1 - recs[600].light.phase);
+        let rep = analyse(&recs, 1.0);
+        assert_eq!(rep.verdict, Verdict::Judder);
+        assert_eq!(rep.bfi_errors, 2);
     }
 
     #[test]

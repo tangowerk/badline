@@ -227,6 +227,14 @@ pub struct DisplayConfig {
     pub setup_prompt: bool,
     /// The display setup ran once (no automatic start any more).
     pub setup_seen: bool,
+    /// Black frame insertion on fixed refresh rates with ≥ 2 refreshes per C64
+    /// frame (100 Hz, 150 Hz …; flickers).
+    pub bfi: bool,
+    /// How much of the brightness BFI loses is given back (0 = none … 1 = all;
+    /// very bright colours clip).
+    pub bfi_compensation: f32,
+    /// BFI with ≥ 4 refreshes per frame (200 Hz+) as a rolling scan (experimental).
+    pub rolling_scan: bool,
 }
 
 impl Default for DisplayConfig {
@@ -237,6 +245,9 @@ impl Default for DisplayConfig {
             profiles: Default::default(),
             setup_prompt: true,
             setup_seen: false,
+            bfi: false,
+            bfi_compensation: 1.0,
+            rolling_scan: true,
         }
     }
 }
