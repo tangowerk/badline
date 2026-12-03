@@ -269,6 +269,11 @@ pub struct Learned {
     pub refresh: Option<f64>,
     /// Strategy kinds that failed here.
     pub failed: Vec<Kind>,
+    /// Strategy the user confirmed in the setup screen when it differs from the
+    /// automatic choice (used whenever it is possible here).
+    pub force: Option<Kind>,
+    /// Deadline margin before the VSync (s), tuned in the setup screen.
+    pub margin: Option<f64>,
 }
 
 /// Facts for `decide`: OS/EDID hints, overridden by what was measured before.
@@ -384,6 +389,7 @@ mod tests {
         let l = Learned {
             refresh: Some(120.0),
             failed: vec![Kind::Vrr],
+            ..Learned::default()
         };
         let f = facts(Target::PAL, &d120, true, Some(&l), false);
         assert_eq!(decide(&f, &p).to_string(), "blend");

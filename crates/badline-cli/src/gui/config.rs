@@ -222,6 +222,10 @@ pub struct DisplayConfig {
     pub match_refresh: bool,
     /// Per environment (`<connector> <monitor>|<mode>|window|fullscreen`).
     pub profiles: std::collections::BTreeMap<String, DisplayProfile>,
+    /// Open the display setup on the first start and hint at it on new displays.
+    pub setup_prompt: bool,
+    /// The display setup ran once (no automatic start any more).
+    pub setup_seen: bool,
 }
 
 impl Default for DisplayConfig {
@@ -230,6 +234,8 @@ impl Default for DisplayConfig {
             sync: "auto".into(),
             match_refresh: true,
             profiles: Default::default(),
+            setup_prompt: true,
+            setup_seen: false,
         }
     }
 }
@@ -249,6 +255,11 @@ pub struct DisplayProfile {
     pub failed: Vec<String>,
     /// The strategy last used (informational).
     pub strategy: String,
+    /// Strategy confirmed in the display setup ("lock", "blend", …) when it
+    /// differs from the automatic choice.
+    pub force: Option<String>,
+    /// Deadline margin before the VSync (ms), tuned in the display setup.
+    pub margin_ms: Option<f64>,
 }
 
 impl DisplayProfile {
@@ -260,6 +271,8 @@ impl DisplayProfile {
                 .iter()
                 .filter_map(|k| crate::timing::Kind::by_name(k))
                 .collect(),
+            force: self.force.as_deref().and_then(crate::timing::Kind::by_name),
+            margin: self.margin_ms.map(|m| m / 1e3),
         }
     }
 
@@ -268,6 +281,8 @@ impl DisplayProfile {
             refresh: l.refresh,
             failed: l.failed.iter().map(|k| k.name().to_string()).collect(),
             strategy,
+            force: l.force.map(|k| k.name().to_string()),
+            margin_ms: l.margin.map(|m| (m * 1e4).round() / 10.0),
         }
     }
 }

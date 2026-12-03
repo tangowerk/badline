@@ -25,10 +25,12 @@ pub enum Hot {
     CycleCrop,
     /// Colour palette: Colodore → Pepto.
     CyclePalette,
+    /// Display setup (test program, strategy A/B, latency) on / off.
+    DisplaySetup,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 13] = [
+    pub const ALL: [Hot; 14] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -42,6 +44,7 @@ impl Hot {
         Hot::TapeStop,
         Hot::CycleCrop,
         Hot::CyclePalette,
+        Hot::DisplaySetup,
     ];
 
     /// Config key.
@@ -60,6 +63,7 @@ impl Hot {
             Hot::TapeStop => "tape_stop",
             Hot::CycleCrop => "cycle_crop",
             Hot::CyclePalette => "cycle_palette",
+            Hot::DisplaySetup => "display_setup",
         }
     }
 
@@ -78,6 +82,7 @@ impl Hot {
             Hot::TapeStop => "datasette STOP",
             Hot::CycleCrop => "picture area / border zoom",
             Hot::CyclePalette => "colour palette",
+            Hot::DisplaySetup => "display setup on / off",
         }
     }
 
@@ -97,6 +102,7 @@ impl Hot {
             Hot::TapeStop => (&["Ctrl+F10"], ""),
             Hot::CycleCrop => (&["Alt+F11"], ""),
             Hot::CyclePalette => (&["Alt+F12"], ""),
+            Hot::DisplaySetup => (&["Alt+D"], ""),
         }
     }
 }

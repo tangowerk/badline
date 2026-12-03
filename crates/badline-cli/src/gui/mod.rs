@@ -14,6 +14,7 @@ pub mod hotkeys;
 pub mod keymap;
 pub mod pads;
 pub mod presented;
+pub mod setup;
 pub mod sound;
 pub mod sync;
 pub mod syscheck;
@@ -77,6 +78,8 @@ pub fn run(opts: Options) -> Result<(), String> {
     if opts.integer_scale {
         cfg.video.integer_scale = true;
     }
+    // First start without a file: the display setup opens once the machine runs.
+    let setup_auto = cfg.display.setup_prompt && !cfg.display.setup_seen && opts.file.is_none();
     let shared = Arc::new(Shared::new());
     if let Some(e) = cfg_err {
         shared.notice(e);
@@ -120,6 +123,13 @@ pub fn run(opts: Options) -> Result<(), String> {
         sync_label: String::new(),
         sync_stats: std::env::var_os("BADLINE_GUI_STATS").is_some(),
         present_log: presented::PresentLog::from_env(),
+        setup: None,
+        setup_acked: false,
+        setup_auto,
+        setup_hinted: Vec::new(),
+        setup_script: setup::script_from_env(),
+        setup_since: Instant::now(),
+        started: Instant::now(),
         error: None,
         exit: false,
     };
@@ -196,6 +206,19 @@ struct App {
     sync_stats: bool,
     /// BADLINE_PRESENT_LOG: per-present log for the display self-tests.
     present_log: Option<presented::PresentLog>,
+    /// Display setup running (the user's machine is parked in the emulation).
+    setup: Option<setup::SetupMode>,
+    /// The emulation reported the setup machine running.
+    setup_acked: bool,
+    /// Open the setup automatically once the machine runs (first start).
+    setup_auto: bool,
+    /// Environments the "new display" hint was shown for (this session).
+    setup_hinted: Vec<String>,
+    /// BADLINE_SETUP_KEYS: scripted setup keys (self-tests), relative to
+    /// `setup_since`.
+    setup_script: Vec<(f64, setup::SetupKey)>,
+    setup_since: Instant,
+    started: Instant,
     /// Underrun count at the start of the current steady stretch, and when the
     /// emulation last ran at normal speed without interruption since.
     under_base: u64,
@@ -346,11 +369,113 @@ impl App {
         self.send_keys();
     }
 
+    /// Park the user's machine and start the display setup.
+    fn enter_setup(&mut self) {
+        if self.setup.is_some() || self.tx.is_none() || self.rom_dialog.is_some() {
+            return;
+        }
+        if self.ui.open && !self.ui.prompting() {
+            self.ui.toggle();
+        }
+        self.keyboard.clear();
+        self.send_keys();
+        self.send(Cmd::Setup(emu::SetupCmd::Enter));
+        self.setup_auto = false;
+        self.setup_acked = false;
+        self.setup_since = Instant::now();
+        let now = self.shared.now();
+        let mut s = self.shared.sync.lock().unwrap();
+        self.setup = Some(setup::SetupMode::new(&mut s, now));
+    }
+
+    fn leave_setup(&mut self) {
+        if self.setup.take().is_some() {
+            self.send(Cmd::Setup(emu::SetupCmd::Leave));
+            self.keyboard.clear();
+            self.send_keys();
+            if !self.cfg.display.setup_seen {
+                self.cfg.display.setup_seen = true;
+                self.save_config();
+            }
+        }
+    }
+
+    /// A key or panel button of the display setup.
+    fn setup_key(&mut self, k: setup::SetupKey) {
+        let Some(m) = &mut self.setup else {
+            return;
+        };
+        let now = self.shared.now();
+        let outcome = {
+            let mut s = self.shared.sync.lock().unwrap();
+            m.apply(k, &mut s, now)
+        };
+        match outcome {
+            setup::Outcome::None => {}
+            setup::Outcome::Pokes(p) => self.send(Cmd::Setup(emu::SetupCmd::Poke(p))),
+            setup::Outcome::Fullscreen => self.fullscreen(),
+            setup::Outcome::Leave => self.leave_setup(),
+        }
+    }
+
+    /// Per redraw while the setup runs: measurement, status rows; returns what the
+    /// panel shows.
+    fn update_setup(&mut self) -> Option<setup::Info> {
+        let (in_setup, autostart, fill) = {
+            let s = self.shared.status.lock().unwrap();
+            (s.setup, s.autostart, s.fill)
+        };
+        if self.setup.is_none() {
+            // First start: open the setup once the machine has booted.
+            if self.setup_auto
+                && self.started.elapsed() >= Duration::from_secs(2)
+                && !autostart
+                && self.env.is_some()
+            {
+                self.enter_setup();
+            }
+            return None;
+        }
+        if in_setup {
+            self.setup_acked = true;
+        } else if self.setup_acked {
+            // The emulation left the setup by itself (a file was opened, a reset).
+            self.setup = None;
+            return None;
+        }
+        let t = self.setup_since.elapsed().as_secs_f64();
+        while let Some(&(at, k)) = self.setup_script.first()
+            && at <= t
+        {
+            self.setup_script.remove(0);
+            self.setup_key(k);
+            self.setup.as_ref()?;
+        }
+        let m = self.setup.as_mut()?;
+        let now = self.shared.now();
+        let (pokes, info) = {
+            let mut s = self.shared.sync.lock().unwrap();
+            let p = m.update(&mut s, now);
+            (p, m.info(&s, fill, now))
+        };
+        if let Some(p) = pokes {
+            self.send(Cmd::Setup(emu::SetupCmd::Poke(p)));
+        }
+        Some(info)
+    }
+
     /// Run a hotkey action.
     fn run_hot(&mut self, h: Hot) {
         use badline_core::c64::datasette::Button as Tape;
         match h {
             Hot::Menu => self.toggle_overlay(),
+            Hot::DisplaySetup => {
+                if self.setup.is_some() {
+                    self.setup_key(setup::SetupKey::Cancel);
+                } else {
+                    self.enter_setup();
+                }
+            }
             Hot::Warp => {
                 self.warp = !self.warp;
                 self.send(Cmd::Warp(self.warp));
@@ -548,6 +673,16 @@ impl App {
             }
             return;
         }
+        if self.setup.is_some() && !ui_keys {
+            // All keys belong to the setup; the test machine gets none.
+            if down && let Some(k) = setup::key_action(code, self.mods.shift_key()) {
+                use setup::SetupKey as S;
+                if !ev.repeat || matches!(k, S::Faster | S::Slower | S::MarginUp | S::MarginDown) {
+                    self.setup_key(k);
+                }
+            }
+            return;
+        }
         if ui_keys {
             if down && code == KeyCode::Escape && self.ui.open && !self.ui.prompting() {
                 self.toggle_overlay();
@@ -582,6 +717,7 @@ impl App {
                 }
                 Action::Emu(c) => self.send(c),
                 Action::Fullscreen => self.fullscreen(),
+                Action::DisplaySetup => self.enter_setup(),
                 Action::Screenshot => self.screenshot(),
                 Action::FetchRoms => {
                     if self.rom_fetch.is_none() {
@@ -694,6 +830,26 @@ impl App {
             .profiles
             .get(&d.key(fullscreen))
             .map(config::DisplayProfile::learned);
+        // A display without a profile (or the setup never ran): hint at the setup
+        // once per session, unless it is about to open by itself.
+        let key = d.key(fullscreen);
+        if (learned.is_none() || !self.cfg.display.setup_seen)
+            && self.cfg.display.setup_prompt
+            && !self.setup_auto
+            && self.setup.is_none()
+            && !self.setup_hinted.contains(&key)
+        {
+            self.setup_hinted.push(key);
+            let chord = self
+                .cfg
+                .hotkeys
+                .chords(Hot::DisplaySetup)
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "the Video page".into());
+            self.shared
+                .notice(format!("new display – {chord} runs the display setup"));
+        }
         if self.sync_stats {
             eprintln!(
                 "display {} ({}, {}): {}x{} @ {:?} Hz, VRR setting {:?} active {:?}, EDID range {:?} FreeSync {:?}, profile {}",
@@ -778,6 +934,7 @@ impl App {
             self.env_check = false;
             self.check_environment();
         }
+        let setup_info = self.update_setup();
         let (Some(r), Some(state)) = (&mut self.renderer, &mut self.egui) else {
             return;
         };
@@ -909,10 +1066,13 @@ impl App {
                 .as_ref()
                 .map_or(0.0, |(_, age)| MESSAGE_TIME.as_secs_f32() - age),
             fullscreen: r.window.fullscreen().is_some(),
+            setup: self.setup.is_some(),
         };
         let raw = state.take_egui_input(&r.window);
         let mut actions = Vec::new();
         let mut rom_act = None;
+        let mut setup_clicks = Vec::new();
+        let mut setup_h = 0.0;
         // egui may run the closure more than once per frame (multi-pass layout):
         // collect the actions of every pass.
         let out = self.egui_ctx.run_ui(raw, |ui| {
@@ -923,7 +1083,14 @@ impl App {
                         rom_act = Some(a);
                     }
                 }
-                None => actions.extend(self.ui.show(&ctx, &mut self.cfg, &view)),
+                None => {
+                    actions.extend(self.ui.show(&ctx, &mut self.cfg, &view));
+                    if let (Some(m), Some(i)) = (&self.setup, &setup_info) {
+                        let (clicks, h) = setup::panel(&ctx, m, i);
+                        setup_clicks.extend(clicks);
+                        setup_h = h;
+                    }
+                }
             }
         });
         state.handle_platform_output(&r.window, out.platform_output);
@@ -936,6 +1103,8 @@ impl App {
         {
             self.dirty = true;
         }
+        // The picture sits above the setup panel.
+        r.reserve_bottom = (setup_h * out.pixels_per_point).round() as u32;
         let paint = video::UiPaint {
             prims: self.egui_ctx.tessellate(out.shapes, out.pixels_per_point),
             delta: out.textures_delta,
@@ -1030,6 +1199,9 @@ impl App {
         }
         if let Some(a) = rom_act {
             self.rom_action(event_loop, a);
+        }
+        for k in setup_clicks {
+            self.setup_key(k);
         }
         self.handle_actions(event_loop, actions);
     }

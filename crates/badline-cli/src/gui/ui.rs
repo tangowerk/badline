@@ -16,9 +16,9 @@ use badline_core::c64::datasette::Button as TapeKey;
 
 /// C64 light blue ($6C5EB5) and the lighter accent of the mockup.
 const LBLUE: Color32 = Color32::from_rgb(0x6C, 0x5E, 0xB5);
-const ACCENT: Color32 = Color32::from_rgb(0x8F, 0x84, 0xE8);
-const PANEL: Color32 = Color32::from_rgba_premultiplied(13, 13, 21, 236);
-const MUTED: Color32 = Color32::from_rgb(0x88, 0x88, 0x99);
+pub(super) const ACCENT: Color32 = Color32::from_rgb(0x8F, 0x84, 0xE8);
+pub(super) const PANEL: Color32 = Color32::from_rgba_premultiplied(13, 13, 21, 236);
+pub(super) const MUTED: Color32 = Color32::from_rgb(0x88, 0x88, 0x99);
 const LED_RED: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x30);
 const WARN: Color32 = Color32::from_rgb(0xFF, 0xCF, 0x7A);
 /// Status line height (points).
@@ -114,6 +114,8 @@ pub enum Action {
     /// Download the stock ROMs while running (system check).
     FetchRoms,
     Fullscreen,
+    /// Open the display setup.
+    DisplaySetup,
     SwapPorts,
     /// Settings changed (apply renderer/keyboard options, save later).
     Config,
@@ -150,6 +152,8 @@ pub struct View<'a> {
     /// Seconds until the message expires (fade-out).
     pub message_left: f32,
     pub fullscreen: bool,
+    /// The display setup runs (its panel owns the bottom; no start card).
+    pub setup: bool,
 }
 
 pub struct Ui {
@@ -444,6 +448,10 @@ impl Ui {
         let Some(until) = self.hints_until else {
             return;
         };
+        if v.setup {
+            // The setup owns the bottom of the window.
+            return;
+        }
         if std::time::Instant::now() >= until {
             self.hints_until = None;
             return;
@@ -1345,6 +1353,25 @@ impl Ui {
         {
             self.actions.push(Action::Fullscreen);
         }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("Display setup…")
+                .on_hover_text(
+                    "Test picture, compare the display strategies, tune the latency (Alt+D)",
+                )
+                .clicked()
+            {
+                self.actions.push(Action::DisplaySetup);
+            }
+            ui.label(RichText::new(format!("now: {}", v.sync)).color(MUTED));
+        });
+        changed |= ui
+            .checkbox(
+                &mut cfg.display.setup_prompt,
+                "Offer the display setup on new displays",
+            )
+            .changed();
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui

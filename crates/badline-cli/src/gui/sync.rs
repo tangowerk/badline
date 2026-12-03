@@ -15,7 +15,7 @@
 
 use crate::timing::health::{Health, Presentations, Telemetry, Verdict};
 use crate::timing::host::{self, Display, Learned};
-use crate::timing::pacer::{Pacer, Show, VrrGrid};
+use crate::timing::pacer::{DEFAULT_MARGIN, Pacer, Show, VrrGrid};
 use crate::timing::{Decision, Facts, Kind, Prefs, Strategy, Target, decide};
 
 /// How often the health verdict is checked (s).
@@ -35,6 +35,32 @@ const LEARN_AFTER: f64 = 5.0;
 /// Render + compositor time before a VSync: the render thread stops waiting for a
 /// frame this long before the refresh it is meant for (s).
 pub const RENDER_GUARD: f64 = 0.003;
+/// Frame overshoots kept for the latency tuning (~1 min of PAL frames).
+const OVERSHOOTS: usize = 3000;
+/// Safety on top of the measured overshoot when the margin is tuned (s).
+const TUNE_SAFETY: f64 = 0.0005;
+
+/// How far frames finished after their deadline (lock strategies), in seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overshoot {
+    pub frames: usize,
+    pub p50: f64,
+    pub p99: f64,
+    pub max: f64,
+}
+
+/// Smallest tuned margin (s).
+const TUNE_MIN: f64 = 0.001;
+
+/// Margin for a measured overshoot: frames must be done [`TUNE_SAFETY`] before the
+/// render thread stops waiting ([`RENDER_GUARD`]) – the 99th percentile of how far
+/// the emulation finishes after its deadline (negative: before) is added; at most
+/// one refresh.
+pub fn tuned_margin(o: &Overshoot, max_margin: f64) -> f64 {
+    (RENDER_GUARD + o.p99 + TUNE_SAFETY)
+        .max(TUNE_MIN)
+        .min(max_margin)
+}
 
 /// What the render thread should show after an acquire.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,6 +102,10 @@ pub struct DisplaySync {
     /// health is judged on it instead of the acquire times.
     presented: Presentations,
     feedback: bool,
+    /// Display setup: strategy kind on trial (A/B), not saved.
+    trial: Option<Kind>,
+    /// Lock: finish time minus deadline of recent frames (latency tuning).
+    overshoots: std::collections::VecDeque<f64>,
 }
 
 /// Failures that describe the environment (kept in the profile); others are
@@ -108,6 +138,8 @@ impl DisplaySync {
             retries: Vec::new(),
             presented: Presentations::default(),
             feedback: false,
+            trial: None,
+            overshoots: std::collections::VecDeque::new(),
         }
     }
 
@@ -157,7 +189,103 @@ impl DisplaySync {
         );
         self.display = Some(display);
         self.fullscreen = fullscreen;
+        self.trial = None;
         self.restart(now, "display");
+        if let Some(m) = self.learned.margin {
+            self.pacer.margin = m.min(self.pacer.max_margin);
+        }
+    }
+
+    /// Every strategy possible here, best first (display setup A/B; ignores
+    /// overrides).
+    pub fn candidates(&self) -> Vec<Decision> {
+        let p = Prefs {
+            force: None,
+            ..self.prefs.clone()
+        };
+        crate::timing::candidates(&self.facts, &p)
+    }
+
+    /// What the automatic choice would be (with the global `[display] sync`, without
+    /// the environment's override or a trial).
+    pub fn auto_decision(&self) -> Decision {
+        decide(&self.facts, &self.prefs)
+    }
+
+    /// The strategy kind confirmed for this environment, if it overrides the
+    /// automatic choice.
+    pub fn override_kind(&self) -> Option<Kind> {
+        self.learned.force
+    }
+
+    pub fn trial(&self) -> Option<Kind> {
+        self.trial
+    }
+
+    /// Display setup A/B: run `kind` (None = back to the normal choice) without
+    /// saving anything.
+    pub fn set_trial(&mut self, kind: Option<Kind>, now: f64) {
+        if kind != self.trial {
+            self.trial = kind;
+            self.restart(now, "setup");
+        }
+    }
+
+    /// Display setup: keep the running strategy for this environment (an override
+    /// when it is not the automatic choice) and the current margin.
+    pub fn confirm(&mut self, now: f64) {
+        let kind = self.pacer.decision().strategy.kind();
+        let auto = self.auto_decision().strategy.kind();
+        self.learned.force = (kind != auto).then_some(kind);
+        self.learned.margin = Some(self.pacer.margin);
+        self.learned_dirty = true;
+        self.trial = None;
+        self.restart(now, "setup");
+    }
+
+    /// Display setup: forget the override, the tuned margin and the remembered
+    /// failures of this environment (a strategy that failed once is tried again).
+    pub fn reset_profile(&mut self, now: f64) {
+        self.learned.force = None;
+        self.learned.margin = None;
+        self.learned.failed.clear();
+        self.facts.failed.clear();
+        self.retries.clear();
+        self.learned_dirty = true;
+        self.trial = None;
+        self.restart(now, "setup");
+        self.pacer.margin = DEFAULT_MARGIN.min(self.pacer.max_margin);
+    }
+
+    /// Deadline margin before the VSync (s) and its upper bound.
+    pub fn margin(&self) -> (f64, f64) {
+        (self.pacer.margin, self.pacer.max_margin)
+    }
+
+    /// Set the margin of the running schedule (display setup; saved by
+    /// [`DisplaySync::confirm`]).
+    pub fn set_margin(&mut self, m: f64) {
+        self.pacer.margin = m.clamp(0.0, self.pacer.max_margin);
+    }
+
+    /// Overshoot statistics of the frames finished since the last reset (lock).
+    pub fn overshoot(&self) -> Option<Overshoot> {
+        if self.overshoots.is_empty() {
+            return None;
+        }
+        let mut v: Vec<f64> = self.overshoots.iter().copied().collect();
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        Some(Overshoot {
+            frames: v.len(),
+            p50: at(0.5),
+            p99: at(0.99),
+            max: v[v.len() - 1],
+        })
+    }
+
+    pub fn reset_overshoot(&mut self) {
+        self.overshoots.clear();
     }
 
     /// New user preferences (override, BFI, mode switch).
@@ -172,7 +300,11 @@ impl DisplaySync {
     /// is the first of it).
     fn restart(&mut self, now: f64, why: &str) {
         let old = self.pacer.decision();
-        let d = decide(&self.facts, &self.prefs);
+        let mut prefs = self.prefs.clone();
+        if let Some(k) = self.trial.or(self.learned.force) {
+            prefs.force = Some(k);
+        }
+        let d = decide(&self.facts, &prefs);
         let next = self.last_done.map_or(0, |(n, _)| n + 1);
         let mut pacer = Pacer::new(d, self.target, self.facts.refresh, now, next);
         pacer.margin = self.pacer.margin.min(pacer.max_margin);
@@ -356,6 +488,12 @@ impl DisplaySync {
 
     /// Frame `n` was finished at `t` (emulation thread).
     pub fn completed(&mut self, n: u64, t: f64) {
+        if let Some(due) = self.pacer.lock_due(n) {
+            if self.overshoots.len() == OVERSHOOTS {
+                self.overshoots.pop_front();
+            }
+            self.overshoots.push_back(t - due);
+        }
         self.last_done = Some((n, t));
         self.pacer.completed(n, t);
     }
@@ -532,6 +670,7 @@ mod tests {
         let l = Learned {
             refresh: Some(99.98),
             failed: vec![Kind::Lock],
+            ..Learned::default()
         };
         s.set_environment(display(99.982), false, Some(l), false, 0.0);
         assert_eq!(s.decision().to_string(), "lock2");
@@ -587,5 +726,74 @@ mod tests {
             t2 += step;
         }
         assert_ne!(s.decision().to_string(), "vrr2");
+    }
+
+    #[test]
+    fn setup_trial_confirm_and_reset() {
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        s.set_environment(display(99.982), false, None, false, 0.0);
+        let tags: Vec<String> = s.candidates().iter().map(|d| d.to_string()).collect();
+        assert_eq!(tags, ["lock2", "blend"]);
+        // A/B: blend on trial, nothing saved.
+        s.set_trial(Some(Kind::Blend), 1.0);
+        assert_eq!(s.decision().to_string(), "blend");
+        assert_eq!(s.auto_decision().to_string(), "lock2");
+        assert!(s.take_learned().is_none());
+        // Confirmed: an override for this environment.
+        s.set_margin(0.0052);
+        s.confirm(2.0);
+        assert_eq!(s.decision().to_string(), "blend");
+        assert_eq!(s.trial(), None);
+        let (_, l, _) = s.take_learned().unwrap();
+        assert_eq!(l.force, Some(Kind::Blend));
+        assert_eq!(l.margin, Some(0.0052));
+        // The profile brings both back.
+        s.set_environment(display(99.982), false, Some(l), false, 3.0);
+        assert_eq!(s.decision().to_string(), "blend");
+        assert_eq!(s.margin().0, 0.0052);
+        // Confirming the automatic choice clears the override.
+        s.set_trial(Some(Kind::Lock), 4.0);
+        s.confirm(4.0);
+        let (_, l, _) = s.take_learned().unwrap();
+        assert_eq!(l.force, None);
+        assert_eq!(s.decision().to_string(), "lock2");
+        s.reset_profile(5.0);
+        let (_, l, _) = s.take_learned().unwrap();
+        assert_eq!((l.force, l.margin), (None, None));
+        // A remembered failure is forgotten too.
+        s.mode_switch_failed(6.0);
+        assert_eq!(s.take_learned().unwrap().1.failed, vec![Kind::ModeSwitch]);
+        s.reset_profile(7.0);
+        assert!(s.take_learned().unwrap().1.failed.is_empty());
+        assert!(s.facts().failed.is_empty());
+        assert_eq!(s.margin().0, DEFAULT_MARGIN);
+    }
+
+    #[test]
+    fn lock_records_overshoot_and_tunes_the_margin() {
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        s.set_environment(display(99.982), false, None, false, 0.0);
+        let _ = run(&mut s, 99.982, 10.0, 10.0);
+        let o = s.overshoot().unwrap();
+        // The synthetic run finishes every frame exactly at its deadline.
+        assert!(o.frames > 400, "{o:?}");
+        assert!(o.p99.abs() < 1e-9 && o.max.abs() < 1e-9, "{o:?}");
+        let m = tuned_margin(&o, s.margin().1);
+        assert!((m - (RENDER_GUARD + TUNE_SAFETY)).abs() < 1e-12, "{m}");
+        // Frames that finish early allow a smaller margin, down to the floor.
+        let early = Overshoot { p99: -0.001, ..o };
+        assert!((tuned_margin(&early, 0.01) - 0.0025).abs() < 1e-12);
+        let very_early = Overshoot { p99: -0.01, ..o };
+        assert_eq!(tuned_margin(&very_early, 0.01), TUNE_MIN);
+        let late = Overshoot {
+            frames: 100,
+            p50: 0.0005,
+            p99: 0.002,
+            max: 0.004,
+        };
+        assert!((tuned_margin(&late, 0.010) - 0.0055).abs() < 1e-12);
+        assert_eq!(tuned_margin(&Overshoot { p99: 0.02, ..late }, 0.010), 0.010);
+        s.reset_overshoot();
+        assert!(s.overshoot().is_none());
     }
 }
