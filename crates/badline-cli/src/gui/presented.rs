@@ -239,11 +239,13 @@ mod wayland {
     }
 }
 
-/// Writes the presentation log (`BADLINE_PRESENT_LOG=<file>`, M13 S2c): a record
-/// waits for its feedback (at most [`FEEDBACK_WAIT`]), then goes to the file in
-/// present order.
+/// The presentation log: a record waits for its feedback (at most
+/// [`FEEDBACK_WAIT`]), then goes in present order to the file
+/// (`BADLINE_PRESENT_LOG=<file>`, M13 S2c) and/or into memory while a capture runs
+/// (display setup assistant, M13 S3b).
 pub struct PresentLog {
-    out: std::io::BufWriter<std::fs::File>,
+    out: Option<std::io::BufWriter<std::fs::File>>,
+    capture: Option<Vec<crate::timing::presentlog::Record>>,
     pending: std::collections::VecDeque<crate::timing::presentlog::Record>,
     /// Feedback is expected (else records are written at once as `Unknown`).
     pub feedback: bool,
@@ -253,23 +255,58 @@ pub struct PresentLog {
 const FEEDBACK_WAIT: f64 = 0.5;
 
 impl PresentLog {
-    pub fn from_env() -> Option<PresentLog> {
+    /// A log that writes to `BADLINE_PRESENT_LOG` if set (else only captures).
+    pub fn from_env() -> PresentLog {
         use std::io::Write;
-        let path = std::env::var_os("BADLINE_PRESENT_LOG")?;
-        let file = match std::fs::File::create(&path) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("present log {}: {e}", path.to_string_lossy());
-                return None;
+        let out = std::env::var_os("BADLINE_PRESENT_LOG").and_then(|path| {
+            match std::fs::File::create(&path) {
+                Ok(f) => {
+                    let mut out = std::io::BufWriter::new(f);
+                    let _ = writeln!(out, "{}", crate::timing::presentlog::HEADER);
+                    Some(out)
+                }
+                Err(e) => {
+                    eprintln!("present log {}: {e}", path.to_string_lossy());
+                    None
+                }
             }
-        };
-        let mut out = std::io::BufWriter::new(file);
-        let _ = writeln!(out, "{}", crate::timing::presentlog::HEADER);
-        Some(PresentLog {
+        });
+        PresentLog {
             out,
+            capture: None,
             pending: Default::default(),
             feedback: false,
-        })
+        }
+    }
+
+    /// A log without a file (captures only).
+    pub fn memory() -> PresentLog {
+        PresentLog {
+            out: None,
+            capture: None,
+            pending: Default::default(),
+            feedback: false,
+        }
+    }
+
+    /// Records are wanted (file or capture).
+    pub fn active(&self) -> bool {
+        self.out.is_some() || self.capture.is_some()
+    }
+
+    /// Start collecting records in memory (drops an earlier capture).
+    pub fn start_capture(&mut self) {
+        self.capture = Some(Vec::new());
+    }
+
+    /// Records collected so far (the capture goes on).
+    pub fn captured(&self) -> &[crate::timing::presentlog::Record] {
+        self.capture.as_deref().unwrap_or(&[])
+    }
+
+    /// End the capture and return its records.
+    pub fn take_capture(&mut self) -> Vec<crate::timing::presentlog::Record> {
+        self.capture.take().unwrap_or_default()
     }
 
     /// Attach feedback to its record.
@@ -307,12 +344,19 @@ impl PresentLog {
                 break;
             }
             let r = self.pending.pop_front().unwrap();
-            let _ = writeln!(self.out, "{}", r.line());
+            if let Some(out) = &mut self.out {
+                let _ = writeln!(out, "{}", r.line());
+            }
+            if let Some(c) = &mut self.capture {
+                c.push(r);
+            }
         }
     }
 
     pub fn flush(&mut self) {
         use std::io::Write;
-        let _ = self.out.flush();
+        if let Some(out) = &mut self.out {
+            let _ = out.flush();
+        }
     }
 }
