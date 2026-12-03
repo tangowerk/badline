@@ -282,6 +282,11 @@ impl Ui {
         None
     }
 
+    /// Load a saved state (asks first about changed disks and flash it replaces).
+    pub fn request_load_state(&mut self, st: &Status, which: super::states::Which) {
+        self.guarded(st, &[8, 9], true, Pending::Emu(Cmd::LoadState(which)));
+    }
+
     pub fn request_open(&mut self, st: &Status, path: PathBuf) {
         let Some(path) = self.open_archive(path) else {
             return;
@@ -1213,6 +1218,30 @@ impl Ui {
                 self.emu(Cmd::Pause(!v.paused));
             }
         });
+        ui.add_space(10.0);
+        heading(
+            ui,
+            "States",
+            "Alt+S saves, Alt+L / Alt+1..9 load (newest first)",
+        );
+        ui.horizontal(|ui| {
+            if ui.button(px("Save state", 14.0)).clicked() {
+                self.emu(Cmd::SaveState);
+            }
+            if ui.button(px("Load newest", 14.0)).clicked() {
+                self.request_load_state(v.status, super::states::Which::Nth(1));
+            }
+        });
+        if ui
+            .checkbox(
+                &mut cfg.machine.resume,
+                "Continue where I left off (save on quit, resume at the next start)",
+            )
+            .changed()
+        {
+            self.emu(Cmd::Resume(cfg.machine.resume));
+            self.actions.push(Action::Config);
+        }
         ui.add_space(10.0);
         heading(ui, "SID", "takes effect at the next power cycle");
         let mut model = cfg.machine.sid_model();

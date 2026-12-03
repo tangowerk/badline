@@ -22,6 +22,7 @@ use badline_core::vdrive::{Storage, VDrive};
 
 use super::config::DriveMode;
 use super::sound::Audio;
+use super::states::{self, MediaPaths, Meta, Store, Which};
 use super::sync::DisplaySync;
 use crate::timing::audio::RateControl;
 use crate::timing::wsola::Wsola;
@@ -292,6 +293,12 @@ pub enum Cmd {
     /// Display setup: park the running machine and start the test program, poke
     /// its control bytes/status text, or go back to the parked machine.
     Setup(SetupCmd),
+    /// Save the machine as a new entry of the state list.
+    SaveState,
+    /// Replace the machine with a saved state.
+    LoadState(Which),
+    /// Save on quit / continue at the next start (setting).
+    Resume(bool),
     /// Reset button (RAM kept).
     Reset,
     /// Power cycle (disks stay in the drives).
@@ -332,6 +339,10 @@ pub struct Setup {
     pub keep_pitch: bool,
     /// ROM folder (the MCP tool `machine_reset` loads from it).
     pub roms_dir: PathBuf,
+    /// Saved states (list + resume state).
+    pub states_dir: PathBuf,
+    /// Save the machine on quit; continue from it when started without a file.
+    pub resume: bool,
 }
 
 /// What sits in a drive slot, carried across power cycles.
@@ -381,10 +392,14 @@ pub struct Emu {
     status_t: Instant,
     t64: Option<(PathBuf, Vec<String>)>,
     parked: Option<Box<Parked>>,
+    /// Name of the program started last (state metadata).
+    program: Option<String>,
+    states: Store,
 }
 
 impl Emu {
     pub fn new(setup: Setup, shared: Arc<Shared>) -> Emu {
+        let setup_states_dir = setup.states_dir.clone();
         let latency = latency_samples(super::sound::PREFERRED_RATE);
         let audio = Audio::open(latency);
         let rate = audio.rate;
@@ -428,6 +443,8 @@ impl Emu {
             status_t: Instant::now(),
             t64: None,
             parked: None,
+            program: None,
+            states: Store::new(setup_states_dir),
         };
         emu.power_cycle();
         emu.rebase();
@@ -440,6 +457,121 @@ impl Emu {
         self.leave_setup();
         // Host-folder writes still pending reach the disk.
         self.apply_host_changes();
+        if self.setup.resume {
+            if let Err(e) = self.save_state(true) {
+                eprintln!("resume state: {e}");
+            }
+        } else {
+            // A stale resume state must not come back when the option is switched on.
+            self.states.remove_resume();
+        }
+    }
+
+    /// Continue from the resume state (start without a file). Returns whether it did.
+    fn resume(&mut self) -> bool {
+        if !self.setup.resume || !self.states.has_resume() {
+            return false;
+        }
+        match self.load_state(&Which::Resume) {
+            Ok(program) => {
+                self.shared
+                    .notice(format!("resumed {program} – power cycle for a fresh start"));
+                true
+            }
+            Err(e) => {
+                self.shared.notice(format!("resume failed: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Program name for the state metadata: the program started last, else the
+    /// cartridge, the disk in drive 8 or the tape.
+    fn program_name(&self) -> String {
+        let stem = |p: &Option<PathBuf>| {
+            p.as_ref()
+                .and_then(|p| p.file_stem())
+                .map(|s| s.to_string_lossy().into_owned())
+        };
+        self.program
+            .clone()
+            .or_else(|| self.c64.bus.cart.as_ref().map(|c| c.name.clone()))
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| stem(&self.media[0]))
+            .or_else(|| stem(&self.tape_path))
+            .unwrap_or_else(|| "BASIC".into())
+    }
+
+    /// Save the machine with preview and metadata: a new list entry, or the resume
+    /// state. Saving never changes the running machine.
+    fn save_state(&mut self, resume: bool) -> Result<String, String> {
+        let data = self.c64.save_state();
+        let crop = crate::screenshot::Crop::by_name("visible")?;
+        let preview = crate::screenshot::png(&self.c64.bus.vic.last_frame[..], crop, 1)?;
+        let meta = Meta {
+            program: self.program_name(),
+            saved_ms: states::now_ms(),
+            cycles: self.c64.cpu.cycles,
+            note: String::new(),
+            media: MediaPaths {
+                drive8: abs(&self.media[0]),
+                drive9: abs(&self.media[1]),
+                cart: abs(&self.cart_path),
+                tape: abs(&self.tape_path),
+            },
+            badline: env!("CARGO_PKG_VERSION").into(),
+        };
+        if resume {
+            self.states.save_resume(&data, &preview, &meta)?;
+            return Ok(meta.program);
+        }
+        self.states.save(&data, &preview, &meta)?;
+        Ok(meta.program)
+    }
+
+    /// Replace the machine with a saved state; returns its program name. The state
+    /// brings its own disks, cartridge and tape; their files are only remembered
+    /// for the write-back prompt, never written here.
+    fn load_state(&mut self, which: &Which) -> Result<String, String> {
+        let (_, data, meta) = self.states.load(which)?;
+        let m = C64::from_state(&data).map_err(|e| e.to_string())?;
+        // The old machine's host-folder writes go out before it is replaced.
+        self.apply_host_changes();
+        *self.c64 = m;
+        self.autostart = None;
+        self.shared.message.lock().unwrap().take();
+        for (i, dev) in [8u8, 9].into_iter().enumerate() {
+            self.setup.modes[i] = if self.c64.drive(dev).is_some() {
+                DriveMode::True1541
+            } else if self.c64.vdrive(dev).is_some() {
+                DriveMode::Virtual
+            } else {
+                DriveMode::Off
+            };
+        }
+        let m = &meta.media;
+        self.media = [m.drive8.clone(), m.drive9.clone()];
+        self.cart_path = m.cart.clone().filter(|_| self.c64.bus.cart.is_some());
+        self.tape_path = m.tape.clone().filter(|_| self.c64.bus.tape.inserted());
+        self.t64 = None;
+        self.program = Some(meta.program.clone()).filter(|p| !p.is_empty());
+        self.c64
+            .set_audio_rate(if self.warp { 0 } else { self.audio.rate });
+        self.rate = self.audio.rate;
+        self.c64.bus.input.joy1 = self.joy[0];
+        self.c64.bus.input.joy2 = self.joy[1];
+        self.c64.bus.input.matrix = self.keys.0;
+        self.c64.bus.input.restore = self.keys.1;
+        self.seen_frame = self.c64.bus.vic.frame;
+        self.frame_start = self.c64.cpu.cycles;
+        self.led_mark = [(0, 0); 2];
+        self.listings = [None, None];
+        for dev in [8u8, 9] {
+            self.list(dev);
+        }
+        self.update_warp();
+        self.rebase();
+        Ok(meta.program)
     }
 
     fn run_loop(&mut self, rx: &Receiver<Cmd>) {
@@ -759,7 +891,7 @@ impl Emu {
         // Starting something new or resetting ends a pause.
         if matches!(
             cmd,
-            Cmd::Open(_) | Cmd::OpenT64(..) | Cmd::Reset | Cmd::HardReset
+            Cmd::Open(_) | Cmd::OpenT64(..) | Cmd::LoadState(_) | Cmd::Reset | Cmd::HardReset
         ) && self.shared.paused.load(Ordering::Relaxed)
         {
             self.rebase();
@@ -940,6 +1072,21 @@ impl Emu {
             }
             Cmd::Setup(SetupCmd::Leave) => {
                 self.leave_setup();
+                Ok(())
+            }
+            Cmd::SaveState => self.save_state(false).map(|p| {
+                self.shared.notice(format!("state saved: {p}"));
+            }),
+            Cmd::LoadState(which) => {
+                let n = match &which {
+                    Which::Nth(n) => format!(" #{n}"),
+                    _ => String::new(),
+                };
+                self.load_state(&which)
+                    .map(|p| self.shared.notice(format!("state{n} loaded: {p}")))
+            }
+            Cmd::Resume(on) => {
+                self.setup.resume = on;
                 Ok(())
             }
             Cmd::Reset => {
@@ -1332,6 +1479,7 @@ impl Emu {
     /// READY, load and run the file – see [`Emu::step_autostart`].
     fn open(&mut self, path: &Path) -> Result<(), String> {
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        self.program = path.file_stem().map(|s| s.to_string_lossy().into_owned());
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -1405,6 +1553,7 @@ impl Emu {
             .entries
             .get(n)
             .ok_or(format!("T64 has no entry {}", n + 1))?;
+        self.program = Some(e.display_name().trim().to_string());
         self.t64 = Some((
             path.to_path_buf(),
             t.entries.iter().map(|e| e.display_name()).collect(),
@@ -1582,6 +1731,12 @@ impl Emu {
 }
 
 /// BASIC's editor waits for a key (PC in the KERNAL GETIN loop).
+/// Absolute form of a media path (states are loaded from any working folder).
+fn abs(p: &Option<PathBuf>) -> Option<PathBuf> {
+    p.as_ref()
+        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+}
+
 fn basic_idle(m: &C64) -> bool {
     (0xE5CD..=0xE5D6).contains(&m.cpu.pc)
 }
@@ -1689,12 +1844,19 @@ pub fn spawn(
     file: Option<PathBuf>,
 ) -> (Sender<Cmd>, std::thread::JoinHandle<()>) {
     let (tx, rx) = std::sync::mpsc::channel();
+    let fresh = file.is_none();
     if let Some(f) = file {
         let _ = tx.send(Cmd::Open(f));
     }
     let handle = std::thread::Builder::new()
         .name("emulation".into())
-        .spawn(move || Emu::new(setup, shared).run(rx))
+        .spawn(move || {
+            let mut emu = Emu::new(setup, shared);
+            if fresh {
+                emu.resume();
+            }
+            emu.run(rx)
+        })
         .expect("spawn emulation thread");
     (tx, handle)
 }
