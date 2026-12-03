@@ -250,11 +250,7 @@ fn assistant_json(a: &Assistant, logs: &mut Vec<(String, Vec<u8>)>) -> Value {
 
 fn summary(j: &Value, m: &SetupMode) -> String {
     let mut s = String::new();
-    let f = |v: &Value| match v {
-        Value::Null => "–".to_string(),
-        Value::String(x) => x.clone(),
-        other => other.to_string(),
-    };
+    let f = short;
     let _ = writeln!(s, "badline display test report");
     let _ = writeln!(s, "badline {}  ·  {}", f(&j["badline"]), f(&j["date_utc"]));
     let _ = writeln!(s, "OS   {}", f(&j["os"]));
@@ -335,6 +331,30 @@ fn summary(j: &Value, m: &SetupMode) -> String {
     s
 }
 
+/// A JSON value for the summary: strings bare, null as "–", fractions rounded to
+/// 3 decimals (the JSON keeps full precision).
+fn short(v: &Value) -> String {
+    match v {
+        Value::Null => "–".to_string(),
+        Value::String(x) => x.clone(),
+        Value::Number(n) if !n.is_i64() && !n.is_u64() => {
+            let x = n.as_f64().unwrap_or(0.0);
+            let t = format!("{x:.3}");
+            let t = t.trim_end_matches('0').trim_end_matches('.');
+            if t == "-0" { "0".into() } else { t.into() }
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(short).collect::<Vec<_>>().join(", ")),
+        Value::Object(o) => format!(
+            "{{{}}}",
+            o.iter()
+                .map(|(k, v)| format!("{k} {}", short(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        other => other.to_string(),
+    }
+}
+
 /// Write the ZIP into `dir` (created if needed); returns its path.
 pub fn write(
     dir: &Path,
@@ -413,6 +433,12 @@ mod tests {
         assert_eq!(&a[12..16], &[0, 0, 0, 0]);
         assert!(a[77..90].iter().all(|&b| b == 0));
         assert_eq!(&a[95..99], b"NAME");
+    }
+
+    #[test]
+    fn summary_numbers_are_short() {
+        let v: Value = serde_json::json!({"hz": 99.98156068717608, "n": 597, "r": [55.0, 120.0], "z": -0.0001});
+        assert_eq!(short(&v), "{hz 99.982, n 597, r [55, 120], z 0}");
     }
 
     #[test]
