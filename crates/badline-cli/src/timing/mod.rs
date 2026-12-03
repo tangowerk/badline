@@ -15,6 +15,7 @@ pub mod edid;
 pub mod health;
 pub mod host;
 pub mod pacer;
+pub mod presentlog;
 #[cfg(test)]
 mod scenarios;
 

@@ -119,6 +119,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         mode_guard: None,
         sync_label: String::new(),
         sync_stats: std::env::var_os("BADLINE_GUI_STATS").is_some(),
+        present_log: presented::PresentLog::from_env(),
         error: None,
         exit: false,
     };
@@ -193,6 +194,8 @@ struct App {
     sync_label: String,
     /// BADLINE_GUI_STATS: print display telemetry.
     sync_stats: bool,
+    /// BADLINE_PRESENT_LOG: per-present log for the display self-tests.
+    present_log: Option<presented::PresentLog>,
     /// Underrun count at the start of the current steady stretch, and when the
     /// emulation last ran at normal speed without interruption since.
     under_base: u64,
@@ -786,6 +789,11 @@ impl App {
         };
         let t_acquire = self.shared.now();
         let feedback = r.feedback.as_mut().map(|f| f.poll()).unwrap_or_default();
+        if let Some(l) = &mut self.present_log {
+            for f in &feedback {
+                l.feedback(f);
+            }
+        }
         let status = self.shared.status.lock().unwrap().clone();
         let message = self
             .shared
@@ -810,6 +818,15 @@ impl App {
         let steady = self.steady_since.elapsed() > Duration::from_secs(3);
         let running = !warp && !paused && !status.autostart;
         let mut learned = None;
+        let mut log_label = if warp {
+            "warp"
+        } else if paused {
+            "paused"
+        } else {
+            "newest"
+        }
+        .to_string();
+        let mut log_speed = 1.0;
         let plan = if running {
             let mut s = self.shared.sync.lock().unwrap();
             if !self.was_running {
@@ -824,12 +841,16 @@ impl App {
                         hw_clock,
                         ..
                     } => s.on_presented(Some(t), refresh, (vsync, hw_clock), t_acquire),
-                    presented::Feedback::Discarded => {
+                    presented::Feedback::Discarded { .. } => {
                         s.on_presented(None, None, (false, false), t_acquire)
                     }
                 }
             }
             let plan = s.on_acquire(t_acquire);
+            if self.present_log.is_some() {
+                log_label = s.decision().to_string();
+                log_speed = s.speed();
+            }
             for n in s.take_notices() {
                 self.shared.notice(n);
             }
@@ -920,6 +941,20 @@ impl App {
         if let Some(r) = &mut self.renderer {
             r.render(tex, shown.as_ref().map(|(a, b, w)| (&**a, &**b, *w)), paint);
             self.presents += 1;
+            if let Some(l) = &mut self.present_log {
+                l.push(
+                    crate::timing::presentlog::Record {
+                        seq: r.presents,
+                        acquire: t_acquire,
+                        flip: crate::timing::presentlog::Flip::Unknown,
+                        strategy: log_label,
+                        frames: shown.as_ref().map(|(a, b, w)| (a.n, b.n, *w)),
+                        done: shown.as_ref().map(|(_, b, _)| b.at.as_secs_f64()),
+                        speed: log_speed,
+                    },
+                    self.shared.now(),
+                );
+            }
         }
         if let Some((key, l, d)) = learned {
             self.cfg
@@ -951,6 +986,9 @@ impl App {
             }
             r.window.set_title(&title);
             (self.presents, self.stat_t) = (0, Instant::now());
+            if let Some(l) = &mut self.present_log {
+                l.flush();
+            }
             let tel = self.shared.sync.lock().unwrap().telemetry(status.fill);
             self.sync_label = match tel.display_hz {
                 Some(hz) => format!("{} {hz:.2} Hz", tel.strategy),
@@ -1021,6 +1059,9 @@ impl ApplicationHandler for App {
                     presented::PresentFeedback::new(&window, move || epoch.elapsed().as_secs_f64());
                 if self.sync_stats {
                     eprintln!("presentation feedback: {}", r.feedback.is_some());
+                }
+                if let Some(l) = &mut self.present_log {
+                    l.feedback = r.feedback.is_some();
                 }
                 self.egui = Some(egui_winit::State::new(
                     self.egui_ctx.clone(),

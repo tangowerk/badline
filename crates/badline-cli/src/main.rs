@@ -316,6 +316,14 @@ enum Cmd {
         #[arg(long)]
         roms: Option<PathBuf>,
     },
+    /// Analyse a GUI presentation log (written with BADLINE_PRESENT_LOG=<file>):
+    /// repeats, skipped frames, judder, blending.
+    PresentLog {
+        file: PathBuf,
+        /// Leave out the first seconds (start-up, warm-up).
+        #[arg(long, default_value_t = 3.0)]
+        skip: f64,
+    },
     /// Serve the MCP endpoint (streamable HTTP).
     Mcp {
         #[arg(long, default_value = "127.0.0.1:6464")]
@@ -496,6 +504,13 @@ fn main() -> ExitCode {
                 bench(file.as_deref(), load, pc, cycles)
             }
         }
+        Cmd::PresentLog { file, skip } => std::fs::read_to_string(&file)
+            .map_err(|e| format!("{}: {e}", file.display()))
+            .map(|text| {
+                use badline_cli::timing::presentlog::{Record, analyse};
+                let recs: Vec<Record> = text.lines().filter_map(Record::parse).collect();
+                print!("{}", analyse(&recs, skip));
+            }),
         Cmd::Fastloaders {
             filter,
             root,

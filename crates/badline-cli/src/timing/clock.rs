@@ -7,9 +7,15 @@ use std::collections::VecDeque;
 
 /// Observations in the fit (~2.4 s at 100 Hz).
 const WINDOW: usize = 240;
-/// An observation further than this many periods off the prediction restarts the
-/// model (refresh rate change, long stall with a mode switch …).
+/// An observation further than this many periods off the prediction is off the
+/// grid: an outlier (a late render, a compositor hiccup – left out of the fit) or,
+/// once [`RESTART_AFTER`] of them came in a row, a new refresh rate.
 const RESTART_PERIODS: f64 = 0.4;
+/// Off-grid observations (without two good ones in a row between them) that
+/// restart the model. One late acquire followed by an early one used to restart it
+/// with the early interval as the period – a sub-harmonic (3.8 ms for a 10 ms
+/// display) that every later observation confirmed (M13 S2c).
+const RESTART_AFTER: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct VsyncClock {
@@ -21,6 +27,9 @@ pub struct VsyncClock {
     samples: VecDeque<(i64, f64)>,
     /// Observations that restarted the model.
     restarts: u32,
+    /// Observations since the first off-grid one (time, off-grid), until two good
+    /// ones in a row clear them.
+    pending: Vec<(f64, bool)>,
 }
 
 impl VsyncClock {
@@ -32,6 +41,7 @@ impl VsyncClock {
             i0: 0.0,
             samples: VecDeque::with_capacity(WINDOW + 1),
             restarts: 0,
+            pending: Vec::new(),
         }
     }
 
@@ -54,27 +64,55 @@ impl VsyncClock {
 
     /// Record a VSync at time `t` (s); returns its refresh index.
     pub fn observe(&mut self, t: f64) -> i64 {
-        let idx = match self.samples.back() {
-            None => 0,
-            Some(&(last_i, last_t)) => {
-                let n = ((t - last_t) / self.period).round().max(1.0);
-                let idx = last_i + n as i64;
-                // Far off the grid: the display changed, start over (keep counting).
-                let off = (t - self.predict(idx)) / self.period;
-                if self.samples.len() >= 4 && off.abs() > RESTART_PERIODS {
-                    self.restarts += 1;
-                    self.period = (t - last_t) / n;
-                    self.samples.clear();
-                }
-                idx
-            }
+        let Some(&(last_i, last_t)) = self.samples.back() else {
+            self.push(0, t);
+            return 0;
         };
+        let n = ((t - last_t) / self.period).round().max(1.0);
+        let idx = last_i + n as i64;
+        let off = (t - self.predict(idx)) / self.period;
+        let outlier = self.samples.len() >= 4 && off.abs() > RESTART_PERIODS;
+        if !outlier {
+            let good_before = self.pending.last().is_some_and(|p| !p.1);
+            if good_before {
+                self.pending.clear();
+            } else if !self.pending.is_empty() {
+                self.pending.push((t, false));
+            }
+            self.push(idx, t);
+            return idx;
+        }
+        if self.pending.is_empty() {
+            self.pending.push((last_t, false));
+        }
+        self.pending.push((t, true));
+        if self.pending.iter().filter(|p| p.1).count() < RESTART_AFTER {
+            // An outlier: not part of the fit.
+            return idx;
+        }
+        // The display changed: start over from the median interval since the
+        // last good observation (keep counting).
+        self.restarts += 1;
+        let mut iv: Vec<f64> = self.pending.windows(2).map(|w| w[1].0 - w[0].0).collect();
+        iv.sort_by(f64::total_cmp);
+        self.period = iv[iv.len() / 2];
+        let pending = std::mem::take(&mut self.pending);
+        self.samples.clear();
+        let (mut i, mut prev) = (last_i, last_t);
+        for &(pt, _) in &pending[1..] {
+            i += ((pt - prev) / self.period).round().max(1.0) as i64;
+            prev = pt;
+            self.push(i, pt);
+        }
+        i
+    }
+
+    fn push(&mut self, idx: i64, t: f64) {
         self.samples.push_back((idx, t));
         if self.samples.len() > WINDOW {
             self.samples.pop_front();
         }
         self.fit();
-        idx
     }
 
     /// Least-squares line through the window (keeps the old period until there are
@@ -160,6 +198,27 @@ pub(crate) mod tests {
             assert_eq!(want, got);
         }
         assert_eq!(c.restarts(), 0);
+    }
+
+    #[test]
+    fn late_then_early_observation_is_no_rate_change() {
+        // A render stall delays one acquire by 6 ms, the next comes early (the
+        // swapchain image was already free): the clock keeps its period and grid.
+        let real = 0.010;
+        let mut c = VsyncClock::new(real);
+        for i in 0..300 {
+            let t = match i {
+                200 => 200.6 * real,
+                _ => i as f64 * real,
+            };
+            let idx = c.observe(t);
+            if i != 200 {
+                assert_eq!(idx, i);
+            }
+        }
+        assert_eq!(c.restarts(), 0);
+        assert!((c.hz() - 100.0).abs() < 0.01, "{}", c.hz());
+        assert!(c.settled());
     }
 
     #[test]

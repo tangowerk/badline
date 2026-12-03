@@ -63,6 +63,9 @@ pub struct Renderer {
     pub software: bool,
     /// Presentation feedback (Wayland), set by the app after creation.
     pub feedback: Option<super::presented::PresentFeedback>,
+    /// Number of the last presented image (counts every present; feedback and the
+    /// presentation log refer to it).
+    pub presents: u64,
 }
 
 impl Renderer {
@@ -179,6 +182,7 @@ impl Renderer {
             adapter: format!("{} ({:?})", info.name, info.backend),
             software: info.device_type == wgpu::DeviceType::Cpu,
             feedback: None,
+            presents: 0,
             window,
             egui,
             surface,
@@ -337,8 +341,9 @@ impl Renderer {
             self.egui.free_texture(id);
         }
         self.window.pre_present_notify();
+        self.presents += 1;
         if let Some(f) = &mut self.feedback {
-            f.before_present();
+            f.before_present(self.presents);
         }
         self.queue.present(tex);
     }
