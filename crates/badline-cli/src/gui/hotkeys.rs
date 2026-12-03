@@ -31,10 +31,14 @@ pub enum Hot {
     Bfi,
     /// Display telemetry box on / off.
     Telemetry,
+    /// Save the machine as a new entry of the state list.
+    SaveState,
+    /// Load the n-th newest state (1 = newest).
+    LoadState(u8),
 }
 
 impl Hot {
-    pub const ALL: [Hot; 16] = [
+    pub const ALL: [Hot; 26] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -51,6 +55,16 @@ impl Hot {
         Hot::DisplaySetup,
         Hot::Bfi,
         Hot::Telemetry,
+        Hot::SaveState,
+        Hot::LoadState(1),
+        Hot::LoadState(2),
+        Hot::LoadState(3),
+        Hot::LoadState(4),
+        Hot::LoadState(5),
+        Hot::LoadState(6),
+        Hot::LoadState(7),
+        Hot::LoadState(8),
+        Hot::LoadState(9),
     ];
 
     /// Config key.
@@ -72,6 +86,21 @@ impl Hot {
             Hot::DisplaySetup => "display_setup",
             Hot::Bfi => "bfi",
             Hot::Telemetry => "telemetry",
+            Hot::SaveState => "save_state",
+            Hot::LoadState(n) => {
+                const IDS: [&str; 9] = [
+                    "load_state",
+                    "load_state_2",
+                    "load_state_3",
+                    "load_state_4",
+                    "load_state_5",
+                    "load_state_6",
+                    "load_state_7",
+                    "load_state_8",
+                    "load_state_9",
+                ];
+                IDS[(n.clamp(1, 9) - 1) as usize]
+            }
         }
     }
 
@@ -93,6 +122,21 @@ impl Hot {
             Hot::DisplaySetup => "display setup on / off",
             Hot::Bfi => "black frame insertion on / off",
             Hot::Telemetry => "display telemetry on / off",
+            Hot::SaveState => "save state (new entry)",
+            Hot::LoadState(n) => {
+                const LABELS: [&str; 9] = [
+                    "load newest state",
+                    "load 2nd newest state",
+                    "load 3rd newest state",
+                    "load 4th newest state",
+                    "load 5th newest state",
+                    "load 6th newest state",
+                    "load 7th newest state",
+                    "load 8th newest state",
+                    "load 9th newest state",
+                ];
+                LABELS[(n.clamp(1, 9) - 1) as usize]
+            }
         }
     }
 
@@ -115,6 +159,21 @@ impl Hot {
             Hot::DisplaySetup => (&["Alt+D"], ""),
             Hot::Bfi => (&["Alt+B"], ""),
             Hot::Telemetry => (&["Alt+T"], ""),
+            Hot::SaveState => (&["Alt+S"], ""),
+            Hot::LoadState(n) => {
+                const KEYS: [&[&str]; 9] = [
+                    &["Alt+L", "Alt+1"],
+                    &["Alt+2"],
+                    &["Alt+3"],
+                    &["Alt+4"],
+                    &["Alt+5"],
+                    &["Alt+6"],
+                    &["Alt+7"],
+                    &["Alt+8"],
+                    &["Alt+9"],
+                ];
+                (KEYS[(n.clamp(1, 9) - 1) as usize], "")
+            }
         }
     }
 }

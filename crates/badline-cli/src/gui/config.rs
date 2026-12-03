@@ -190,11 +190,16 @@ impl InputConfig {
 pub struct MachineConfig {
     /// SID chip: "6581" or "8580" (applied at the next power cycle).
     pub sid: String,
+    /// Save the machine on quit and continue there at the next start without a file.
+    pub resume: bool,
 }
 
 impl Default for MachineConfig {
     fn default() -> Self {
-        MachineConfig { sid: "6581".into() }
+        MachineConfig {
+            sid: "6581".into(),
+            resume: true,
+        }
     }
 }
 
@@ -426,6 +431,22 @@ pub fn config_dir() -> PathBuf {
         env("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"))
     };
     base.join("badline")
+}
+
+/// Platform data directory for badline (saved states): `$XDG_DATA_HOME/badline`
+/// (`~/.local/share/badline`) on Linux, the config folder elsewhere.
+pub fn data_dir() -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        return config_dir();
+    }
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    env("XDG_DATA_HOME")
+        .unwrap_or_else(|| env("HOME").unwrap_or_default().join(".local/share"))
+        .join("badline")
 }
 
 #[cfg(test)]

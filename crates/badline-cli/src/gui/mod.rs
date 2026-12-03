@@ -17,6 +17,7 @@ pub mod presented;
 pub mod report;
 pub mod setup;
 pub mod sound;
+pub mod states;
 pub mod sync;
 pub mod syscheck;
 pub mod system;
@@ -312,6 +313,8 @@ impl App {
                     digiboost: self.cfg.audio.digiboost,
                     keep_pitch: self.cfg.audio.keep_pitch,
                     roms_dir: dir.clone(),
+                    states_dir: states::Store::default_dir(),
+                    resume: self.cfg.machine.resume,
                     ports: [0, 1].map(|p| self.cfg.input.port_device(p)),
                 };
                 // An archive on the command line: its only medium starts, else the
@@ -881,6 +884,12 @@ impl App {
                 self.apply_config();
                 self.save_config();
                 self.shared.notice(format!("picture: {next}"));
+            }
+            Hot::SaveState => self.send(Cmd::SaveState),
+            Hot::LoadState(n) => {
+                let st = self.status();
+                self.ui
+                    .request_load_state(&st, states::Which::Nth(n as usize));
             }
             Hot::Telemetry => {
                 self.cfg.video.telemetry = !self.cfg.video.telemetry;

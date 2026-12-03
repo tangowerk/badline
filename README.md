@@ -81,6 +81,14 @@ instead. Alt+T shows the display telemetry (strategy, rates, jitter, speed, audi
 | Shift+Insert | type the clipboard text (letter case follows the C64's character set) |
 | Alt+F11 / Alt+F12 | picture area (zoom the border away) / colour palette (Colodore, Pepto) |
 | Alt+D / Alt+B / Alt+T | display setup / black frame insertion / display telemetry |
+| Alt+S / Alt+L | save a state (a new entry each time) / load the newest |
+| Alt+1 … Alt+9 | load the newest … ninth newest state |
+
+Saved states keep the whole machine with its disks, cartridge and tape; loading one
+never writes to your image files by itself (changed disks go through the usual
+save prompt). On quit badline saves the machine and continues there at the next
+start without a file – a power cycle starts fresh; switch it off on the Machine page.
+States live in `~/.local/share/badline/states` (Windows/macOS: next to the config).
 
 All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
 (the guide button opens the menu by default).
