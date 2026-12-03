@@ -61,7 +61,7 @@ no crackling.
 | Ctrl+F12 / Ctrl+Shift+F12 | reset / power cycle |
 | Ctrl+F11 | screenshot (PNG into `Pictures/badline`, folder set on the Video page) |
 | Pause / Alt+P | pause / resume (a paused emulator uses next to no CPU) |
-| Ctrl+V | type the clipboard text (letter case follows the C64's character set) |
+| Shift+Insert | type the clipboard text (letter case follows the C64's character set) |
 | Alt+F11 / Alt+F12 | picture area (zoom the border away) / colour palette (Colodore, Pepto) |
 
 All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
@@ -213,6 +213,32 @@ badline is developed with AI coding assistance under human direction: the code i
 written with an AI coding agent, while design decisions, measurements on real
 hardware and the acceptance of every change stay with the maintainer. The
 clean-room rules above apply to the agent just the same.
+
+What keeps this honest is a strict test regime – a change counts as done only
+when the evidence says so:
+
+- **Reference suites on every change**: all 2.56 million SingleStepTests CPU
+  cases with per-cycle bus traces, Dormann, the complete Lorenz suite and the
+  VICE testprogs (results compared against real-hardware tables where the tests
+  embed them).
+- **Black-box oracles**: the same program on badline and on another emulator,
+  stopped at the same instruction, comparing registers, RAM, chip state and frames
+  pixel by pixel; sweeps of small probe programs pin down timing rules one cycle
+  at a time.
+- **Measurements on real chips**: SID waveforms, noise, envelopes, filter curves
+  and output levels are fitted to recordings of real 6581 and 8580 chips –
+  oscillator read-back sweeps, noise sweeps fitted per filter setting, lock-in
+  measurements of DC and DAC levels.
+- **Differential tests**: the true-drive 1541 serves as the oracle for the
+  virtual drive; every fast path (lazy chip clocking, drive fast-forward,
+  run-ahead disk mechanics, batched rendering) is checked against plain per-cycle
+  ticking, and those checks are themselves verified by deliberately breaking the
+  code.
+- **Bit-identity hashes**: performance work must leave audio, frames and RAM of a
+  long benchmark run bit for bit unchanged.
+- **Smoke tests with real software**: fast-loader demos, tape turbo loaders,
+  cartridges and copy-protected disk originals run headless against reference
+  frames.
 
 ## License
 
