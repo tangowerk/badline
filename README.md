@@ -88,6 +88,8 @@ Saved states keep the whole machine with its disks, cartridge and tape; loading 
 never writes to your image files by itself (changed disks go through the usual
 save prompt). On quit badline saves the machine and continues there at the next
 start without a file – a power cycle starts fresh; switch it off on the Machine page.
+The States page (F12) shows all saved states as pictures with program, date, play
+time and a note; click one to load it, tick several to delete or export them.
 States live in `~/.local/share/badline/states` (Windows/macOS: next to the config).
 
 All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
