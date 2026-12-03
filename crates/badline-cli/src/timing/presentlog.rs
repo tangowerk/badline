@@ -225,6 +225,30 @@ fn median(v: &mut [f64]) -> f64 {
     v[v.len() / 2]
 }
 
+/// The longest run of consecutive records with `strategy`.
+pub fn longest_stretch<'a>(records: &'a [Record], strategy: &str) -> &'a [Record] {
+    let mut best = &records[..0];
+    let mut start = None;
+    for (i, r) in records.iter().enumerate() {
+        match (r.strategy == strategy, start) {
+            (true, None) => start = Some(i),
+            (false, Some(s)) => {
+                if i - s > best.len() {
+                    best = &records[s..i];
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start
+        && records.len() - s > best.len()
+    {
+        best = &records[s..];
+    }
+    best
+}
+
 /// Fewer shown images than this give [`Verdict::TooShort`].
 const MIN_IMAGES: usize = 100;
 /// Whole-frame onsets may scatter this share of a refresh interval.
