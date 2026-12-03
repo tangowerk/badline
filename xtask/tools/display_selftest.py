@@ -8,7 +8,7 @@ a null sink.
 
 usage: display_selftest.py <badline binary> <prg> [--rates 50,60,99.982,…]
                            [--seconds S] [--size WxH] [--out DIR] [--keep]
-                           [--bfi] [--no-scan] [--shots N]
+                           [--bfi] [--no-scan] [--shots N] [--real-audio]
 """
 import argparse, json, os, shutil, subprocess, sys, time
 
@@ -58,11 +58,15 @@ def stop(binary, before):
 
 
 def set_display(path, values):
-    """Set keys of the [display] table in a config file (created if missing)."""
+    set_table(path, "display", values)
+
+
+def set_table(path, table, values):
+    """Set keys of a top-level table in a config file (created if missing)."""
     lines = open(path).read().splitlines() if os.path.exists(path) else []
-    start = next((i for i, l in enumerate(lines) if l.strip() == "[display]"), None)
+    start = next((i for i, l in enumerate(lines) if l.strip() == f"[{table}]"), None)
     if start is None:
-        lines += ["", "[display]"]
+        lines += ["", f"[{table}]"]
         start = len(lines) - 1
     end = next((i for i in range(start + 1, len(lines)) if lines[i].startswith("[")),
                len(lines))
@@ -88,6 +92,8 @@ def main():
     ap.add_argument("--no-scan", action="store_true", help="BFI without rolling scan")
     ap.add_argument("--shots", type=int, default=1,
                     help="screenshots in the warm-up (BFI: lit/dark refreshes, scan bands)")
+    ap.add_argument("--real-audio", action="store_true",
+                    help="real audio device at volume 0 (underrun check) instead of the null sink")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     binary = os.path.abspath(a.binary)
@@ -108,12 +114,15 @@ def main():
             os.makedirs(f"{cfg}/badline")
             if os.path.exists(base_cfg):
                 shutil.copy(base_cfg, f"{cfg}/badline/config.toml")
+            if a.real_audio:
+                set_table(f"{cfg}/badline/config.toml", "audio", {"volume": "0"})
             if a.bfi:
                 set_display(f"{cfg}/badline/config.toml",
                             {"bfi": "true", "rolling_scan": str(not a.no_scan).lower()})
             log = os.path.abspath(f"{a.out}/{tag}.tsv")
             stats = os.path.abspath(f"{a.out}/{tag}.stats.txt")
-            cmd = (f"env XDG_CONFIG_HOME={cfg} ALSA_CONFIG_PATH={asound} "
+            alsa = "" if a.real_audio else f"ALSA_CONFIG_PATH={asound} "
+            cmd = (f"env XDG_CONFIG_HOME={cfg} {alsa}"
                    f"BADLINE_GUI_STATS=1 BADLINE_PRESENT_LOG={log} {binary} {prg} "
                    f"> {stats} 2>&1")
             before = pids(binary)
