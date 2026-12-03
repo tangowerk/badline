@@ -1154,6 +1154,18 @@ impl ApplicationHandler for App {
             r.window.request_redraw();
         }
     }
+
+    /// `run_app` drops the event loop (winit's Wayland connection) before it
+    /// returns: everything holding window-system objects must go here, while the
+    /// display is still connected (presentation feedback proxies segfaulted in
+    /// `wl_proxy_destroy` when dropped after `run_app`).
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(r) = &mut self.renderer {
+            r.feedback = None;
+        }
+        self.egui = None;
+        self.renderer = None;
+    }
 }
 
 /// RGB values of the configured palette (Colodore if the name is unknown).
