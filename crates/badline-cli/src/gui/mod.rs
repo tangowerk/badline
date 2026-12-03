@@ -12,6 +12,7 @@ pub mod keymap;
 pub mod pacing;
 pub mod pads;
 pub mod sound;
+pub mod syscheck;
 pub mod ui;
 pub mod video;
 
@@ -98,6 +99,9 @@ pub fn run(opts: Options) -> Result<(), String> {
         joy: [0; 2],
         warp: false,
         presents: 0,
+        refresh_hz: None,
+        under_base: 0,
+        steady_since: Instant::now(),
         fps: 0.0,
         stat_t: Instant::now(),
         error: None,
@@ -158,6 +162,12 @@ struct App {
     presents: u32,
     fps: f32,
     stat_t: Instant,
+    /// Display refresh rate (updated with the fps counter).
+    refresh_hz: Option<f32>,
+    /// Underrun count at the start of the current steady stretch, and when the
+    /// emulation last ran at normal speed without interruption since.
+    under_base: u64,
+    steady_since: Instant,
     error: Option<String>,
     exit: bool,
 }
@@ -436,6 +446,17 @@ impl App {
                 Action::Emu(c) => self.send(c),
                 Action::Fullscreen => self.fullscreen(),
                 Action::Screenshot => self.screenshot(),
+                Action::FetchRoms => {
+                    if self.rom_fetch.is_none() {
+                        let dir = self.rom_dir();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(roms::fetch(&dir));
+                        });
+                        self.rom_fetch = Some(rx);
+                        self.shared.notice("downloading ROMs…".into());
+                    }
+                }
                 Action::SwapPorts => {
                     self.hotkey(KeyCode::F9);
                 }
@@ -489,11 +510,24 @@ impl App {
         };
         self.rom_fetch = None;
         match r {
+            // Running already (system check): hand the DOS ROM to the emulation.
+            Ok(_) if self.tx.is_some() => {
+                match roms::load_dos(&self.rom_dir(), roms::DriveModel::Ii) {
+                    Ok(dos) => {
+                        self.send(Cmd::SetDos(dos));
+                        self.shared
+                            .notice("1541 DOS ROM loaded – drives can be set to 1541".into());
+                    }
+                    Err(e) => self.shared.notice(format!("ROMs: {e}")),
+                }
+            }
             Ok(_) => self.start_or_ask_roms(),
             Err(e) => {
                 if let Some(d) = &mut self.rom_dialog {
                     d.busy = false;
                     d.error = format!("download failed: {e}");
+                } else {
+                    self.shared.notice(format!("ROM download failed: {e}"));
                 }
             }
         }
@@ -522,7 +556,41 @@ impl App {
         let warp = self.shared.warp.load(Ordering::Relaxed);
         let paused = self.shared.paused.load(Ordering::Relaxed);
         let speed = self.shared.speed.load(Ordering::Relaxed) as f32 / 10.0;
+        // Underruns and speed only count while running steadily at normal speed.
+        if warp || paused || status.autostart {
+            self.steady_since = Instant::now();
+            self.under_base = status.underruns;
+        } else if self.steady_since.elapsed() > Duration::from_secs(30) {
+            // Forget old dropouts.
+            self.steady_since = Instant::now() - Duration::from_secs(3);
+            self.under_base = status.underruns;
+        }
+        let steady = self.steady_since.elapsed() > Duration::from_secs(3);
+        let facts = syscheck::Facts {
+            dos_rom: status.dos_rom,
+            has_audio: status.has_audio,
+            audio_rate: status.audio_rate,
+            recent_underruns: if steady {
+                status.underruns.saturating_sub(self.under_base)
+            } else {
+                0
+            },
+            adapter: r.adapter.clone(),
+            software_render: r.software,
+            refresh_hz: self.refresh_hz,
+            anti_stutter: self.cfg.video.anti_stutter,
+            pads: self.pad_names.len(),
+            numpad_joystick: self.cfg.input.numpad_joystick,
+            speed: steady.then_some(speed),
+        };
+        // Nothing to judge before the emulation published its first status.
+        let checks = if status.audio_rate == 0 {
+            Vec::new()
+        } else {
+            syscheck::checks(&facts)
+        };
         let view = View {
+            checks: &checks,
             status: &status,
             speed,
             fps: self.fps,
@@ -585,6 +653,11 @@ impl App {
         let dt = self.stat_t.elapsed();
         if dt >= Duration::from_millis(500) {
             self.fps = self.presents as f32 / dt.as_secs_f32();
+            self.refresh_hz = r
+                .window
+                .current_monitor()
+                .and_then(|m| m.refresh_rate_millihertz())
+                .map(|mhz| mhz as f32 / 1000.0);
             let mut title = "badline".to_string();
             if paused {
                 title.push_str(" – paused");

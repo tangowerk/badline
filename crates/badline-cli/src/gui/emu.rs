@@ -183,6 +183,8 @@ pub enum Cmd {
     Keys([u8; 8], bool),
     /// Pause (true) or resume the emulation.
     Pause(bool),
+    /// A 1541 DOS ROM became available (downloaded while running).
+    SetDos(DosRom),
     /// Type host text through the keyboard matrix (clipboard paste).
     Paste(String),
     /// Joystick bits for ports 1 and 2.
@@ -587,6 +589,15 @@ impl Emu {
                     self.rebase();
                 }
                 self.shared.paused.store(on, Ordering::Relaxed);
+                Ok(())
+            }
+            Cmd::SetDos(dos) => {
+                for dev in [8u8, 9] {
+                    if let Some(v) = self.c64.vdrive_mut(dev) {
+                        v.dos.set_rom(Some(dos.clone()));
+                    }
+                }
+                self.setup.dos = Some(dos);
                 Ok(())
             }
             Cmd::Paste(text) => {

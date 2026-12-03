@@ -120,6 +120,8 @@ impl Page {
 pub enum Action {
     Emu(Cmd),
     Screenshot,
+    /// Download the stock ROMs while running (system check).
+    FetchRoms,
     Fullscreen,
     SwapPorts,
     /// Settings changed (apply renderer/keyboard options, save later).
@@ -144,6 +146,7 @@ struct Prompt {
 
 /// Per-frame data the UI shows.
 pub struct View<'a> {
+    pub checks: &'a [super::syscheck::Check],
     pub status: &'a Status,
     pub speed: f32,
     pub fps: f32,
@@ -182,10 +185,7 @@ impl Ui {
             .unwrap_or_default();
         Ui {
             open: false,
-            hints_until: cfg
-                .ui
-                .start_hints
-                .then(|| std::time::Instant::now() + HINTS_TIME),
+            hints_until: Some(std::time::Instant::now() + HINTS_TIME),
             shot_dir: None,
             page: Page::Media,
             browser: FileBrowser::new(start, &MEDIA_EXT),
@@ -305,18 +305,57 @@ impl Ui {
         } else if cfg.video.osd {
             osd(ctx, v);
         }
-        self.start_hints(ctx, cfg);
+        self.start_hints(ctx, cfg, v);
         self.prompt_window(ctx);
         std::mem::take(&mut self.actions)
     }
 
-    /// The hotkey card shown after start (opt-out in the card and on the keys page).
-    fn start_hints(&mut self, ctx: &egui::Context, cfg: &mut Config) {
+    /// Traffic lights with advice (Machine page and the start card).
+    fn system_check(&mut self, ui: &mut egui::Ui, v: &View) {
+        use super::syscheck::Level;
+        egui::Grid::new(ui.next_auto_id())
+            .num_columns(3)
+            .spacing([10.0, 4.0])
+            .show(ui, |ui| {
+                for c in v.checks {
+                    let color = match c.level {
+                        Level::Ok => Color32::from_rgb(0x4C, 0xD9, 0x64),
+                        Level::Warn => WARN,
+                        Level::Bad => LED_RED,
+                    };
+                    led_color(ui, color, 9.0);
+                    ui.label(RichText::new(c.what).color(Color32::WHITE));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&c.detail).color(MUTED));
+                        if let Some(a) = c.advice {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(format!("→ {a}")).color(color).small());
+                                if c.fetch_roms && ui.small_button("Download ROMs").clicked() {
+                                    self.actions.push(Action::FetchRoms);
+                                }
+                            });
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+    }
+
+    /// The card shown after start: system-check problems (always) and the hotkeys
+    /// (opt-out in the card and on the keys page).
+    fn start_hints(&mut self, ctx: &egui::Context, cfg: &mut Config, v: &View) {
         let Some(until) = self.hints_until else {
             return;
         };
         if std::time::Instant::now() >= until {
             self.hints_until = None;
+            return;
+        }
+        let issues = v
+            .checks
+            .iter()
+            .any(|c| c.level != super::syscheck::Level::Ok);
+        if !cfg.ui.start_hints && !issues {
             return;
         }
         let bottom = if cfg.video.status_line { STATUS_H } else { 0.0 } + 12.0;
@@ -330,13 +369,30 @@ impl Ui {
                     .corner_radius(10.0)
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        ui.label(px("Hotkeys", 15.0).color(Color32::WHITE));
-                        ui.add_space(4.0);
-                        table(ui, "start-hot", START_HINTS);
-                        ui.add_space(6.0);
+                        if issues {
+                            ui.set_max_width(460.0);
+                            ui.label(px("System check", 15.0).color(Color32::WHITE));
+                            ui.add_space(4.0);
+                            let only = super::syscheck::Check::clone;
+                            let bad: Vec<_> = v
+                                .checks
+                                .iter()
+                                .filter(|c| c.level != super::syscheck::Level::Ok)
+                                .map(only)
+                                .collect();
+                            let sub = View { checks: &bad, ..*v };
+                            self.system_check(ui, &sub);
+                            ui.add_space(8.0);
+                        }
+                        if cfg.ui.start_hints {
+                            ui.label(px("Hotkeys", 15.0).color(Color32::WHITE));
+                            ui.add_space(4.0);
+                            table(ui, "start-hot", START_HINTS);
+                            ui.add_space(6.0);
+                        }
                         ui.horizontal(|ui| {
                             if ui
-                                .checkbox(&mut cfg.ui.start_hints, "Show at start")
+                                .checkbox(&mut cfg.ui.start_hints, "Show hotkeys at start")
                                 .changed()
                             {
                                 self.actions.push(Action::Config);
@@ -997,6 +1053,8 @@ impl Ui {
 
     fn machine_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
         heading(ui, "Machine", "PAL C64 · 6510 · VIC-II 6569R3 · CIA 6526");
+        self.system_check(ui, v);
+        ui.add_space(10.0);
         ui.horizontal(|ui| {
             if ui.add(primary("Reset")).on_hover_text("Ctrl+F12").clicked() {
                 self.emu(Cmd::Reset);
@@ -1043,9 +1101,8 @@ impl Ui {
         ui.add_space(8.0);
         ui.label(
             RichText::new(
-                "SID: digital part with combined waveforms measured on real chips; 6581 \
-                 filter and output stage measured on a real chip, the 8580's analog part \
-                 follows later. Savestates, cartridges and tapes come in later packages.",
+                "SID: digital part with combined waveforms measured on real chips; filter \
+                 and output stage of the 6581 and the 8580 measured on real chips.",
             )
             .color(MUTED),
         );
@@ -1465,6 +1522,13 @@ fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
 }
 
 /// Drive LED with brightness 0..=1.
+fn led_color(ui: &mut egui::Ui, color: Color32, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    ui.painter()
+        .circle_filled(rect.center(), size * 0.8, color.gamma_multiply(0.25));
+    ui.painter().circle_filled(rect.center(), size / 2.0, color);
+}
+
 fn led(ui: &mut egui::Ui, level: f32, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     let off = Color32::from_rgb(0x4A, 0x20, 0x20);
