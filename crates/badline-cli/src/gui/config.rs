@@ -217,6 +217,9 @@ pub struct DisplayConfig {
     /// "auto", or a strategy to use whenever possible: "vrr", "lock", "cadence",
     /// "blend".
     pub sync: String,
+    /// Fullscreen may switch the display to a matching mode (50/100 Hz …) on
+    /// Windows/macOS; the desktop mode comes back when fullscreen ends.
+    pub match_refresh: bool,
     /// Per environment (`<connector> <monitor>|<mode>|window|fullscreen`).
     pub profiles: std::collections::BTreeMap<String, DisplayProfile>,
 }
@@ -225,6 +228,7 @@ impl Default for DisplayConfig {
     fn default() -> Self {
         DisplayConfig {
             sync: "auto".into(),
+            match_refresh: true,
             profiles: Default::default(),
         }
     }

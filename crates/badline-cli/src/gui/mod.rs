@@ -13,6 +13,7 @@ pub mod emu;
 pub mod hotkeys;
 pub mod keymap;
 pub mod pads;
+pub mod presented;
 pub mod sound;
 pub mod sync;
 pub mod syscheck;
@@ -115,6 +116,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         env_check: true,
         was_running: false,
         vrr_shown: None,
+        mode_guard: None,
         sync_label: String::new(),
         sync_stats: std::env::var_os("BADLINE_GUI_STATS").is_some(),
         error: None,
@@ -185,6 +187,8 @@ struct App {
     was_running: bool,
     /// VRR: frame number last presented, when, and how often.
     vrr_shown: Option<(u64, f64, u32)>,
+    /// Display mode switched for fullscreen (strategy C); dropping it restores.
+    mode_guard: Option<display::ModeGuard>,
     /// Strategy and measured rate for the status line.
     sync_label: String,
     /// BADLINE_GUI_STATS: print display telemetry.
@@ -291,7 +295,7 @@ impl App {
             r.set_palette(palette_rgb(&self.cfg.video.palette));
         }
         let prefs = crate::timing::Prefs {
-            mode_switch: display::mode_switch_ok(),
+            mode_switch: display::mode_switch_ok() && self.cfg.display.match_refresh,
             bfi: false,
             force: self.cfg.display.force(),
         };
@@ -440,12 +444,64 @@ impl App {
         }
     }
 
-    fn fullscreen(&self) {
+    fn fullscreen(&mut self) {
         if let Some(r) = &self.renderer {
             let full = r.window.fullscreen().is_none();
+            if !full {
+                // Back to the desktop mode before the window shrinks.
+                self.mode_guard = None;
+            }
             r.window
                 .set_fullscreen(full.then_some(Fullscreen::Borderless(None)));
         }
+    }
+
+    /// Strategy C: switch the display mode when the sync asks for it in fullscreen;
+    /// restore it outside fullscreen or on another monitor.
+    fn apply_mode_switch(&mut self) {
+        let Some(r) = &self.renderer else {
+            return;
+        };
+        let mon = r.window.current_monitor();
+        let fullscreen = r.window.fullscreen().is_some();
+        let here = mon.as_ref().and_then(|m| m.name()).unwrap_or_default();
+        if self
+            .mode_guard
+            .as_ref()
+            .is_some_and(|g| !fullscreen || g.monitor != here)
+        {
+            self.mode_guard = None;
+            self.env_check = true;
+        }
+        let want = match self.shared.sync.lock().unwrap().decision().strategy {
+            crate::timing::Strategy::ModeSwitch { refresh, .. } => refresh,
+            _ => return,
+        };
+        let Some(mon) = mon.filter(|_| fullscreen) else {
+            return;
+        };
+        if self
+            .mode_guard
+            .as_ref()
+            .is_some_and(|g| (g.refresh - want).abs() < 0.01)
+        {
+            return;
+        }
+        // The old guard restores the original mode first.
+        self.mode_guard = None;
+        let now = self.shared.now();
+        match display::switch_mode(&mon, want) {
+            Ok(g) => {
+                self.shared.notice(format!("display mode {want:.2} Hz"));
+                self.mode_guard = Some(g);
+            }
+            Err(e) => {
+                self.shared.notice(format!("display mode: {e}"));
+                self.shared.sync.lock().unwrap().mode_switch_failed(now);
+            }
+        }
+        // The new rate shows up as a new environment → lock on it.
+        self.env_check = true;
     }
 
     fn key(&mut self, ev: &KeyEvent) {
@@ -716,6 +772,7 @@ impl App {
             self.send_joy(false);
         }
         self.poll_rom_fetch();
+        self.apply_mode_switch();
         if self.env_check || self.stat_t.elapsed() >= Duration::from_millis(500) {
             self.env_check = false;
             self.check_environment();
@@ -728,6 +785,7 @@ impl App {
             return;
         };
         let t_acquire = self.shared.now();
+        let feedback = r.feedback.as_mut().map(|f| f.poll()).unwrap_or_default();
         let status = self.shared.status.lock().unwrap().clone();
         let message = self
             .shared
@@ -756,6 +814,20 @@ impl App {
             let mut s = self.shared.sync.lock().unwrap();
             if !self.was_running {
                 s.resume(t_acquire);
+            }
+            for f in &feedback {
+                match *f {
+                    presented::Feedback::Presented {
+                        t,
+                        refresh,
+                        vsync,
+                        hw_clock,
+                        ..
+                    } => s.on_presented(Some(t), refresh, (vsync, hw_clock), t_acquire),
+                    presented::Feedback::Discarded => {
+                        s.on_presented(None, None, (false, false), t_acquire)
+                    }
+                }
             }
             let plan = s.on_acquire(t_acquire);
             for n in s.take_notices() {
@@ -898,6 +970,19 @@ impl App {
                     tel.slips,
                     tel.audio_fill
                 );
+                if let Some(p) = tel.presented {
+                    eprintln!(
+                        "  presented {:.3} Hz interval {:.3} ms jitter {:.3} ms vsync {:.0} % hw {:.0} % \
+                         reported {:?} Hz discarded {}",
+                        p.hz,
+                        p.interval_ms,
+                        p.jitter_ms,
+                        p.vsync * 100.0,
+                        p.hw_clock * 100.0,
+                        p.reported_hz.map(|h| (h * 1000.0).round() / 1000.0),
+                        p.discarded
+                    );
+                }
             }
         }
         if let Some(a) = rom_act {
@@ -930,7 +1015,13 @@ impl ApplicationHandler for App {
             }
         };
         match pollster::block_on(video::Renderer::new(Arc::clone(&window), crop)) {
-            Ok(r) => {
+            Ok(mut r) => {
+                let epoch = self.shared.epoch;
+                r.feedback =
+                    presented::PresentFeedback::new(&window, move || epoch.elapsed().as_secs_f64());
+                if self.sync_stats {
+                    eprintln!("presentation feedback: {}", r.feedback.is_some());
+                }
                 self.egui = Some(egui_winit::State::new(
                     self.egui_ctx.clone(),
                     egui::ViewportId::ROOT,

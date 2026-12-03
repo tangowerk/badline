@@ -201,6 +201,8 @@ pub struct Telemetry {
     pub margin_ms: f64,
     pub late: u32,
     pub slips: u32,
+    /// Real flip times from presentation feedback (Wayland), if available.
+    pub presented: Option<PresentStats>,
 }
 
 impl Telemetry {
@@ -219,7 +221,73 @@ impl Telemetry {
             margin_ms: pacer.margin * 1e3,
             late: pacer.late(),
             slips: pacer.slips(),
+            presented: None,
         }
+    }
+}
+
+/// Presentation feedback summary over the last [`WINDOW`] seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PresentStats {
+    pub interval_ms: f64,
+    pub jitter_ms: f64,
+    /// Rate from the mean interval (Hz).
+    pub hz: f64,
+    /// Share of flips on a VSync / with a hardware timestamp (0..1).
+    pub vsync: f64,
+    pub hw_clock: f64,
+    /// Refresh rate the compositor reports for the output (`None` = VRR/unknown).
+    pub reported_hz: Option<f64>,
+    /// Images discarded in the window.
+    pub discarded: u32,
+}
+
+/// Flip times as the compositor reports them (M13 S2b) – the truth for VRR checks.
+#[derive(Clone, Debug, Default)]
+pub struct Presentations {
+    /// (time, vsync, hw clock); `None` = discarded.
+    times: VecDeque<(f64, Option<(bool, bool)>)>,
+    reported: Option<f64>,
+}
+
+impl Presentations {
+    pub fn presented(&mut self, t: f64, refresh: Option<f64>, vsync: bool, hw_clock: bool) {
+        self.reported = refresh.map(|p| 1.0 / p);
+        self.push(t, Some((vsync, hw_clock)));
+    }
+
+    /// `now` = arrival time (discards carry no timestamp).
+    pub fn discarded(&mut self, now: f64) {
+        self.push(now, None);
+    }
+
+    fn push(&mut self, t: f64, what: Option<(bool, bool)>) {
+        self.times.push_back((t, what));
+        while self.times.front().is_some_and(|&(f, _)| t - f > WINDOW) {
+            self.times.pop_front();
+        }
+    }
+
+    pub fn stats(&self) -> Option<PresentStats> {
+        let shown: Vec<(f64, bool, bool)> = self
+            .times
+            .iter()
+            .filter_map(|&(t, w)| w.map(|(v, h)| (t, v, h)))
+            .collect();
+        if shown.len() < 2 {
+            return None;
+        }
+        let s = Stats::of(shown.windows(2).map(|w| w[1].0 - w[0].0));
+        let n = shown.len() as f64;
+        Some(PresentStats {
+            interval_ms: s.mean * 1e3,
+            jitter_ms: s.jitter * 1e3,
+            hz: if s.mean > 0.0 { 1.0 / s.mean } else { 0.0 },
+            vsync: shown.iter().filter(|x| x.1).count() as f64 / n,
+            hw_clock: shown.iter().filter(|x| x.2).count() as f64 / n,
+            reported_hz: self.reported,
+            discarded: self.times.iter().filter(|x| x.1.is_none()).count() as u32,
+        })
     }
 }
 
