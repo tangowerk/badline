@@ -145,6 +145,74 @@ pub fn sway_outputs(json: &str) -> Vec<Output> {
         .collect()
 }
 
+/// Windows: registry key of a monitor's `Device Parameters` (holds `EDID`) from its
+/// device interface path (`EnumDisplayDevicesW` with `EDD_GET_DEVICE_INTERFACE_NAME`):
+/// `\\?\DISPLAY#GSM5B7F#5&2c3b&0&UID4352#{e6f07b5f-…}` →
+/// `SYSTEM\CurrentControlSet\Enum\DISPLAY\GSM5B7F\5&2c3b&0&UID4352\Device Parameters`.
+pub fn windows_edid_key(interface: &str) -> Option<String> {
+    let mut parts = interface.split('#');
+    let class = parts.next()?.rsplit('\\').next()?;
+    let hw = parts.next()?;
+    let inst = parts.next()?;
+    if class.is_empty() || hw.is_empty() || inst.is_empty() || parts.next().is_none() {
+        return None;
+    }
+    Some(format!(
+        "SYSTEM\\CurrentControlSet\\Enum\\{class}\\{hw}\\{inst}\\Device Parameters"
+    ))
+}
+
+/// Windows: the user's "Variable refresh rate" setting for windowed games
+/// (`HKCU\Software\Microsoft\DirectX\UserGpuPreferences` value
+/// `DirectXUserGlobalSettings`, e.g. `SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;`).
+/// On = VRR in windows too; off = only fullscreen (driver); missing = unknown.
+pub fn windows_vrr_setting(value: Option<&str>) -> VrrSetting {
+    let Some(v) = value else {
+        return VrrSetting::Unknown;
+    };
+    match v
+        .split(';')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| k.trim() == "VRROptimizeEnable")
+        .map(|(_, v)| v.trim())
+    {
+        Some("1") => VrrSetting::On,
+        Some("0") => VrrSetting::Fullscreen,
+        _ => VrrSetting::Unknown,
+    }
+}
+
+/// The exact rate (from DXGI's rational mode list) behind an integer refresh as GDI
+/// reports it (59 or 60 for 59.94 Hz): the nearest rate within 1 Hz.
+pub fn exact_rate(rates: &[f64], integer_hz: u32) -> Option<f64> {
+    let want = integer_hz as f64;
+    rates
+        .iter()
+        .copied()
+        .filter(|r| (r - want).abs() < 1.0)
+        .min_by(|a, b| (a - want).abs().total_cmp(&(b - want).abs()))
+}
+
+/// The mode to switch to for `refresh` at `w`×`h`: index into `modes` of the one
+/// with the nearest rate (within 0.5 Hz).
+pub fn mode_for(modes: &[(u32, u32, f64)], w: u32, h: u32, refresh: f64) -> Option<usize> {
+    modes
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| (m.0, m.1) == (w, h) && (m.2 - refresh).abs() < 0.5)
+        .min_by(|a, b| (a.1.2 - refresh).abs().total_cmp(&(b.1.2 - refresh).abs()))
+        .map(|(i, _)| i)
+}
+
+/// macOS: VRR range from `NSScreen` refresh intervals (equal = fixed rate).
+pub fn macos_vrr(min_interval: f64, max_interval: f64) -> Option<(f64, f64)> {
+    if min_interval <= 0.0 || max_interval <= 0.0 {
+        return None;
+    }
+    let (lo, hi) = (1.0 / max_interval, 1.0 / min_interval);
+    (hi - lo > 1.0).then_some((lo, hi))
+}
+
 fn str_of(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or("").to_string()
 }
@@ -154,6 +222,8 @@ fn str_of(v: &Value, key: &str) -> String {
 pub struct Display {
     pub output: Output,
     pub edid: Option<Edid>,
+    /// VRR range the OS reports directly (macOS `NSScreen`), preferred over EDID.
+    pub os_vrr: Option<(f64, f64)>,
 }
 
 impl Display {
@@ -176,7 +246,9 @@ impl Display {
     /// check drops it if the display does not follow.
     pub fn vrr(&self, fullscreen: bool) -> Option<VrrRange> {
         let o = &self.output;
-        let range = self.edid.as_ref().and_then(Edid::vrr_range);
+        let range = self
+            .os_vrr
+            .or_else(|| self.edid.as_ref().and_then(Edid::vrr_range));
         let usable = match o.vrr_setting {
             VrrSetting::On => true,
             VrrSetting::Off => false,
@@ -246,6 +318,7 @@ mod tests {
                 freesync: Some((48.0, 120.0)),
                 ..Edid::default()
             }),
+            os_vrr: None,
         }
     }
 
@@ -326,5 +399,73 @@ mod tests {
         assert_eq!(d.vrr(false), None);
         d.edid.as_mut().unwrap().freesync = None;
         assert_eq!(d.vrr(true), None);
+    }
+
+    #[test]
+    fn windows_helpers() {
+        assert_eq!(
+            windows_edid_key(
+                r"\\?\DISPLAY#GSM5B7F#5&2c3b6c1&0&UID4352#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+            )
+            .as_deref(),
+            Some(
+                r"SYSTEM\CurrentControlSet\Enum\DISPLAY\GSM5B7F\5&2c3b6c1&0&UID4352\Device Parameters"
+            )
+        );
+        assert_eq!(windows_edid_key(r"\\?\DISPLAY#GSM5B7F"), None);
+        assert_eq!(windows_edid_key(""), None);
+        assert_eq!(
+            windows_vrr_setting(Some("SwapEffectUpgradeEnable=1;VRROptimizeEnable=1;")),
+            VrrSetting::On
+        );
+        assert_eq!(
+            windows_vrr_setting(Some("VRROptimizeEnable=0;")),
+            VrrSetting::Fullscreen
+        );
+        assert_eq!(
+            windows_vrr_setting(Some("AutoHDREnable=1;")),
+            VrrSetting::Unknown
+        );
+        assert_eq!(windows_vrr_setting(None), VrrSetting::Unknown);
+        let rates = [50.0, 59.94, 60.0, 100.0, 119.88];
+        assert_eq!(exact_rate(&rates, 59), Some(59.94));
+        assert_eq!(exact_rate(&rates, 60), Some(60.0));
+        assert_eq!(exact_rate(&rates, 119), Some(119.88));
+        assert_eq!(exact_rate(&rates, 75), None);
+        let modes = [
+            (1920, 1080, 60.0),
+            (1920, 1080, 50.0),
+            (1280, 720, 50.0),
+            (1920, 1080, 100.0),
+        ];
+        assert_eq!(mode_for(&modes, 1920, 1080, 50.0), Some(1));
+        assert_eq!(mode_for(&modes, 1920, 1080, 100.25), Some(3));
+        assert_eq!(mode_for(&modes, 1280, 720, 60.0), None);
+    }
+
+    #[test]
+    fn macos_range_and_os_vrr_wins() {
+        assert_eq!(macos_vrr(1.0 / 60.0, 1.0 / 60.0), None);
+        let (lo, hi) = macos_vrr(1.0 / 120.0, 1.0 / 48.0).unwrap();
+        assert!((lo - 48.0).abs() < 1e-9 && (hi - 120.0).abs() < 1e-9);
+        assert_eq!(macos_vrr(0.0, 0.0), None);
+        let d = Display {
+            output: Output {
+                refresh: Some(120.0),
+                vrr_setting: VrrSetting::On,
+                ..Output::default()
+            },
+            edid: None,
+            os_vrr: Some((48.0, 120.0)),
+        };
+        assert_eq!(
+            d.vrr(false),
+            Some(VrrRange {
+                min: 48.0,
+                max: 120.0
+            })
+        );
+        let f = facts(Target::PAL, &d, false, None, false);
+        assert_eq!(decide(&f, &Prefs::default()).to_string(), "vrr1");
     }
 }

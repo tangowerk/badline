@@ -34,9 +34,33 @@ toml = { version = "1", optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.27", default-features = false }
 
+# Wayland presentation feedback (M13 S2b): own event queue on winit's connection.
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = { version = "0.31", optional = true }
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+wayland-protocols = { version = "0.32", features = ["client"], optional = true }
+rustix = { version = "1", features = ["time"], optional = true }
+
+# Display detection and mode switch (M13 S2b).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = ["std", "NSScreen"] }
+objc2-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "NSString", "NSDate"] }
+objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "CFArray"] }
+objc2-core-graphics = { version = "0.3", optional = true, default-features = false, features = ["std", "CGDirectDisplay", "CGDisplayConfiguration", "CGError"] }
+
 [features]
 default = ["gui"]
-gui = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:cpal", "dep:pollster", "dep:bytemuck", "dep:gilrs", "dep:serde", "dep:toml"]
+gui = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:cpal", "dep:pollster", "dep:bytemuck", "dep:gilrs", "dep:serde", "dep:toml", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols", "dep:rustix", "dep:windows", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-core-foundation", "dep:objc2-core-graphics"]
 
 [dev-dependencies]
 # Tests build 7z archives.

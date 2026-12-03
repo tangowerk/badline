@@ -13,7 +13,7 @@
 //! usually transient (load, a window being dragged) – it is retried with back-off
 //! instead of being remembered.
 
-use crate::timing::health::{Health, Telemetry, Verdict};
+use crate::timing::health::{Health, Presentations, Telemetry, Verdict};
 use crate::timing::host::{self, Display, Learned};
 use crate::timing::pacer::{Pacer, Show};
 use crate::timing::{Decision, Facts, Kind, Prefs, Strategy, Target, decide};
@@ -72,12 +72,16 @@ pub struct DisplaySync {
     notices: Vec<String>,
     /// Transient failures: kind, when to try it again, current back-off (s).
     retries: Vec<(Kind, f64, f64)>,
+    /// Presentation feedback (real flip times) when the platform has it; then VRR
+    /// health is judged on it instead of the acquire times.
+    presented: Presentations,
+    feedback: bool,
 }
 
 /// Failures that describe the environment (kept in the profile); others are
 /// retried.
 fn persistent(k: Kind) -> bool {
-    k == Kind::Vrr
+    matches!(k, Kind::Vrr | Kind::ModeSwitch)
 }
 
 impl DisplaySync {
@@ -102,6 +106,8 @@ impl DisplaySync {
             last_idx: None,
             notices: Vec::new(),
             retries: Vec::new(),
+            presented: Presentations::default(),
+            feedback: false,
         }
     }
 
@@ -193,10 +199,11 @@ impl DisplaySync {
     /// The render thread acquired a swapchain image at `t`; returns what to show.
     pub fn on_acquire(&mut self, t: f64) -> Plan {
         let d = self.pacer.decision();
-        if t - self.since >= WARMUP {
+        let vrr = d.strategy.kind() == Kind::Vrr;
+        if t - self.since >= WARMUP && !(vrr && self.feedback) {
             self.health.observe(t);
         }
-        if d.strategy.kind() != Kind::Vrr {
+        if !vrr {
             self.last_idx = Some(self.pacer.on_vsync(t));
         }
         if t - self.checked >= VERDICT_EVERY && t - self.since >= WARMUP {
@@ -209,6 +216,42 @@ impl DisplaySync {
             self.retry(t);
         }
         self.plan()
+    }
+
+    /// The compositor showed an image at `t` (presentation feedback). `now` = when
+    /// the feedback arrived (for discards, which carry no time).
+    pub fn on_presented(
+        &mut self,
+        t: Option<f64>,
+        refresh: Option<f64>,
+        flags: (bool, bool),
+        now: f64,
+    ) {
+        let Some(t) = t else {
+            self.presented.discarded(now);
+            return;
+        };
+        self.presented.presented(t, refresh, flags.0, flags.1);
+        let vrr = self.pacer.decision().strategy.kind() == Kind::Vrr;
+        if !self.feedback {
+            // From now on VRR health uses the flips; drop the acquire history.
+            self.feedback = true;
+            if vrr {
+                self.health = Health::new(self.pacer.decision(), self.target, self.facts.refresh);
+            }
+        }
+        if vrr && t - self.since >= WARMUP {
+            self.health.observe(t);
+        }
+    }
+
+    /// The display refused the mode switch: remember it for this environment and
+    /// decide again.
+    pub fn mode_switch_failed(&mut self, now: f64) {
+        self.apply(
+            Verdict::Failed(Kind::ModeSwitch, "mode switch refused"),
+            now,
+        );
     }
 
     /// Give a transiently failed strategy another chance when its time has come.
@@ -329,7 +372,9 @@ impl DisplaySync {
     }
 
     pub fn telemetry(&self, audio_fill: usize) -> Telemetry {
-        Telemetry::new(&self.pacer, &self.health, audio_fill)
+        let mut t = Telemetry::new(&self.pacer, &self.health, audio_fill);
+        t.presented = self.presented.stats();
+        t
     }
 
     /// Notices for the status line (strategy changes).
@@ -368,6 +413,7 @@ mod tests {
                 ..Output::default()
             },
             edid: None,
+            os_vrr: None,
         }
     }
 
@@ -481,5 +527,57 @@ mod tests {
         };
         s.set_environment(display(99.982), false, Some(l), false, 0.0);
         assert_eq!(s.decision().to_string(), "lock2");
+    }
+
+    #[test]
+    fn refused_mode_switch_is_remembered() {
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        let mut d = display(60.0);
+        d.output.modes = vec![(1920, 1080, 60.0), (1920, 1080, 50.0), (1920, 1080, 100.0)];
+        s.set_environment(d.clone(), true, None, true, 0.0);
+        let first = s.decision().to_string();
+        assert!(first.starts_with("mode"), "{first}");
+        s.mode_switch_failed(0.5);
+        assert_eq!(s.decision().to_string(), "blend");
+        let (key, l, _) = s.take_learned().unwrap();
+        assert!(key.ends_with("fullscreen"));
+        assert_eq!(l.failed, vec![Kind::ModeSwitch]);
+        // The profile keeps it from trying again.
+        s.set_environment(d, true, Some(l), true, 1.0);
+        assert_eq!(s.decision().to_string(), "blend");
+    }
+
+    #[test]
+    fn vrr_health_uses_presentation_feedback() {
+        // VRR 55-120 Hz (LFC) in fullscreen: acquires come at the fixed grid (no use for
+        // judging), the flips follow the frames – the VRR must hold.
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        let mut d = display(120.0);
+        d.os_vrr = Some((55.0, 120.0));
+        d.output.vrr_setting = VrrSetting::On;
+        s.set_environment(d, true, None, false, 0.0);
+        assert_eq!(s.decision().to_string(), "vrr2");
+        let step = Target::PAL.period() / 2.0;
+        let mut t = 0.0;
+        let mut i = 0;
+        while t < 6.0 {
+            s.on_presented(Some(t), None, (true, true), t + 0.001);
+            // Acquire times on a fixed 120 Hz grid would fail the VRR check.
+            s.on_acquire((t * 120.0).ceil() / 120.0 + 1e-6 * i as f64);
+            t += step;
+            i += 1;
+        }
+        assert_eq!(s.decision().to_string(), "vrr2", "{:?}", s.take_notices());
+        let p = s.telemetry(0).presented.unwrap();
+        assert!((p.hz - 100.25).abs() < 0.05, "{p:?}");
+        // Flips snapping to a fixed grid instead: VRR is dropped.
+        let mut t2 = t;
+        while t2 < t + 4.0 {
+            let shown = (t2 * 120.0).ceil() / 120.0;
+            s.on_presented(Some(shown), Some(1.0 / 120.0), (true, true), shown);
+            s.on_acquire(shown);
+            t2 += step;
+        }
+        assert_ne!(s.decision().to_string(), "vrr2");
     }
 }

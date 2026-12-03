@@ -61,6 +61,8 @@ pub struct Renderer {
     /// GPU adapter (name, backend) and whether it is a software rasterizer.
     pub adapter: String,
     pub software: bool,
+    /// Presentation feedback (Wayland), set by the app after creation.
+    pub feedback: Option<super::presented::PresentFeedback>,
 }
 
 impl Renderer {
@@ -176,6 +178,7 @@ impl Renderer {
         Ok(Renderer {
             adapter: format!("{} ({:?})", info.name, info.backend),
             software: info.device_type == wgpu::DeviceType::Cpu,
+            feedback: None,
             window,
             egui,
             surface,
@@ -334,6 +337,9 @@ impl Renderer {
             self.egui.free_texture(id);
         }
         self.window.pre_present_notify();
+        if let Some(f) = &mut self.feedback {
+            f.before_present();
+        }
         self.queue.present(tex);
     }
 }
