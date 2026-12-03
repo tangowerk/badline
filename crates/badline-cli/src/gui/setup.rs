@@ -245,6 +245,9 @@ pub struct Assistant {
     pub results: Vec<StepResult>,
     /// Ranking: the result to confirm.
     pub pick: usize,
+    /// The pick was confirmed (saved); the setup stays open for the report until
+    /// Enter or Esc.
+    pub saved: bool,
 }
 
 impl Assistant {
@@ -470,6 +473,7 @@ impl SetupMode {
             phase: Phase::Running { since: now },
             results: Vec::new(),
             pick: 0,
+            saved: false,
         });
         self.run_step(first, s, log, now);
         self.scene = 1;
@@ -493,7 +497,9 @@ impl SetupMode {
         now: f64,
     ) -> Outcome {
         // Keys that work in every phase.
+        let saved = self.assistant.as_ref().is_some_and(|a| a.saved);
         match k {
+            SetupKey::Cancel | SetupKey::Confirm if saved => return Outcome::Leave,
             SetupKey::Cancel | SetupKey::Assistant => {
                 // Back to the plain setup.
                 self.assistant = None;
@@ -557,6 +563,7 @@ impl SetupMode {
                             .unwrap_or(a.pick),
                         _ => a.pick,
                     };
+                    a.saved = false;
                     let kind = a.results[a.pick].kind;
                     s.set_trial(Some(kind), now);
                     self.remeasure(s, now);
@@ -573,7 +580,9 @@ impl SetupMode {
                     s.exclude(&out);
                     s.set_trial(Some(pick), now);
                     s.confirm(now);
-                    Outcome::Leave
+                    // Stay for the report; Enter/Esc again leaves.
+                    a.saved = true;
+                    Outcome::None
                 }
                 _ => Outcome::None,
             },
@@ -663,6 +672,7 @@ impl SetupMode {
                     (STEP - (now - since)).max(0.0).ceil()
                 ),
                 Phase::Verdict => "1 SMOOTH 2 JUDDER 3 TEARING 4 FLICKER".to_string(),
+                Phase::Done if a.saved => "SAVED  E REPORT  ENTER LEAVE".to_string(),
                 Phase::Done => "RANKING  TAB PICK  ENTER OK".to_string(),
             }
         } else if self.tuning == Tuning::Measuring {
@@ -923,7 +933,21 @@ fn assistant_ui(ui: &mut egui::Ui, a: &Assistant, i: &Info, out: &mut Vec<SetupK
             }
         }
         Phase::Done => {
-            ui.label("Ranking – Enter keeps the selected strategy; judder/tearing ones are left out here.");
+            if a.saved {
+                ui.label(
+                    RichText::new(format!(
+                        "Saved – {} is used on this display. Export the report (E) now if you \
+                         like; Enter or Esc leaves the setup.",
+                        a.results[a.pick].tag
+                    ))
+                    .color(ACCENT),
+                );
+            } else {
+                ui.label(
+                    "Ranking – Enter keeps the selected strategy; judder/tearing ones are left \
+                     out here.",
+                );
+            }
             for (n, r) in a.results.iter().enumerate() {
                 let text = format!(
                     "{:<10} you: {:<9} {}",
@@ -1028,10 +1052,18 @@ fn scenes_ui(ui: &mut egui::Ui, m: &SetupMode, out: &mut Vec<SetupKey>) {
 fn buttons_ui(ui: &mut egui::Ui, m: &SetupMode, i: &Info, out: &mut Vec<SetupKey>) {
     ui.horizontal_wrapped(|ui| {
         let done = m.assistant.as_ref().is_some_and(|a| a.phase == Phase::Done);
-        if (m.assistant.is_none() || done) && ui.button("Confirm (Enter)").clicked() {
+        let saved = m.assistant.as_ref().is_some_and(|a| a.saved);
+        let confirm = if saved {
+            "Leave setup (Enter)"
+        } else {
+            "Confirm (Enter)"
+        };
+        if (m.assistant.is_none() || done) && ui.button(confirm).clicked() {
             out.push(SetupKey::Confirm);
         }
-        if m.assistant.is_some() {
+        if saved {
+            // Esc leaves too; nothing to stop any more.
+        } else if m.assistant.is_some() {
             if ui.button("Stop assistant (Esc)").clicked() {
                 out.push(SetupKey::Cancel);
             }
@@ -1073,11 +1105,14 @@ fn buttons_ui(ui: &mut egui::Ui, m: &SetupMode, i: &Info, out: &mut Vec<SetupKey
             out.push(SetupKey::OpenFolder);
         }
     });
-    let help = match m.assistant.as_ref().map(|a| a.phase) {
+    let help = match m.assistant.as_ref().map(|a| (a.phase, a.saved)) {
+        Some((Phase::Done, true)) => "E export report · Enter/Esc leave · Tab/←→ pick again",
+        Some((p, _)) => match p {
+            Phase::Running { .. } => "watch · ↑↓ sprite speed · P details",
+            Phase::Verdict => "1 smooth · 2 judders · 3 tearing · 4 flickers · S skip",
+            Phase::Done => "Tab/←→ pick · Enter keep · Esc back",
+        },
         None => "Tab/←→ strategy · 1-3 scene · ↑↓ sprite speed · +/− margin · P details",
-        Some(Phase::Running { .. }) => "watch · ↑↓ sprite speed · P details",
-        Some(Phase::Verdict) => "1 smooth · 2 judders · 3 tearing · 4 flickers · S skip",
-        Some(Phase::Done) => "Tab/←→ pick · Enter keep · Esc back",
     };
     ui.label(RichText::new(help).small().color(DIM));
 }
@@ -1233,8 +1268,18 @@ mod tests {
         assert_eq!(a.results[0].seen, Some(Seen::Judders));
         assert_eq!(a.pick, 1, "the smooth one is preselected");
         assert_eq!(s.decision().to_string(), "blend");
+        // Confirm saves but stays for the report; Export works, Enter leaves.
         assert_eq!(
             m.apply(SetupKey::Confirm, &mut s, &mut log, 21.0),
+            Outcome::None
+        );
+        assert!(m.assistant.as_ref().unwrap().saved);
+        assert_eq!(
+            m.apply(SetupKey::Export, &mut s, &mut log, 21.2),
+            Outcome::Export
+        );
+        assert_eq!(
+            m.apply(SetupKey::Confirm, &mut s, &mut log, 21.5),
             Outcome::Leave
         );
         let (_, l, _) = s.take_learned().unwrap();
@@ -1247,6 +1292,30 @@ mod tests {
         // Reset brings the lock back.
         s.reset_profile(22.0);
         assert_eq!(s.decision().to_string(), "lock2");
+    }
+
+    #[test]
+    fn esc_after_saving_leaves_without_undoing() {
+        let mut s = sync(99.982);
+        let mut m = SetupMode::new(&mut s, 0.0);
+        let mut log = PresentLog::memory();
+        m.apply(SetupKey::Assistant, &mut s, &mut log, 0.0);
+        presents(&mut log, "lock2", 99.982, 2, 0.0, 10.0);
+        m.update(&mut s, &mut log, 0, 10.1);
+        m.apply(SetupKey::Seen(Seen::Smooth), &mut s, &mut log, 10.2);
+        presents(&mut log, "blend", 99.982, 2, 10.2, 20.2);
+        m.update(&mut s, &mut log, 0, 20.3);
+        m.apply(SetupKey::Seen(Seen::Smooth), &mut s, &mut log, 20.4);
+        // Pick blend, save, then Esc: leaves and keeps blend.
+        m.apply(SetupKey::Next, &mut s, &mut log, 20.5);
+        m.apply(SetupKey::Confirm, &mut s, &mut log, 21.0);
+        assert_eq!(
+            m.apply(SetupKey::Cancel, &mut s, &mut log, 21.5),
+            Outcome::Leave
+        );
+        let (_, l, _) = s.take_learned().unwrap();
+        assert_eq!(l.force, Some(Kind::Blend));
+        assert_eq!(s.decision().to_string(), "blend");
     }
 
     #[test]
