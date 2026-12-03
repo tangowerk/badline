@@ -91,6 +91,7 @@ fn revolution(raw: &[u8], dens: u8) -> Track {
                 .collect();
             let at = longest_run(&data);
             data.rotate_left(at);
+            let data = resize_syncs(&data, SYNC_LOSS as isize);
             return Track::from_bytes(data);
         }
     }
@@ -144,6 +145,32 @@ fn longest_run(data: &[u8]) -> usize {
         .map(|r| r.0)
         .min_by(|&a, &b| rot(a).cmp(rot(b)))
         .unwrap_or(0)
+}
+
+/// Sync bytes a NIB dump shows fewer than the disk holds, per sync of two or more
+/// $FF bytes: a DOS sync (5 bytes) is dumped as 2-3 $FF, and Color Me's sync-length
+/// check (three syncs measured at 13-17, 23-27 and 33-37 byte times) only passes
+/// with 4 more per sync than its dump shows (3 is one short on the longest). Import
+/// adds them, export takes them off again (verify against real dumps).
+const SYNC_LOSS: usize = 4;
+
+/// Lengthen (`by` > 0) or shorten every run of two or more $FF bytes by `by` bytes;
+/// shortening keeps at least two.
+fn resize_syncs(data: &[u8], by: isize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() + 64);
+    let mut i = 0;
+    while i < data.len() {
+        let j = i + data[i..].iter().take_while(|&&b| b == 0xFF).count();
+        if j - i >= 2 {
+            let n = ((j - i) as isize + by).max(2) as usize;
+            out.extend(std::iter::repeat_n(0xFF, n));
+            i = j;
+        } else {
+            out.push(data[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Start of the first sync (two $FF bytes in a row).
@@ -267,7 +294,10 @@ pub fn write(disk: &Disk) -> Vec<u8> {
         }
         out[TABLE + 2 * entry + 1] = dens;
         entry += 1;
-        out.extend_from_slice(&drive_read(&t, TRACK_LEN));
+        // Dumpers show syncs shorter than they are (see `SYNC_LOSS`).
+        let mut bytes = resize_syncs(&drive_read(&t, 2 * TRACK_LEN), -(SYNC_LOSS as isize));
+        bytes.truncate(TRACK_LEN);
+        out.extend_from_slice(&bytes);
     }
     out
 }
@@ -431,6 +461,27 @@ mod tests {
         let nbz = write_nbz(&disk);
         assert!(is_nbz(&nbz));
         assert_eq!(Disk::from_image(&nbz).unwrap(), back);
+    }
+
+    #[test]
+    fn syncs_get_back_what_the_dump_lost() {
+        let dump = [
+            &[0x55u8, 0xFF, 0x52][..],
+            &[0xFF; 13],
+            &[0x6C],
+            &[0xFF; 31],
+            &[0x4D],
+        ]
+        .concat();
+        let disk = resize_syncs(&dump, SYNC_LOSS as isize);
+        // A lone $FF is data, not a sync.
+        let runs: Vec<usize> = disk
+            .split(|&b| b != 0xFF)
+            .map(<[u8]>::len)
+            .filter(|&n| n > 0)
+            .collect();
+        assert_eq!(runs, [1, 13 + SYNC_LOSS, 31 + SYNC_LOSS]);
+        assert_eq!(resize_syncs(&disk, -(SYNC_LOSS as isize)), dump);
     }
 
     #[test]
