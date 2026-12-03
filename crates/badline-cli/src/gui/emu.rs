@@ -137,6 +137,8 @@ pub struct Status {
     pub t64: Option<(PathBuf, Vec<String>)>,
     /// Datasette (`None` = no tape).
     pub tape: Option<TapeStatus>,
+    /// Counts saved states (the States page re-reads the list when it moves).
+    pub states_gen: u64,
 }
 
 /// Snapshot of the datasette.
@@ -395,6 +397,7 @@ pub struct Emu {
     /// Name of the program started last (state metadata).
     program: Option<String>,
     states: Store,
+    states_gen: u64,
 }
 
 impl Emu {
@@ -445,6 +448,7 @@ impl Emu {
             parked: None,
             program: None,
             states: Store::new(setup_states_dir),
+            states_gen: 0,
         };
         emu.power_cycle();
         emu.rebase();
@@ -526,6 +530,7 @@ impl Emu {
             return Ok(meta.program);
         }
         self.states.save(&data, &preview, &meta)?;
+        self.states_gen += 1;
         Ok(meta.program)
     }
 
@@ -774,6 +779,7 @@ impl Emu {
                     modified: t.modified,
                 }
             }),
+            states_gen: self.states_gen,
             ..Status::default()
         };
         for i in 0..2 {

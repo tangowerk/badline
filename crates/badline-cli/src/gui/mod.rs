@@ -18,6 +18,7 @@ pub mod report;
 pub mod setup;
 pub mod sound;
 pub mod states;
+pub mod states_page;
 pub mod sync;
 pub mod syscheck;
 pub mod system;

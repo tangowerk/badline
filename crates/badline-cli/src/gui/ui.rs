@@ -36,7 +36,7 @@ fn pixel() -> FontFamily {
     FontFamily::Name("pixel".into())
 }
 
-fn px(text: impl Into<String>, size: f32) -> RichText {
+pub(super) fn px(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).family(pixel()).size(size)
 }
 
@@ -92,17 +92,19 @@ pub enum Page {
     Input,
     Video,
     Audio,
+    States,
     Keys,
 }
 
 impl Page {
-    const NAV: [(Page, &'static str); 6] = [
+    const NAV: [(Page, &'static str); 7] = [
         (Page::Media, "Media"),
         (Page::Drives, "Drives"),
         (Page::Machine, "Machine"),
         (Page::Input, "Input"),
         (Page::Video, "Video"),
         (Page::Audio, "Audio"),
+        (Page::States, "States"),
     ];
 }
 
@@ -176,6 +178,7 @@ pub struct Ui {
     /// Where the next browser pick goes (drive page "Insert…").
     pick_for: Option<u8>,
     actions: Vec<Action>,
+    states: super::states_page::StatesPage,
 }
 
 impl Ui {
@@ -197,6 +200,9 @@ impl Ui {
             list_dev: 8,
             pick_for: None,
             actions: Vec::new(),
+            states: super::states_page::StatesPage::new(super::states::Store::new(
+                super::states::Store::default_dir(),
+            )),
         }
     }
 
@@ -694,7 +700,7 @@ impl Ui {
                 for (page, name) in Page::NAV {
                     self.nav_item(ui, page, name);
                 }
-                for name in ["Savestates", "Debugger", "Archives"] {
+                for name in ["Debugger", "Archives"] {
                     ui.add_enabled(
                         false,
                         egui::Button::new(px(name, 15.0))
@@ -726,6 +732,9 @@ impl Ui {
             if page == Page::Drives {
                 self.emu(Cmd::List(self.list_dev));
             }
+            if page == Page::States {
+                self.states.invalidate();
+            }
         }
     }
 
@@ -737,6 +746,25 @@ impl Ui {
             Page::Input => self.input_page(ui, cfg, v),
             Page::Video => self.video_page(ui, cfg, v),
             Page::Audio => self.audio_page(ui, cfg, v),
+            Page::States => {
+                // Export goes to the folder the Media page's browser shows.
+                let b = &self.browser.dir;
+                let dir = if b.is_dir() {
+                    b.clone()
+                } else {
+                    b.parent().map(Path::to_path_buf).unwrap_or_default()
+                };
+                for a in self.states.show(ui, v.status.states_gen, &dir) {
+                    match a {
+                        super::states_page::PageAction::Load(id) => {
+                            self.request_load_state(v.status, super::states::Which::Id(id));
+                            if self.prompt.is_none() {
+                                self.open = false;
+                            }
+                        }
+                    }
+                }
+            }
             Page::Keys => self.keys_page(ui, cfg),
         }
     }
@@ -1711,7 +1739,7 @@ fn table(ui: &mut egui::Ui, id: &str, rows: &[(&str, &str)]) {
     });
 }
 
-fn heading(ui: &mut egui::Ui, title: &str, sub: &str) {
+pub(super) fn heading(ui: &mut egui::Ui, title: &str, sub: &str) {
     ui.horizontal(|ui| {
         ui.label(px(title, 16.0).color(Color32::WHITE));
         ui.label(RichText::new(sub).color(MUTED).small());

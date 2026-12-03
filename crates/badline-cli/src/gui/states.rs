@@ -207,6 +207,83 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Copy an entry's state file to `dir` as `<program>-<date>.bls` (a free name).
+    pub fn export(&self, e: &Entry, dir: &Path) -> Result<PathBuf, String> {
+        let safe: String = e
+            .meta
+            .program
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || "-_.".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stamp = chrono::DateTime::from_timestamp_millis(e.meta.saved_ms as i64)
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y%m%d-%H%M%S")
+                    .to_string()
+            })
+            .unwrap_or_else(|| e.id.clone());
+        let base = format!("{}-{stamp}", if safe.is_empty() { "state" } else { &safe });
+        let target = (0..)
+            .map(|n| match n {
+                0 => dir.join(format!("{base}.bls")),
+                n => dir.join(format!("{base}-{n}.bls")),
+            })
+            .find(|p| !p.exists())
+            .unwrap();
+        std::fs::copy(self.file(&e.id, "bls"), &target)
+            .map_err(|err| format!("{}: {err}", target.display()))?;
+        Ok(target)
+    }
+
+    /// Preview as RGB (width, height, pixels), PNG expanded.
+    pub fn preview_rgb(&self, id: &str) -> Option<(usize, usize, Vec<u8>)> {
+        let data = std::fs::read(self.preview_path(id)).ok()?;
+        let mut dec = png::Decoder::new(std::io::Cursor::new(data));
+        dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut r = dec.read_info().ok()?;
+        let mut buf = vec![0; r.output_buffer_size()?];
+        let info = r.next_frame(&mut buf).ok()?;
+        let (w, h) = (info.width as usize, info.height as usize);
+        let rgb = match info.color_type {
+            png::ColorType::Rgb => buf[..w * h * 3].to_vec(),
+            png::ColorType::Rgba => buf[..w * h * 4]
+                .chunks(4)
+                .flat_map(|p| [p[0], p[1], p[2]])
+                .collect(),
+            png::ColorType::Grayscale => buf[..w * h].iter().flat_map(|&g| [g, g, g]).collect(),
+            _ => return None,
+        };
+        Some((w, h, rgb))
+    }
+}
+
+/// Local date and time of a save (`2026-12-03 23:11`).
+pub fn date_text(saved_ms: u64) -> String {
+    chrono::DateTime::from_timestamp_millis(saved_ms as i64)
+        .map(|t| {
+            t.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// `3.4 MB` / `812 KB`.
+pub fn size_text(bytes: u64) -> String {
+    if bytes >= 1 << 20 {
+        format!("{:.1} MB", bytes as f64 / (1 << 20) as f64)
+    } else {
+        format!("{} KB", bytes.div_ceil(1024))
+    }
+}
+
 /// Write a sibling and rename: a crash never leaves half a file.
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_owned();
@@ -296,6 +373,36 @@ mod tests {
         assert!(s.list().is_empty());
         s.remove_resume();
         assert!(!s.has_resume());
+        std::fs::remove_dir_all(s.dir()).unwrap();
+    }
+
+    #[test]
+    fn preview_decodes_and_export_picks_free_names() {
+        use badline_core::c64::vic::{FB_HEIGHT, FB_WIDTH};
+        let s = tmp_store("export");
+        let mut fb = vec![6u8; FB_WIDTH * FB_HEIGHT];
+        fb[0] = 1;
+        let crop = crate::screenshot::Crop::by_name("visible").unwrap();
+        let png = crate::screenshot::png(&fb, crop, 1).unwrap();
+        let id = s
+            .save(b"STATE", &png, &meta("Last Ninja: 3", 1000))
+            .unwrap();
+        let (w, h, rgb) = s.preview_rgb(&id).unwrap();
+        assert_eq!((w, h, rgb.len()), (384, 272, 384 * 272 * 3));
+        let out = s.dir().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let e = &s.list()[0];
+        let a = s.export(e, &out).unwrap();
+        let b = s.export(e, &out).unwrap();
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with("Last_Ninja__3-") && name.ends_with(".bls"),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&b).unwrap(), b"STATE");
+        assert_eq!(size_text(3 << 20), "3.0 MB");
+        assert_eq!(size_text(1000), "1 KB");
         std::fs::remove_dir_all(s.dir()).unwrap();
     }
 
