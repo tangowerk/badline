@@ -139,6 +139,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
             cycles,
             image: None,
         },
+        // #141: the perf floor holds for NTSC too (x64sc in NTSC mode).
+        Scenario {
+            name: "heavy NTSC",
+            badline: ["--heavy", "--machine", "ntsc", "--cycles", &c]
+                .map(String::from)
+                .to_vec(),
+            x64sc: ["-ntsc", "+drive8truedrive", "-autostart", &prg]
+                .map(String::from)
+                .to_vec(),
+            idle0: false,
+            base: 20_000_000,
+            cycles,
+            image: None,
+        },
         Scenario {
             name: "heavy + idle 1541",
             badline: ["--heavy", "--drive", "--cycles", &c]

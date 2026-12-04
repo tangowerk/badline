@@ -9,6 +9,7 @@ a null sink.
 usage: display_selftest.py <badline binary> <prg> [--rates 50,60,99.982,…]
                            [--seconds S] [--size WxH] [--out DIR] [--keep]
                            [--bfi] [--no-scan] [--shots N] [--real-audio]
+                           [--machine c64|ntsc|ntsc-old|…]
 """
 import argparse, json, os, shutil, subprocess, sys, time
 
@@ -95,6 +96,7 @@ def main():
     ap.add_argument("--real-audio", action="store_true",
                     help="real audio device at volume 0 (underrun check) instead of the null sink")
     ap.add_argument("--keep-pitch", action="store_true", help="WSOLA time stretch on")
+    ap.add_argument("--machine", help="machine preset (e.g. ntsc), default from the config")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     binary = os.path.abspath(a.binary)
@@ -125,8 +127,9 @@ def main():
             log = os.path.abspath(f"{a.out}/{tag}.tsv")
             stats = os.path.abspath(f"{a.out}/{tag}.stats.txt")
             alsa = "" if a.real_audio else f"ALSA_CONFIG_PATH={asound} "
+            machine = f"--machine {a.machine} " if a.machine else ""
             cmd = (f"env XDG_CONFIG_HOME={cfg} {alsa}"
-                   f"BADLINE_GUI_STATS=1 BADLINE_PRESENT_LOG={log} {binary} {prg} "
+                   f"BADLINE_GUI_STATS=1 BADLINE_PRESENT_LOG={log} {binary} {machine}{prg} "
                    f"> {stats} 2>&1")
             before = pids(binary)
             hypr("eval", f'hl.exec_cmd([[sh -c "{cmd}"]], {{ workspace = "{ws} silent" }})')

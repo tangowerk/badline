@@ -50,6 +50,19 @@ impl Target {
         hz: NTSC_CPU_HZ / (263.0 * 65.0),
     };
 
+    /// Frame rate of a VIC-II revision's machine (6567R56A: 64 × 262 = 60.99 Hz).
+    pub fn of(model: badline_core::c64::vic::VicModel) -> Target {
+        let t = model.timing();
+        let hz = if model.is_ntsc() {
+            NTSC_CPU_HZ
+        } else {
+            PAL_CPU_HZ
+        };
+        Target {
+            hz: hz / (t.lines as f64 * t.cycles as f64),
+        }
+    }
+
     pub fn period(self) -> f64 {
         1.0 / self.hz
     }
@@ -345,6 +358,10 @@ mod tests {
     fn target_rates() {
         assert!((Target::PAL.hz - 50.1245).abs() < 1e-4);
         assert!((Target::NTSC.hz - 59.8261).abs() < 1e-4);
+        use badline_core::c64::vic::VicModel;
+        assert_eq!(Target::of(VicModel::Mos6569), Target::PAL);
+        assert_eq!(Target::of(VicModel::Mos8562), Target::NTSC);
+        assert!((Target::of(VicModel::Mos6567R56A).hz - 60.9932).abs() < 1e-3);
     }
 
     #[test]

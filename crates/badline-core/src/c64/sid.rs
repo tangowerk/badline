@@ -867,6 +867,7 @@ impl Sid {
     pub fn reset(&mut self) {
         let keep = (
             self.time,
+            self.clock,
             self.rate,
             self.phase,
             self.hp_a,
@@ -881,6 +882,7 @@ impl Sid {
         *self = Sid::new();
         (
             self.time,
+            self.clock,
             self.rate,
             self.phase,
             self.hp_a,
@@ -911,6 +913,8 @@ impl Sid {
         };
         self.output = Output::new(profile);
         self.filter = Filter::new(filter);
+        // The new filter starts at the PAL clock: keep the cutoff in Hz on NTSC.
+        self.filter.set_clock(self.clock.0);
         self.filter
             .set(self.fc, self.res_filt >> 4, (self.mode_vol >> 4) & 7);
         self.filter
@@ -1507,6 +1511,21 @@ crate::fields!(Sid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An NTSC chip clock survives the RES line and a model switch (both rebuild the
+    /// filter; it used to fall back to the PAL clock – cutoff 3.8 % high on NTSC).
+    #[test]
+    fn clock_survives_reset_and_model_switch() {
+        const NTSC: u64 = 1_022_727;
+        let mut s = Sid::new();
+        s.set_clock(NTSC);
+        s.reset();
+        assert_eq!((s.clock_hz(), s.filter.clock_hz()), (NTSC, NTSC));
+        s.set_model(SidModel::Mos8580);
+        assert_eq!((s.clock_hz(), s.filter.clock_hz()), (NTSC, NTSC));
+        s.set_model(SidModel::Mos6581);
+        assert_eq!(s.filter.clock_hz(), NTSC);
+    }
 
     /// The board low-pass follows the analog RC within 0.5 dB up to 20 kHz.
     #[test]

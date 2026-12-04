@@ -23,8 +23,9 @@ const FRAME: f64 = 19_656.0 / 985_248.0;
 pub fn usage() -> &'static str {
     "usage: cargo xtask u64-filter sweep <6581|8580> <label> [--sustain N] [--frames N] \
      [--modes lp,bp,hp,3,5,6,7] [--res 0,8,15] [--fc a,b,…] [--voices N] [--badline-only] \
-     [--no-badline]\n       cargo xtask u64-filter play <6581|8580> <label> <prg> <seconds> [--swap-sockets] \
-     [--badline-only] [--no-badline]"
+     [--no-badline] [--ntsc]\n       cargo xtask u64-filter play <6581|8580> <label> <prg> <seconds> [--swap-sockets] \
+     [--badline-only] [--no-badline] [--ntsc]\n       --ntsc: both machines run NTSC (U64 System Mode, restored afterwards; \
+     badline 6567R8 at 1.0227 MHz)"
 }
 
 /// Default FC grid: dense at the low end where the 6581 curve bends.
@@ -80,6 +81,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut fcs = default_fc();
     let mut u64_side = true;
     let mut badline_side = true;
+    let mut ntsc = false;
     let mut it = args[3..].iter();
     while let Some(a) = it.next() {
         let mut val = || {
@@ -125,6 +127,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             "--fc" => fcs = parse_list(&val()?)?,
             "--badline-only" => u64_side = false,
             "--no-badline" => badline_side = false,
+            "--ntsc" => ntsc = true,
             _ => return Err(usage().into()),
         }
     }
@@ -149,8 +152,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let mut table = String::new();
     let mut list = format!(
-        "# frames {frames} sustain {sustain} chip {chip} voices {voices} dc {}:{}\n# idx fc res filt mode\n",
-        dc.0, dc.1
+        "# frames {frames} sustain {sustain} chip {chip} voices {voices} dc {}:{} system {}\n# idx fc res filt mode\n",
+        dc.0,
+        dc.1,
+        if ntsc { "ntsc" } else { "pal" }
     );
     for (i, s) in segs.iter().enumerate() {
         let b = s.bytes();
@@ -183,9 +188,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     std::fs::write(dir.join("segments.txt"), list).map_err(|e| e.to_string())?;
     // 750 settle frames, 2 markers (35 frames), segments, 10 frames before the end marker.
-    let total = (750 + 70 + 10) as f64 * FRAME + segs.len() as f64 * frames as f64 * FRAME;
+    let frame = if ntsc { NTSC_FRAME } else { FRAME };
+    let total = (750 + 70 + 10) as f64 * frame + segs.len() as f64 * frames as f64 * frame;
     println!("{} segments, {:.0} s per run", segs.len(), total.ceil());
-    record(&prg, chip, &dir, total, u64_side, badline_side)
+    let sys = System { ntsc };
+    record(&prg, chip, &dir, total, u64_side, badline_side, sys)
 }
 
 /// `play <chip> <label> <prg> <seconds>`: record any probe PRG (done flag $02 = $A5)
@@ -201,9 +208,11 @@ fn play(args: &[String]) -> Result<(), String> {
     let seconds: f64 = args[3].parse().map_err(|e| format!("seconds: {e}"))?;
     let (mut u64_side, mut badline_side) = (true, true);
     let mut swap = false;
+    let mut sys = System { ntsc: false };
     for a in &args[4..] {
         match a.as_str() {
             "--swap-sockets" => swap = true,
+            "--ntsc" => sys.ntsc = true,
             "--badline-only" => u64_side = false,
             "--no-badline" => badline_side = false,
             _ => return Err(usage().into()),
@@ -223,10 +232,32 @@ fn play(args: &[String]) -> Result<(), String> {
             ("SID Socket 2 Address", "$D400"),
         ];
         return crate::u64::with_config(&u, "SID Addressing", &items, || {
-            record(&prg, chip, &dir, seconds, u64_side, badline_side)
+            record(&prg, chip, &dir, seconds, u64_side, badline_side, sys)
         });
     }
-    record(&prg, chip, &dir, seconds, u64_side, badline_side)
+    record(&prg, chip, &dir, seconds, u64_side, badline_side, sys)
+}
+
+/// Cycles per NTSC (6567R8) frame in seconds.
+const NTSC_FRAME: f64 = 17_095.0 / 1_022_727.0;
+/// The U64 audio stream's sample rate in NTSC mode (derived from the system clock
+/// like the PAL rate, verify).
+const NTSC_AUDIO_RATE: u32 = 47_940;
+
+/// Video standard of both machines in a recording.
+#[derive(Clone, Copy)]
+struct System {
+    ntsc: bool,
+}
+
+impl System {
+    fn stream_rate(self) -> u32 {
+        if self.ntsc {
+            NTSC_AUDIO_RATE
+        } else {
+            AUDIO_RATE
+        }
+    }
 }
 
 fn record(
@@ -236,26 +267,53 @@ fn record(
     total: f64,
     u64_side: bool,
     badline_side: bool,
+    sys: System,
 ) -> Result<(), String> {
     if badline_side {
         let model = SidModel::parse(chip).ok_or("unknown SID model")?;
         // 4× the stream rate: our boxcar decimation would alias near 24 kHz.
-        let ours = badline_run(prg, model, total + 1.0)?;
+        let ours = badline_run(prg, model, total + 1.0, sys)?;
         let path = dir.join("sweep.badline.wav");
-        std::fs::write(&path, badline_cli::audio::wav_f32(&ours.0, AUDIO_RATE * 4))
-            .map_err(|e| e.to_string())?;
+        std::fs::write(
+            &path,
+            badline_cli::audio::wav_f32(&ours.0, sys.stream_rate() * 4),
+        )
+        .map_err(|e| e.to_string())?;
         std::fs::write(dir.join("dump.badline.bin"), &ours.1).map_err(|e| e.to_string())?;
         println!("badline: {}", path.display());
     }
+    if u64_side && sys.ntsc {
+        // The mode takes effect with the reset inside run_prg; restored afterwards,
+        // then a reset brings the machine back to PAL.
+        let u = Client::from_env()?;
+        let r = crate::u64::with_config(
+            &u,
+            "U64 Specific Settings",
+            &[("System Mode", "NTSC")],
+            || u64_record(prg, dir, total, sys),
+        );
+        u.reset()?;
+        return r;
+    }
     if u64_side {
+        u64_record(prg, dir, total, sys)?;
+    }
+    Ok(())
+}
+
+fn u64_record(prg: &[u8], dir: &std::path::Path, total: f64, sys: System) -> Result<(), String> {
+    {
         let u = Client::from_env()?;
         u.write_mem(0x02, &[0])?;
         u.run_prg(prg)?;
         // Generous margin: run_prg resets the machine before the probe starts.
         let (samples, lost) = u.record_audio(total + 4.0)?;
         let path: PathBuf = dir.join("sweep.wav");
-        std::fs::write(&path, badline_cli::audio::wav_i16(&samples, 2, AUDIO_RATE))
-            .map_err(|e| e.to_string())?;
+        std::fs::write(
+            &path,
+            badline_cli::audio::wav_i16(&samples, 2, sys.stream_rate()),
+        )
+        .map_err(|e| e.to_string())?;
         let done = u.read_mem(0x02, 1)?[0] == 0xA5;
         std::fs::write(dir.join("dump.u64.bin"), u.read_mem(0xC000, DUMP)?)
             .map_err(|e| e.to_string())?;
@@ -274,17 +332,23 @@ const DUMP: usize = 0x400;
 
 /// Run the probe on badline with audio at 4× the stream rate (from the RUN on); returns
 /// the samples and the $C000 dump.
-fn badline_run(prg: &[u8], model: SidModel, seconds: f64) -> Result<(Vec<f32>, Vec<u8>), String> {
+fn badline_run(
+    prg: &[u8],
+    model: SidModel,
+    seconds: f64,
+    sys: System,
+) -> Result<(Vec<f32>, Vec<u8>), String> {
     let roms = badline_cli::roms::load(&crate::root().join("roms"))?;
-    let mut m: C64 = tp::boot(roms, None)?.plain;
+    let booted = tp::boot(roms, None)?;
+    let mut m: C64 = if sys.ntsc { booted.ntsc } else { booted.plain };
     m.set_sid_model(model);
     m.load_prg(prg)?;
     m.type_text_buffered("RUN\n", 1_000_000);
     // The U64 stream has its own analog path: compare against the chip output.
     m.set_sid_board(badline_core::c64::sid::Board::Off);
-    m.set_audio_rate(AUDIO_RATE * 4);
+    m.set_audio_rate(sys.stream_rate() * 4);
     let mut ours = Vec::new();
-    let mut left = (seconds * 985_248.0) as u64;
+    let mut left = (seconds * m.clock_hz() as f64) as u64;
     while left > 0 {
         let n = left.min(19_656);
         m.run_cycles(n);

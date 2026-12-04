@@ -282,9 +282,10 @@ impl StatesPage {
                     });
                     ui.label(
                         RichText::new(format!(
-                            "{} · played {}",
+                            "{} · played {}{}",
                             states::date_text(e.meta.saved_ms),
-                            states::play_time(e.meta.play_seconds())
+                            states::play_time(e.meta.play_seconds()),
+                            if e.meta.ntsc() { " · NTSC" } else { "" }
                         ))
                         .color(MUTED)
                         .small(),

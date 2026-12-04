@@ -20,7 +20,9 @@ use std::sync::Arc;
 pub const MAGIC: [u8; 8] = *b"BLSTATE\x1a";
 /// Format version: bump on any change of the saved layout.
 /// 3: VIC-II model (`Vic::model`).
-pub const FORMAT_VERSION: u32 = 3;
+/// 4: NTSC machines (VIC models 6567R8/R56A/8562; the clock is derived from the
+/// model after loading).
+pub const FORMAT_VERSION: u32 = 4;
 /// Oldest format that still loads; fields added since read as their default
 /// (see [`Snap::format`]).
 pub const MIN_FORMAT_VERSION: u32 = 2;

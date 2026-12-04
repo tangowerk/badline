@@ -89,6 +89,12 @@ impl SidTune {
         self.load as u32 + self.data.len() as u32
     }
 
+    /// The tune is flagged NTSC-only (header flags bits 2-3 = %10; %11 = both, %00 =
+    /// unknown). Frontends switch to an NTSC machine for these (#141 S2).
+    pub fn ntsc_only(&self) -> bool {
+        self.flags >> 2 & 3 == 2
+    }
+
     /// True if `song` (1-based) uses the CIA timer instead of the VBI.
     pub fn uses_cia(&self, song: u16) -> bool {
         let bit = (song.max(1) - 1).min(31);
@@ -315,5 +321,14 @@ mod tests {
         t.speed = 0b10;
         assert!(!t.uses_cia(1));
         assert!(t.uses_cia(2));
+    }
+
+    #[test]
+    fn ntsc_flag() {
+        let mut t = SidTune::parse(&header(b"PSID", 0x1000, 0, 0, &[0x60])).unwrap();
+        for (bits, ntsc) in [(0b00, false), (0b01, false), (0b10, true), (0b11, false)] {
+            t.flags = bits << 2 | 0x30;
+            assert_eq!(t.ntsc_only(), ntsc, "{bits:02b}");
+        }
     }
 }

@@ -169,6 +169,21 @@ impl DisplaySync {
         self.target
     }
 
+    /// The machine's frame rate changed (PAL ↔ NTSC preset): new facts and a new
+    /// schedule. The environment's profile stays (its strategy is only used where
+    /// it is possible for the new rate).
+    pub fn set_target(&mut self, target: Target, now: f64) {
+        if target == self.target {
+            return;
+        }
+        self.target = target;
+        self.facts.target = target;
+        self.retries.clear();
+        self.vrr_strike = false;
+        self.learn_cand = None;
+        self.restart(now, "machine");
+    }
+
     pub fn facts(&self) -> &Facts {
         &self.facts
     }
