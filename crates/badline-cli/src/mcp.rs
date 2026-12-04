@@ -238,7 +238,7 @@ impl State {
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "badline", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": "badline M9: C64 (6510 + PLA memory map, cycle-exact CIAs with keyboard matrix/joysticks/TOD, \
-                cycle-stepped VIC-II 6569 with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581/8580 digital part + 6581 filter (8580 filter bypassed) – tools audio, sid_state; true-drive 1541 with D64/G64/SCP read+write, motor/head inertia, seeded RPM wobble and read noise – tool disk, load_file .d64; cartridges – load_file .crt, tool cart; datasette with TAP playback/recording – load_file .tap, tool tape; savestates to .bls files or named slots – tool state) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
+                cycle-stepped VIC-II (PAL 6569/8565, NTSC 6567R8/R56A/8562 – machine_reset preset) with bad lines/BA stalls/all graphics modes/border/sprites with collisions, light pen (tool lightpen, screenshot coordinates), stock ROMs; SID 6581/8580 digital part + 6581 filter (8580 filter bypassed) – tools audio, sid_state; true-drive 1541 with D64/G64/SCP read+write, motor/head inertia, seeded RPM wobble and read noise – tool disk, load_file .d64; cartridges – load_file .crt, tool cart; datasette with TAP playback/recording – load_file .tap, tool tape; savestates to .bls files or named slots – tool state) or a bare 6510 on flat RAM (machine_reset machine=bare). Addresses accept $C000, 0xC000 or decimal. \
                 C64 flow: machine_reset(boot=true) -> load_file(prg, run=true) or type_text -> run -> screen_text or screenshot; keys/joystick/lightpen for direct input; load_file(tune.sid, song) -> audio(seconds, path) records the SID as WAV. \
                 Bare flow: write_memory/load_file -> set_registers(pc) -> step/run -> get_registers/read_memory."
                 }))
@@ -642,10 +642,20 @@ impl State {
                                 self.m.c64()?.set_sid_model(model);
                             }
                         }
-                        if let Some(v) = a.get("vic").and_then(Value::as_str) {
-                            let model = badline_core::c64::vic::VicModel::by_name(v)
-                                .ok_or_else(|| format!("unknown vic model: {v} (6569 or 8565)"))?;
+                        if let Some(v) = a
+                            .get("preset")
+                            .or_else(|| a.get("vic"))
+                            .and_then(Value::as_str)
+                        {
+                            let model = badline_core::c64::vic::VicModel::by_name(v).ok_or_else(
+                                || {
+                                    format!(
+                                        "unknown preset/vic: {v} (c64, c64c, ntsc, ntsc-old, c64c-ntsc or 6569, 8565, 6567R8, 6567R56A, 8562)"
+                                    )
+                                },
+                            )?;
                             self.m.c64()?.set_vic_model(model);
+                            out.push_str(&format!("machine: {}\n", model.preset_label()));
                         }
                         match a.get("board").and_then(Value::as_str) {
                             None => {}
@@ -694,7 +704,7 @@ impl State {
                     .to_string();
                 m.set_audio_rate(rate);
                 let mut samples = Vec::new();
-                let mut left = (seconds * badline_core::PAL_CPU_HZ) as u64;
+                let mut left = (seconds * m.clock_hz() as f64) as u64;
                 while left > 0 {
                     let n = left.min(19_656);
                     m.run_cycles(n);
@@ -821,20 +831,36 @@ impl State {
                     let data = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
                     let tune = badline_core::c64::psid::SidTune::parse(&data)?;
                     let song = a.get("song").map(num).transpose()?.unwrap_or(0) as u16;
+                    // NTSC-only tunes switch a PAL machine to the NTSC preset (#141 S2):
+                    // reset so the KERNAL sets its timers up for 60 Hz.
+                    let mut switched = String::new();
+                    if tune.ntsc_only() && !m.bus.vic.model.is_ntsc() {
+                        let vic = badline_core::c64::vic::VicModel::Mos6567R8;
+                        m.set_vic_model(vic);
+                        m.reset();
+                        if !m.run_until_ready(10_000_000) {
+                            return Err("no READY. after the switch to NTSC".into());
+                        }
+                        switched = format!(
+                            "tune is NTSC-only: machine switched to {} and reset\n",
+                            vic.preset_label()
+                        );
+                    }
                     let driver = m.start_sid_tune(&tune, song)?;
-                    return Ok(format!(
-                        "{} \"{}\" by {} ({}), {} songs (start {}), load ${:04X}-${:04X}, init ${:04X}, play ${:04X}; driver at ${driver:04X}, running – use `audio` to record",
-                        if tune.rsid { "RSID" } else { "PSID" },
-                        tune.name,
-                        tune.author,
-                        tune.released,
-                        tune.songs,
-                        tune.start_song,
-                        tune.load,
-                        tune.end() - 1,
-                        tune.init,
-                        tune.play
-                    ));
+                    return Ok(switched
+                        + &format!(
+                            "{} \"{}\" by {} ({}), {} songs (start {}), load ${:04X}-${:04X}, init ${:04X}, play ${:04X}; driver at ${driver:04X}, running – use `audio` to record",
+                            if tune.rsid { "RSID" } else { "PSID" },
+                            tune.name,
+                            tune.author,
+                            tune.released,
+                            tune.songs,
+                            tune.start_song,
+                            tune.load,
+                            tune.end() - 1,
+                            tune.init,
+                            tune.play
+                        ));
                 }
                 let lower = path.to_ascii_lowercase();
                 if lower.ends_with(".tap") {
@@ -1668,8 +1694,8 @@ fn all_tools() -> Value {
         json!({"type": ["string", "integer"], "description": "Address: $C000, 0xC000 or decimal"});
     json!([
         {"name":"machine_reset","description":"Reset or switch the machine (breakpoints are kept). machine: 'c64' (default if ROMs present) or 'bare'. C64: reset button (RAM kept), power_on=true for a cold start, boot=true runs to READY. and returns the screen. Bare: CPU registers cleared, PC=$0000; clear_memory; hardware_reset runs the 7-cycle reset sequence via $FFFC.",
-         "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"sid":{"type":"string","enum":["6581","8580"],"description":"SID chip revision: 6581 (default at power-on) or 8580"},"vic":{"type":"string","enum":["6569","8565"],"description":"VIC-II revision (PAL): 6569 (default at power-on) or 8565 (C64C: grey dot on color writes, light pen X register one lower)"},"board":{"type":"string","enum":["auto","250407","250469","off"],"description":"Board audio output stage: auto (default; 6581 → 250407, 8580 → 250469) or off (chip output, AC coupled only)"},"digiboost":{"type":"boolean","description":"8580 digi boost (mixer DC hardware mod: $D418 sample playback audible); default off"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
-        {"name":"load_file","description":"Load a binary, .prg, .t64, .tap, .crt, .sid, .d64, .g64, .scp, .p64, .nib or .nbz from the local filesystem. A .tap goes into the datasette at its start; run=true types LOAD, presses PLAY and returns once the load runs (turbo loaders included; plain KERNAL tapes get RUN typed) – tool tape for keys/state. A .crt cartridge is plugged in and the machine reset (it stays in across machine_reset power_on; tool cart shows/ejects it). A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.). A zip/7z holding exactly one medium, or `archive.zip/member` for one of several, is extracted first. Optionally set PC.",
+         "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"sid":{"type":"string","enum":["6581","8580"],"description":"SID chip revision: 6581 (default at power-on) or 8580"},"preset":{"type":"string","enum":["c64","c64c","ntsc","ntsc-old","c64c-ntsc"],"description":"Machine preset: c64 = PAL 6569 (default at power-on), c64c = PAL 8565, ntsc = 6567R8 (65 cycles × 263 lines, 1.0227 MHz, 60 Hz TOD), ntsc-old = 6567R56A (64 × 262), c64c-ntsc = 8562. Sets VIC-II, system clock and mains frequency; use with power_on (+ boot) for a clean start"},"vic":{"type":"string","enum":["6569","8565","6567R8","6567R56A","8562"],"description":"VIC-II chip (same effect as the matching preset): 8565/8562 show the grey dot on color writes and latch the light pen X one lower"},"board":{"type":"string","enum":["auto","250407","250469","off"],"description":"Board audio output stage: auto (default; 6581 → 250407, 8580 → 250469) or off (chip output, AC coupled only)"},"digiboost":{"type":"boolean","description":"8580 digi boost (mixer DC hardware mod: $D418 sample playback audible); default off"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
+        {"name":"load_file","description":"Load a binary, .prg, .t64, .tap, .crt, .sid, .d64, .g64, .scp, .p64, .nib or .nbz from the local filesystem. A .tap goes into the datasette at its start; run=true types LOAD, presses PLAY and returns once the load runs (turbo loaders included; plain KERNAL tapes get RUN typed) – tool tape for keys/state. A .crt cartridge is plugged in and the machine reset (it stays in across machine_reset power_on; tool cart shows/ejects it). A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.; a tune flagged NTSC-only switches a PAL machine to the ntsc preset and resets it). A zip/7z holding exactly one medium, or `archive.zip/member` for one of several, is extracted first. Optionally set PC.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"entry":{"type":"integer"},"device":{"type":"integer","enum":[8,9]}},"required":["path"]}},
         {"name":"cart","description":"C64 expansion-port cartridge: shows the plugged cartridge (type, banks, current bank, GAME/EXROM lines, unsaved flash changes); save=path writes EasyFlash/Retro Replay flash contents as a CRT (overwrite=true to replace an existing file, e.g. the loaded image); eject=true pulls it out and resets. Plug one in with load_file(.crt).",
          "inputSchema":{"type":"object","properties":{"eject":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"}}}},
@@ -1679,7 +1705,7 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"seconds":{"type":"number"},"rate":{"type":"integer"},"path":{"type":"string"}}}},
         {"name":"sid_state","description":"C64: SID registers and internals per voice (accumulator, noise LFSR, waveform output, envelope value/state) plus filter registers.",
          "inputSchema":{"type":"object","properties":{}}},
-        {"name":"screenshot","description":"C64: PNG of the VIC-II output (Colodore palette). Default: last complete frame, crop 'visible' (384x272 incl. border), scale 2. crop 'full' = raw 504x312 incl. blanking, 'window' = 320x200. frames=N runs N more frames first; live=true shows the frame being drawn; path also writes the PNG to disk.",
+        {"name":"screenshot","description":"C64: PNG of the VIC-II output (Colodore palette). Default: last complete frame, crop 'visible' (PAL 384x272, NTSC 384x247 incl. border), scale 2. crop 'full' = raw frame incl. blanking (PAL 504x312, NTSC 520x263), 'window' = 320x200. frames=N runs N more frames first; live=true shows the frame being drawn; path also writes the PNG to disk.",
          "inputSchema":{"type":"object","properties":{"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer","minimum":1,"maximum":8},"frames":{"type":"integer"},"live":{"type":"boolean"},"path":{"type":"string"}}}},
         {"name":"vic_state","description":"C64: VIC-II internals (raster line/cycle, bad line, BA, display/idle state, VC/RC/VMLI, IRQ, sprite DMA/display/MCBASE/pointers/collisions) and registers $D000-$D02E.",
          "inputSchema":{"type":"object","properties":{}}},

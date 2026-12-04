@@ -680,7 +680,7 @@ impl Ui {
                 };
                 ui.scope_builder(builder(nav), |ui| {
                     ui.set_clip_rect(nav);
-                    self.nav(ui)
+                    self.nav(ui, cfg, v)
                 });
                 ui.scope_builder(builder(main.shrink(14.0)), |ui| {
                     ui.set_clip_rect(main.shrink(4.0));
@@ -697,7 +697,7 @@ impl Ui {
             });
     }
 
-    fn nav(&mut self, ui: &mut egui::Ui) {
+    fn nav(&mut self, ui: &mut egui::Ui, cfg: &Config, v: &View) {
         Frame::new()
             .fill(Color32::from_black_alpha(60))
             .corner_radius(CornerRadius {
@@ -712,9 +712,13 @@ impl Ui {
                 ui.set_min_height(ui.available_height());
                 ui.label(px("BADLINE", 20.0).color(Color32::WHITE));
                 ui.label(
-                    RichText::new("C64 · PAL 6569R3 · 6581")
-                        .size(10.0)
-                        .color(MUTED),
+                    RichText::new(format!(
+                        "{} · {}",
+                        v.status.model.preset_label(),
+                        cfg.machine.sid
+                    ))
+                    .size(10.0)
+                    .color(MUTED),
                 );
                 ui.add_space(10.0);
                 for (page, name) in Page::NAV {
@@ -1241,7 +1245,13 @@ impl Ui {
     }
 
     fn machine_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
-        heading(ui, "Machine", "PAL C64 · 6510 · VIC-II 6569R3 · CIA 6526");
+        let running = v.status.model;
+        let sub = format!(
+            "{} · 6510 · VIC-II {} · CIA 6526",
+            running.preset_label(),
+            running.name()
+        );
+        heading(ui, "Machine", &sub);
         self.system_check(ui, v);
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -1320,14 +1330,26 @@ impl Ui {
             .color(MUTED),
         );
         ui.add_space(10.0);
-        heading(ui, "VIC-II", "takes effect at the next power cycle");
+        heading(
+            ui,
+            "Machine preset",
+            "VIC-II, clock and mains – takes effect at the next power cycle",
+        );
         let mut vic = cfg.machine.vic_model();
         let mut changed = false;
-        for (m, text) in [
-            (VicModel::Mos6569, "6569 – original C64"),
-            (VicModel::Mos8565, "8565 – C64C (grey dots on color writes)"),
-        ] {
+        for m in VicModel::ALL {
+            let note = match m {
+                VicModel::Mos6569 => "original C64, 50 Hz",
+                VicModel::Mos8565 => "C64C – grey dots on color writes",
+                VicModel::Mos6567R8 => "USA/Japan, 1.0227 MHz, 60 Hz",
+                VicModel::Mos6567R56A => "early NTSC breadbin, 64 cycles per line",
+                VicModel::Mos8562 => "NTSC C64C – grey dots",
+            };
+            let text = format!("{} – {note}", m.preset_label());
             changed |= ui.radio_value(&mut vic, m, text).changed();
+        }
+        if running != vic {
+            ui.label(RichText::new(format!("running: {}", running.preset_label())).color(MUTED));
         }
         if changed {
             cfg.machine.vic = vic.name().into();
@@ -1416,7 +1438,16 @@ impl Ui {
     }
 
     fn video_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
-        heading(ui, "Video", "PAL pixel aspect 0.9365, sharp scaling");
+        let aspect = super::geometry::aspect(v.status.model);
+        let sub = format!(
+            "{} pixel aspect {aspect}, sharp scaling",
+            if v.status.model.is_ntsc() {
+                "NTSC"
+            } else {
+                "PAL"
+            }
+        );
+        heading(ui, "Video", &sub);
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.label("Picture");

@@ -54,15 +54,26 @@ pub const PEPTO: [[u8; 3]; 16] = [
     [0x95, 0x95, 0x95],
 ];
 
-/// Palette names for frontends, default first.
-pub const NAMES: [&str; 2] = ["colodore", "pepto"];
+/// Palette names for frontends, default first. Frontends may treat "colodore" as
+/// "the Colodore model for the machine's video standard" (see [`for_machine`]).
+pub const NAMES: [&str; 3] = ["colodore", "colodore-ntsc", "pepto"];
 
 /// RGB values of a named palette (see [`NAMES`]).
 pub fn by_name(name: &str) -> Option<[[u8; 3]; 16]> {
     match name {
         "colodore" => Some(colodore(PaletteParams::default())),
+        "colodore-ntsc" => Some(colodore_ntsc(PaletteParams::default())),
         "pepto" => Some(PEPTO),
         _ => None,
+    }
+}
+
+/// A named palette for a machine: "colodore" follows the video standard (NTSC
+/// machines get [`colodore_ntsc`]), the other names are taken as they are.
+pub fn for_machine(name: &str, ntsc: bool) -> Option<[[u8; 3]; 16]> {
+    match name {
+        "colodore" if ntsc => by_name("colodore-ntsc"),
+        n => by_name(n),
     }
 }
 
@@ -84,8 +95,26 @@ impl Default for PaletteParams {
     }
 }
 
-/// Compute the 16 RGB colors.
+/// Compute the 16 RGB colors (PAL).
 pub fn colodore(p: PaletteParams) -> [[u8; 3]; 16] {
+    colodore_with(p, PAL_GAMMA)
+}
+
+/// The Colodore model decoded for an NTSC set (#141 S2c, derived – no published
+/// NTSC measurement, verify): the VIC-II puts out the same luma levels and the same
+/// hue wheel relative to the colour burst on both standards, and YIQ decoding is a
+/// rotation of the same UV plane, so hue and saturation stay; what differs is the
+/// display gamma the standard assumes (System M: 2.2 instead of PAL's 2.8), which
+/// lifts the mid tones.
+pub fn colodore_ntsc(p: PaletteParams) -> [[u8; 3]; 16] {
+    colodore_with(p, NTSC_GAMMA)
+}
+
+/// CRT gamma of the video standards.
+const PAL_GAMMA: f64 = 2.8;
+const NTSC_GAMMA: f64 = 2.2;
+
+fn colodore_with(p: PaletteParams, crt_gamma: f64) -> [[u8; 3]; 16] {
     const SECTOR: f64 = 360.0 / 16.0;
     const ORIGIN: f64 = SECTOR / 2.0;
     const SCREEN: f64 = 1.0 / 5.0;
@@ -106,15 +135,15 @@ pub fn colodore(p: PaletteParams) -> [[u8; 3]; 16] {
         let r = y + 1.140 * v;
         let g = y - 0.396 * u - 0.581 * v;
         let b = y + 2.029 * u;
-        *rgb = [r, g, b].map(gamma);
+        *rgb = [r, g, b].map(|c| gamma(c, crt_gamma));
     }
     out
 }
 
-/// PAL CRT gamma (2.8) to sRGB (2.2), clamped to 0..255.
-fn gamma(c: f64) -> u8 {
+/// CRT gamma (PAL 2.8, NTSC 2.2) to sRGB (2.2), clamped to 0..255.
+fn gamma(c: f64, crt: f64) -> u8 {
     let c = c.clamp(0.0, 255.0) / 255.0;
-    (255.0 * c.powf(2.8 / 2.2)).round() as u8
+    (255.0 * c.powf(crt / 2.2)).round() as u8
 }
 
 #[cfg(test)]
@@ -138,5 +167,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ntsc_variant_keeps_black_white_and_hue_order() {
+        let (pal, ntsc) = (
+            colodore(PaletteParams::default()),
+            colodore_ntsc(PaletteParams::default()),
+        );
+        assert_eq!(ntsc[0], pal[0]);
+        assert_eq!(ntsc[1], pal[1]);
+        for i in 2..16 {
+            // Mid tones are lifted, never darkened.
+            assert!((0..3).all(|c| ntsc[i][c] >= pal[i][c]), "{i}");
+        }
+        assert_eq!(for_machine("colodore", true), Some(ntsc));
+        assert_eq!(for_machine("colodore", false), Some(pal));
+        assert_eq!(for_machine("pepto", true), Some(PEPTO));
     }
 }

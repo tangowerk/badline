@@ -75,7 +75,8 @@ pub struct VideoConfig {
     pub osd: bool,
     /// Display telemetry box in the picture (strategy, rates, jitter, speed).
     pub telemetry: bool,
-    /// Colour palette ("colodore" or "pepto").
+    /// Colour palette: "colodore" (the model for the machine's video standard),
+    /// "colodore-ntsc" (always the NTSC decoding) or "pepto".
     pub palette: String,
     /// Folder for screenshots (Ctrl+F11); none = [`default_screenshot_dir`].
     pub screenshot_dir: Option<PathBuf>,
@@ -190,7 +191,9 @@ impl InputConfig {
 pub struct MachineConfig {
     /// SID chip: "6581" or "8580" (applied at the next power cycle).
     pub sid: String,
-    /// VIC-II: "6569" or "8565" (applied at the next power cycle).
+    /// VIC-II chip = machine preset: "6569" (C64 PAL), "8565" (C64C PAL), "6567R8"
+    /// (NTSC), "6567R56A" (NTSC old), "8562" (C64C NTSC); applied at the next power
+    /// cycle (the GUI remembers the last preset).
     pub vic: String,
     /// Save the machine on quit and continue there at the next start without a file.
     pub resume: bool,

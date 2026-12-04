@@ -10,12 +10,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use badline_core::PAL_CPU_HZ;
 use badline_core::c64::C64;
 use badline_core::c64::kernal::ascii_to_petscii;
 use badline_core::c64::roms::Roms;
 use badline_core::c64::sid::{Board, SidModel};
-use badline_core::c64::vic::{FB_HEIGHT, FB_WIDTH};
+use badline_core::c64::vic::VicModel;
 use badline_core::drive::DosRom;
 use badline_core::media::Disk;
 use badline_core::vdrive::{Storage, VDrive};
@@ -35,8 +34,6 @@ pub const AUDIO_LATENCY: Duration = Duration::from_millis(20);
 const CHUNK: u64 = 985;
 /// Falling this far behind the schedule re-bases it instead of racing (s).
 const MAX_LAG: f64 = 0.1;
-/// Cycles per PAL frame.
-const FRAME_CYCLES: f64 = 312.0 * 63.0;
 /// Frames published at most this often in warp.
 const WARP_FRAME_INTERVAL: Duration = Duration::from_millis(15);
 /// Frames kept for the render thread (blending needs two around the display time).
@@ -48,7 +45,8 @@ const AUTOSTART_MAX_CYCLES: u64 = 600_000_000;
 /// Give up loading a file from the directory list after ~1 min.
 const LOAD_MAX_CYCLES: u64 = 60_000_000;
 
-/// A finished VIC-II frame (raw 504×312 color indices).
+/// A finished VIC-II frame (color indices; rows rotated per
+/// [`geometry::rotation`](super::geometry::rotation) of its model).
 pub struct Frame {
     /// Unique per published frame (texture cache key).
     pub seq: u64,
@@ -56,7 +54,19 @@ pub struct Frame {
     pub n: u64,
     /// Completion time relative to [`Shared::epoch`] (wall clock).
     pub at: Duration,
+    /// VIC-II revision that drew it (geometry, crop, aspect).
+    pub model: VicModel,
     pub pixels: Box<[u8]>,
+}
+
+impl Frame {
+    pub fn width(&self) -> usize {
+        self.model.timing().fb_width
+    }
+
+    pub fn height(&self) -> usize {
+        self.model.timing().lines as usize
+    }
 }
 
 /// One directory entry for the drive page.
@@ -112,6 +122,8 @@ impl DriveStatus {
 /// Snapshot of the emulation for the UI.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
+    /// VIC-II revision (= machine preset) of the running machine.
+    pub model: VicModel,
     pub drives: [DriveStatus; 2],
     pub dos_rom: bool,
     pub has_audio: bool,
@@ -377,6 +389,13 @@ pub struct Emu {
     /// Frame being emulated (pacing schedule number) and the cycle it started at.
     frame_no: u64,
     frame_start: u64,
+    /// Model the pacing is set up for, its cycles per frame and clock (Hz).
+    model: VicModel,
+    frame_cycles: f64,
+    clock_hz: f64,
+    /// Preset forced by the last opened file (NTSC-only PSID tune) instead of
+    /// `setup.vic`, until another file is opened.
+    model_override: Option<VicModel>,
     /// Effective warp (user's F10 or a running autostart).
     warp: bool,
     user_warp: bool,
@@ -435,6 +454,10 @@ impl Emu {
             shared,
             frame_no: 0,
             frame_start: 0,
+            model: VicModel::Mos6569,
+            frame_cycles: 312.0 * 63.0,
+            clock_hz: badline_core::PAL_CPU_HZ,
+            model_override: None,
             warp: false,
             user_warp: false,
             autostart: None,
@@ -457,8 +480,40 @@ impl Emu {
             states_gen: 0,
         };
         emu.power_cycle();
+        emu.check_model();
         emu.rebase();
         emu
+    }
+
+    /// Machine model as it should be powered on (setup or a file's override).
+    fn wanted_model(&self) -> VicModel {
+        self.model_override.unwrap_or(self.setup.vic)
+    }
+
+    /// Follow a model change of the running machine (power cycle with another
+    /// preset, state load, display setup, MCP): pacing frame length, speed clock and
+    /// the display sync's target.
+    fn check_model(&mut self) {
+        let model = self.c64.bus.vic.model;
+        if model == self.model {
+            return;
+        }
+        self.model = model;
+        let t = model.timing();
+        self.frame_cycles = t.lines as f64 * t.cycles as f64;
+        self.clock_hz = if model.is_ntsc() {
+            badline_core::NTSC_CPU_HZ
+        } else {
+            badline_core::PAL_CPU_HZ
+        };
+        let now = self.shared.now();
+        self.shared
+            .sync
+            .lock()
+            .unwrap()
+            .set_target(crate::timing::Target::of(model), now);
+        self.frame_start = self.c64.cpu.cycles;
+        self.rebase();
     }
 
     /// Run until `Cmd::Quit` or the sender is gone.
@@ -516,12 +571,15 @@ impl Emu {
     /// state. Saving never changes the running machine.
     fn save_state(&mut self, resume: bool) -> Result<String, String> {
         let data = self.c64.save_state();
-        let crop = crate::screenshot::Crop::by_name("visible")?;
-        let preview = crate::screenshot::png(&self.c64.bus.vic.last_frame[..], crop, 1)?;
+        let t = self.c64.bus.vic.timing();
+        let crop = crate::screenshot::Crop::for_timing("visible", t)?;
+        let preview =
+            crate::screenshot::png_of(&self.c64.bus.vic.last_frame[..], t.fb_width, crop, 1)?;
         let meta = Meta {
             program: self.program_name(),
             saved_ms: states::now_ms(),
             cycles: self.c64.cpu.cycles,
+            machine: self.c64.bus.vic.model.preset().into(),
             note: String::new(),
             media: MediaPaths {
                 drive8: abs(&self.media[0]),
@@ -607,9 +665,10 @@ impl Emu {
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                 }
             }
+            self.check_model();
             if !self.warp {
                 let frac = (self.c64.cpu.cycles.saturating_sub(self.frame_start) as f64
-                    / FRAME_CYCLES)
+                    / self.frame_cycles)
                     .min(1.0);
                 let (due, speed) = {
                     let s = self.shared.sync.lock().unwrap();
@@ -642,7 +701,7 @@ impl Emu {
             let dt = stat_t.elapsed();
             if dt >= Duration::from_millis(500) {
                 let cycles = self.c64.cpu.cycles - stat_cycles;
-                let permille = cycles as f64 / PAL_CPU_HZ / dt.as_secs_f64() * 1000.0;
+                let permille = cycles as f64 / self.clock_hz / dt.as_secs_f64() * 1000.0;
                 self.shared.speed.store(permille as u32, Ordering::Relaxed);
                 if stats {
                     eprintln!(
@@ -730,7 +789,11 @@ impl Emu {
             seq: self.seq,
             n: self.frame_no - 1,
             at: self.shared.epoch.elapsed(),
-            pixels: self.c64.bus.vic.last_frame[..].into(),
+            model: self.c64.bus.vic.model,
+            pixels: super::geometry::frame_pixels(
+                &self.c64.bus.vic.last_frame[..],
+                self.c64.bus.vic.timing(),
+            ),
         });
         let mut q = self.shared.frames.lock().unwrap();
         q.push_back(frame);
@@ -754,6 +817,7 @@ impl Emu {
             return;
         }
         let mut s = Status {
+            model: self.c64.bus.vic.model,
             dos_rom: self.setup.dos.is_some(),
             has_audio: self.audio.has_device(),
             audio_rate: self.audio.rate,
@@ -1036,6 +1100,7 @@ impl Emu {
             }
             Cmd::Vic(model) => {
                 self.setup.vic = model;
+                self.model_override = None;
                 Ok(())
             }
             Cmd::Board(board) => {
@@ -1142,7 +1207,8 @@ impl Emu {
         }
         let mut c = C64::new(self.setup.roms.clone());
         c.set_sid_model(self.setup.sid);
-        c.set_vic_model(self.setup.vic);
+        // The test machine runs at the user's machine's frame rate.
+        c.set_vic_model(self.c64.bus.vic.model);
         c.set_sid_board(self.setup.board);
         c.set_sid_digiboost(self.setup.digiboost);
         if !c.run_until_ready(6_000_000) {
@@ -1238,7 +1304,7 @@ impl Emu {
             self.c64.bus.set_cartridge(Some(*c));
         }
         self.c64.set_sid_model(self.setup.sid);
-        self.c64.set_vic_model(self.setup.vic);
+        self.c64.set_vic_model(self.wanted_model());
         self.c64.set_sid_board(self.setup.board);
         self.c64.set_sid_digiboost(self.setup.digiboost);
         for (i, d) in self.setup.ports.into_iter().enumerate() {
@@ -1502,6 +1568,7 @@ impl Emu {
     fn open(&mut self, path: &Path) -> Result<(), String> {
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         self.program = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+        self.model_override = None;
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -1540,7 +1607,15 @@ impl Emu {
                     AutoFile::Disk(disk)
                 }
             }
-            "sid" => AutoFile::Sid(badline_core::c64::psid::SidTune::parse(&data)?),
+            "sid" => {
+                let tune = badline_core::c64::psid::SidTune::parse(&data)?;
+                // NTSC-only tunes run on the NTSC preset (#141 S2), the others on
+                // the chosen one.
+                if tune.ntsc_only() && !self.setup.vic.is_ntsc() {
+                    self.model_override = Some(VicModel::Mos6567R8);
+                }
+                AutoFile::Sid(tune)
+            }
             "tap" => {
                 let tap = badline_core::media::tap::Tap::parse(&data)?;
                 self.tape_path = Some(path.to_path_buf());
@@ -1553,6 +1628,12 @@ impl Emu {
             self.media[0] = Some(path.to_path_buf());
         }
         self.shared.message.lock().unwrap().take();
+        if let Some(m) = self.model_override {
+            self.shared.notice(format!(
+                "NTSC-only tune – runs on the {} preset",
+                m.preset_label()
+            ));
+        }
         self.autostart = Some(Autostart {
             file: Some(file),
             load_cmd: None,
@@ -1569,6 +1650,7 @@ impl Emu {
 
     /// Autostart entry `n` of a T64 archive (injected like a PRG).
     fn open_t64(&mut self, path: &Path, n: usize) -> Result<(), String> {
+        self.model_override = None;
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         let t = badline_core::media::t64::T64::parse(&data)?;
         let e = t
@@ -1641,7 +1723,7 @@ impl Emu {
                     }
                     let t0 = since.unwrap_or(m.cpu.cycles);
                     a.tape = TapeStage::Loading(Some(t0));
-                    let off = (m.cpu.cycles - t0) as f64 / PAL_CPU_HZ;
+                    let off = (m.cpu.cycles - t0) as f64 / m.clock_hz() as f64;
                     // A plain KERNAL tape ends at READY. below the LOAD line: RUN.
                     if basic_idle(m) && m.bus.ram[0xC6] == 0 && off > 0.5 {
                         let screen = m.screen_text();
@@ -1854,10 +1936,6 @@ struct Autostart {
 fn latency_samples(rate: u32) -> usize {
     (rate as f64 * AUDIO_LATENCY.as_secs_f64()) as usize
 }
-
-/// Frame buffer geometry re-exported for the renderer.
-pub const FRAME_W: usize = FB_WIDTH;
-pub const FRAME_H: usize = FB_HEIGHT;
 
 /// Start the emulation thread.
 pub fn spawn(

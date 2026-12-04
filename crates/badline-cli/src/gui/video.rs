@@ -2,21 +2,28 @@
 
 use std::sync::Arc;
 
-use badline_core::c64::palette::{PaletteParams, colodore};
+use badline_core::c64::palette::{PaletteParams, colodore, for_machine};
 use egui_wgpu::wgpu;
 use egui_winit::winit::window::Window;
 
-use super::emu::{FRAME_H, FRAME_W, Frame};
+use badline_core::c64::vic::VicModel;
+
+use super::emu::Frame;
+use super::geometry::{self, MAX_H, MAX_W};
 use crate::screenshot::Crop;
 use crate::timing::bfi::{self, Light};
 
-/// PAL pixel aspect ratio (width / height of one C64 pixel).
-pub const PAL_ASPECT: f64 = 0.9365;
-
 /// Picture rectangle `(x, y, w, h)` in a `win_w × win_h` window: as large as fits at
-/// PAL aspect, centred; with `integer` the vertical scale is a whole number (if ≥ 1).
-pub fn fit_picture(win_w: u32, win_h: u32, crop: Crop, integer: bool) -> (f32, f32, f32, f32) {
-    let (cw, ch) = (crop.w as f64 * PAL_ASPECT, crop.h as f64);
+/// the pixel aspect `aspect`, centred; with `integer` the vertical scale is a whole
+/// number (if ≥ 1).
+pub fn fit_picture(
+    win_w: u32,
+    win_h: u32,
+    crop: Crop,
+    aspect: f64,
+    integer: bool,
+) -> (f32, f32, f32, f32) {
+    let (cw, ch) = (crop.w as f64 * aspect, crop.h as f64);
     let mut k = (win_w as f64 / cw).min(win_h as f64 / ch);
     if integer && k >= 1.0 {
         k = k.floor();
@@ -59,10 +66,16 @@ pub struct Renderer {
     /// Frame sequence number held by each texture.
     loaded: [u64; 2],
     palette: [[f32; 4]; 16],
+    /// Palette by name (`palette::NAMES`) and the (name, NTSC) it was computed for.
+    palette_name: String,
+    palette_for: (String, bool),
     /// The surface stores sRGB-encoded colours with automatic conversion (the
     /// shader works in linear light).
     srgb: bool,
-    pub crop: Crop,
+    /// Picture area by name (visible, full, window); its rectangle follows the
+    /// model of the frame shown last.
+    pub crop_name: String,
+    model: VicModel,
     pub integer: bool,
     /// Physical pixels at the bottom kept free for a panel (display setup): the
     /// picture fits into the rest.
@@ -80,7 +93,11 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub async fn new(window: Arc<Window>, crop: Crop) -> Result<Renderer, String> {
+    pub async fn new(
+        window: Arc<Window>,
+        crop_name: String,
+        model: VicModel,
+    ) -> Result<Renderer, String> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(
                 Box::new(Arc::clone(&window)),
@@ -151,8 +168,8 @@ impl Renderer {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: wgpu::Extent3d {
-                    width: FRAME_W as u32,
-                    height: FRAME_H as u32,
+                    width: MAX_W as u32,
+                    height: MAX_H as u32,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -211,16 +228,32 @@ impl Renderer {
             textures,
             loaded: [0; 2],
             palette,
+            palette_name: "colodore".into(),
+            palette_for: ("colodore".into(), false),
             srgb,
-            crop,
+            crop_name,
+            model,
             integer: false,
             reserve_bottom: 0,
         })
     }
 
-    /// Switch the colour palette (RGB values; see `palette::by_name`).
-    pub fn set_palette(&mut self, rgb: [[u8; 3]; 16]) {
+    /// Switch the colour palette by name (`palette::NAMES`; "colodore" follows the
+    /// video standard of the frames shown).
+    pub fn set_palette(&mut self, name: &str) {
+        self.palette_name = name.into();
+        self.refresh_palette();
+    }
+
+    fn refresh_palette(&mut self) {
+        let key = (self.palette_name.clone(), self.model.is_ntsc());
+        if key == self.palette_for {
+            return;
+        }
+        let rgb =
+            for_machine(&key.0, key.1).unwrap_or_else(|| for_machine("colodore", key.1).unwrap());
         self.palette = shader_palette(rgb, self.config.format.is_srgb());
+        self.palette_for = key;
     }
 
     pub fn resize(&mut self, w: u32, h: u32) {
@@ -256,16 +289,27 @@ impl Renderer {
             &frame.pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(FRAME_W as u32),
-                rows_per_image: Some(FRAME_H as u32),
+                bytes_per_row: Some(frame.width() as u32),
+                rows_per_image: Some(frame.height() as u32),
             },
             wgpu::Extent3d {
-                width: FRAME_W as u32,
-                height: FRAME_H as u32,
+                width: frame.width() as u32,
+                height: frame.height() as u32,
                 depth_or_array_layers: 1,
             },
         );
         self.loaded[slot] = frame.seq;
+    }
+
+    /// Picture area in the frames of the model shown last.
+    pub fn crop(&self) -> Crop {
+        geometry::crop(&self.crop_name, self.model)
+            .unwrap_or_else(|_| geometry::crop("visible", self.model).unwrap())
+    }
+
+    /// Pixel aspect of the model shown last.
+    pub fn aspect(&self) -> f64 {
+        geometry::aspect(self.model)
     }
 
     pub fn max_texture_side(&self) -> usize {
@@ -310,26 +354,32 @@ impl Renderer {
             bfi::Mode::Bfi => 1.0,
             bfi::Mode::Scan => 2.0,
         };
+        // Frames of another model (a preset switch) are not blended into the new
+        // geometry.
+        let older = if older.model == newer.model {
+            older
+        } else {
+            newer
+        };
         self.upload(0, older);
         self.upload(1, newer);
+        self.model = newer.model;
+        self.refresh_palette();
+        let crop = self.crop();
         let (x, y, vw, vh) = fit_picture(
             self.config.width,
             self.config
                 .height
                 .saturating_sub(self.reserve_bottom)
                 .max(self.config.height / 3),
-            self.crop,
+            crop,
+            self.aspect(),
             self.integer,
         );
         let u = Uniforms {
-            crop: [
-                self.crop.x as f32,
-                self.crop.y as f32,
-                self.crop.w as f32,
-                self.crop.h as f32,
-            ],
+            crop: [crop.x as f32, crop.y as f32, crop.w as f32, crop.h as f32],
             view: [x, y, vw, vh],
-            params: [w, vw / self.crop.w as f32, vh / self.crop.h as f32, 0.0],
+            params: [w, vw / crop.w as f32, vh / crop.h as f32, 0.0],
             bfi: [mode, light.phase as f32, light.k as f32, light.lit as f32],
             bfi2: [
                 light.gain(compensation),
@@ -427,17 +477,18 @@ mod tests {
 
     #[test]
     fn picture_fits_at_pal_aspect() {
+        use super::geometry::PAL_ASPECT;
         let crop = Crop::by_name("visible").unwrap();
         // Wide window: height limits, picture centred horizontally.
-        let (x, y, w, h) = fit_picture(1920, 1080, crop, false);
+        let (x, y, w, h) = fit_picture(1920, 1080, crop, PAL_ASPECT, false);
         assert_eq!((y, h), (0.0, 1080.0));
         assert!((w as f64 / h as f64 - 384.0 * PAL_ASPECT / 272.0).abs() < 0.01);
         assert_eq!(x, ((1920.0 - w) / 2.0).floor());
         // Integer scaling: 1080 / 272 = 3.97 → 3×.
-        let (_, _, _, h) = fit_picture(1920, 1080, crop, true);
+        let (_, _, _, h) = fit_picture(1920, 1080, crop, PAL_ASPECT, true);
         assert_eq!(h, 816.0);
         // Narrow window: width limits.
-        let (x, _, w, _) = fit_picture(400, 1000, crop, false);
+        let (x, _, w, _) = fit_picture(400, 1000, crop, PAL_ASPECT, false);
         assert_eq!((x, w), (0.0, 400.0));
     }
 }

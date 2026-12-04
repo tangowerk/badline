@@ -440,14 +440,50 @@ impl VicModel {
         self.timing().lines != PAL.lines
     }
 
+    /// Chip or machine preset name (`c64`, `c64c`, `ntsc`, `ntsc-old`, `c64c-ntsc`;
+    /// case-insensitive).
     pub fn by_name(s: &str) -> Option<VicModel> {
-        match s {
-            "6569" | "old" => Some(VicModel::Mos6569),
-            "8565" | "new" => Some(VicModel::Mos8565),
-            "6567R8" | "6567" | "ntsc" => Some(VicModel::Mos6567R8),
-            "6567R56A" | "r56a" | "ntscold" => Some(VicModel::Mos6567R56A),
-            "8562" | "ntscnew" => Some(VicModel::Mos8562),
+        match s.to_ascii_lowercase().as_str() {
+            "6569" | "old" | "c64" | "pal" => Some(VicModel::Mos6569),
+            "8565" | "new" | "c64c" => Some(VicModel::Mos8565),
+            "6567r8" | "6567" | "ntsc" | "c64-ntsc" => Some(VicModel::Mos6567R8),
+            "6567r56a" | "r56a" | "ntscold" | "ntsc-old" | "c64-ntsc-old" => {
+                Some(VicModel::Mos6567R56A)
+            }
+            "8562" | "ntscnew" | "c64c-ntsc" => Some(VicModel::Mos8562),
             _ => None,
+        }
+    }
+
+    /// All revisions in preset order (PAL first).
+    pub const ALL: [VicModel; 5] = [
+        VicModel::Mos6569,
+        VicModel::Mos8565,
+        VicModel::Mos6567R8,
+        VicModel::Mos6567R56A,
+        VicModel::Mos8562,
+    ];
+
+    /// Machine preset built around this chip (#141: a preset sets the VIC, the system
+    /// clock and the mains frequency; SID and CIA stay separate options).
+    pub fn preset(self) -> &'static str {
+        match self {
+            VicModel::Mos6569 => "c64",
+            VicModel::Mos8565 => "c64c",
+            VicModel::Mos6567R8 => "ntsc",
+            VicModel::Mos6567R56A => "ntsc-old",
+            VicModel::Mos8562 => "c64c-ntsc",
+        }
+    }
+
+    /// Human-readable preset name.
+    pub fn preset_label(self) -> &'static str {
+        match self {
+            VicModel::Mos6569 => "C64 PAL (6569)",
+            VicModel::Mos8565 => "C64C PAL (8565)",
+            VicModel::Mos6567R8 => "C64 NTSC (6567R8)",
+            VicModel::Mos6567R56A => "C64 NTSC old (6567R56A)",
+            VicModel::Mos8562 => "C64C NTSC (8562)",
         }
     }
 }
@@ -459,16 +495,10 @@ impl crate::state::Field for VicModel {
             *self = VicModel::Mos6569;
             return;
         }
-        const ALL: [VicModel; 5] = [
-            VicModel::Mos6569,
-            VicModel::Mos8565,
-            VicModel::Mos6567R8,
-            VicModel::Mos6567R56A,
-            VicModel::Mos8562,
-        ];
-        let t = s.tag(*self as u8, ALL.len() as u8);
+        // Tags follow the declaration order (format 4: NTSC chips may appear).
+        let t = s.tag(*self as u8, VicModel::ALL.len() as u8);
         if s.loading() {
-            *self = ALL[t as usize];
+            *self = VicModel::ALL[t as usize];
         }
     }
 }

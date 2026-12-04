@@ -30,6 +30,9 @@ pub struct Meta {
     pub saved_ms: u64,
     /// Emulated time since the machine's power-on, in CPU cycles.
     pub cycles: u64,
+    /// Machine preset (`VicModel::preset`; empty in states saved before #141 S2c =
+    /// a PAL machine).
+    pub machine: String,
     pub note: String,
     pub media: MediaPaths,
     /// badline version that wrote the state.
@@ -37,9 +40,19 @@ pub struct Meta {
 }
 
 impl Meta {
-    /// Emulated play time in seconds (PAL clock).
+    /// The state's machine runs at the NTSC clock.
+    pub fn ntsc(&self) -> bool {
+        badline_core::c64::vic::VicModel::by_name(&self.machine).is_some_and(|m| m.is_ntsc())
+    }
+
+    /// Emulated play time in seconds (at the machine's clock).
     pub fn play_seconds(&self) -> f64 {
-        self.cycles as f64 / badline_core::PAL_CPU_HZ
+        let hz = if self.ntsc() {
+            badline_core::NTSC_CPU_HZ
+        } else {
+            badline_core::PAL_CPU_HZ
+        };
+        self.cycles as f64 / hz
     }
 }
 

@@ -10,6 +10,7 @@
 pub mod config;
 pub mod display;
 pub mod emu;
+pub mod geometry;
 pub mod hotkeys;
 pub mod keymap;
 pub mod pads;
@@ -69,6 +70,8 @@ pub struct Options {
     pub file: Option<PathBuf>,
     pub roms: Option<PathBuf>,
     pub crop: Option<String>,
+    /// Machine preset (`VicModel::by_name`) for this session.
+    pub machine: Option<String>,
     pub no_anti_stutter: bool,
     pub integer_scale: bool,
     /// Serve MCP on the running machine at this address.
@@ -86,6 +89,11 @@ pub fn run(opts: Options) -> Result<(), String> {
     if let Some(c) = &opts.crop {
         Crop::by_name(c)?;
         cfg.video.crop = c.clone();
+    }
+    if let Some(m) = &opts.machine {
+        let model = badline_core::c64::vic::VicModel::by_name(m)
+            .ok_or_else(|| format!("unknown machine preset {m}"))?;
+        cfg.machine.vic = model.name().into();
     }
     if opts.no_anti_stutter {
         cfg.video.anti_stutter = false;
@@ -176,6 +184,7 @@ pub fn run(opts: Options) -> Result<(), String> {
 #[derive(Default)]
 struct Overrides {
     crop: Option<String>,
+    vic: Option<String>,
     anti_stutter: Option<bool>,
     integer: Option<bool>,
 }
@@ -183,6 +192,11 @@ struct Overrides {
 fn session_overrides(o: &Options) -> Overrides {
     Overrides {
         crop: o.crop.clone(),
+        vic: o
+            .machine
+            .as_deref()
+            .and_then(badline_core::c64::vic::VicModel::by_name)
+            .map(|m| m.name().to_string()),
         anti_stutter: o.no_anti_stutter.then_some(false),
         integer: o.integer_scale.then_some(true),
     }
@@ -365,6 +379,9 @@ impl App {
         if self.session.crop.as_ref() == Some(&c.video.crop) {
             c.video.crop = self.file_cfg.video.crop.clone();
         }
+        if self.session.vic.as_ref() == Some(&c.machine.vic) {
+            c.machine.vic = self.file_cfg.machine.vic.clone();
+        }
         if self.session.anti_stutter == Some(c.video.anti_stutter) {
             c.video.anti_stutter = self.file_cfg.video.anti_stutter;
         }
@@ -379,9 +396,11 @@ impl App {
     /// Push config values into the renderer and keyboard.
     fn apply_config(&mut self) {
         if let Some(r) = &mut self.renderer {
-            r.crop = Crop::by_name(&self.cfg.video.crop).unwrap_or(r.crop);
+            if Crop::by_name(&self.cfg.video.crop).is_ok() {
+                r.crop_name = self.cfg.video.crop.clone();
+            }
             r.integer = self.cfg.video.integer_scale;
-            r.set_palette(palette_rgb(&self.cfg.video.palette));
+            r.set_palette(&self.cfg.video.palette);
         }
         let prefs = crate::timing::Prefs {
             mode_switch: self.cfg.display.match_refresh
@@ -958,15 +977,17 @@ impl App {
         let Some(frame) = self.shared.frames.lock().unwrap().back().cloned() else {
             return;
         };
-        let crop = Crop::by_name(&self.cfg.video.crop).unwrap_or(Crop::by_name("visible").unwrap());
+        let crop = geometry::crop(&self.cfg.video.crop, frame.model)
+            .unwrap_or_else(|_| geometry::crop("visible", frame.model).unwrap());
         let dir = self.cfg.video.screenshot_dir();
-        let rgb = palette_rgb(&self.cfg.video.palette);
-        let res = crate::screenshot::png_with(&frame.pixels, crop, 1, rgb).and_then(|png| {
-            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            let path = config::next_screenshot(&dir);
-            std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
-            Ok(path)
-        });
+        let rgb = palette_rgb(&self.cfg.video.palette, frame.model.is_ntsc());
+        let res = crate::screenshot::png_stride(&frame.pixels, frame.width(), crop, 1, rgb)
+            .and_then(|png| {
+                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                let path = config::next_screenshot(&dir);
+                std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok(path)
+            });
         self.shared.notice(match res {
             Ok(p) => format!("screenshot: {}", p.display()),
             Err(e) => format!("screenshot failed: {e}"),
@@ -1700,10 +1721,15 @@ impl ApplicationHandler for App {
         if self.renderer.is_some() {
             return;
         }
-        let crop = Crop::by_name(&self.cfg.video.crop)
-            .unwrap_or_else(|_| Crop::by_name("visible").unwrap());
+        let model = self.cfg.machine.vic_model();
+        let crop_name = if Crop::by_name(&self.cfg.video.crop).is_ok() {
+            self.cfg.video.crop.clone()
+        } else {
+            "visible".to_string()
+        };
+        let crop = geometry::crop(&crop_name, model).unwrap();
         let size = winit::dpi::LogicalSize::new(
-            (crop.w as f64 * video::PAL_ASPECT * 2.0).round(),
+            (crop.w as f64 * geometry::aspect(model) * 2.0).round(),
             crop.h as f64 * 2.0,
         );
         let attrs = Window::default_attributes()
@@ -1717,7 +1743,7 @@ impl ApplicationHandler for App {
                 return;
             }
         };
-        match pollster::block_on(video::Renderer::new(Arc::clone(&window), crop)) {
+        match pollster::block_on(video::Renderer::new(Arc::clone(&window), crop_name, model)) {
             Ok(mut r) => {
                 let epoch = self.shared.epoch;
                 r.feedback =
@@ -1838,7 +1864,7 @@ impl ApplicationHandler for App {
 }
 
 /// RGB values of the configured palette (Colodore if the name is unknown).
-fn palette_rgb(name: &str) -> [[u8; 3]; 16] {
-    badline_core::c64::palette::by_name(name)
-        .unwrap_or_else(|| badline_core::c64::palette::by_name("colodore").unwrap())
+fn palette_rgb(name: &str, ntsc: bool) -> [[u8; 3]; 16] {
+    use badline_core::c64::palette::for_machine;
+    for_machine(name, ntsc).unwrap_or_else(|| for_machine("colodore", ntsc).unwrap())
 }

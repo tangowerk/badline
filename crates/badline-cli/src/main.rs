@@ -38,10 +38,15 @@ struct Cli {
 struct GuiArgs {
     #[arg(long)]
     roms: Option<PathBuf>,
-    /// Picture region: visible (384×272), full (504×312) or window (320×200);
+    /// Picture region: visible (384×272, NTSC 384×247), full (whole frame) or window
+    /// (320×200);
     /// default from the config (visible).
     #[arg(long)]
     crop: Option<String>,
+    /// Machine preset for this session: c64 (PAL), c64c, ntsc, ntsc-old or
+    /// c64c-ntsc; default from the config (Machine page).
+    #[arg(long = "machine", visible_alias = "vic")]
+    machine: Option<String>,
     /// Switch Anti-Micro-Stuttering off: show each frame as is instead of blending
     /// 50 Hz frames to the display rate.
     #[arg(long, alias = "no-blend")]
@@ -107,8 +112,10 @@ enum Cmd {
         /// SID chip: 6581 (default) or 8580.
         #[arg(long, default_value = "6581", value_parser = parse_sid)]
         sid: SidModel,
-        /// VIC-II chip: 6569 (default, PAL) or 8565 (PAL, later C64C).
-        #[arg(long, default_value = "6569", value_parser = parse_vic)]
+        /// Machine preset: c64 (PAL 6569, default), c64c (PAL 8565), ntsc (6567R8),
+        /// ntsc-old (6567R56A) or c64c-ntsc (8562) – sets VIC-II, clock and mains
+        /// frequency. `--vic` takes the same names or a chip number.
+        #[arg(long = "machine", visible_alias = "vic", default_value = "c64", value_parser = parse_vic)]
         vic: VicModel,
         /// Board audio output stage: auto (6581 → 250407, 8580 → 250469), 250407,
         /// 250469 or off (chip output, AC coupled only).
@@ -213,6 +220,10 @@ enum Cmd {
         /// 8580 digi boost (mixer DC hardware mod: $D418 digis audible).
         #[arg(long)]
         digiboost: bool,
+        /// Machine preset (see `c64 --machine`); auto = NTSC (6567R8) for tunes flagged
+        /// NTSC-only, else PAL.
+        #[arg(long = "machine", visible_alias = "vic", default_value = "auto")]
+        machine: String,
         /// Output WAV (default: <file>.wav next to the tune).
         #[arg(long)]
         wav: Option<PathBuf>,
@@ -264,6 +275,10 @@ enum Cmd {
         /// as in the GUI and CLI instead of the ideal ones.
         #[arg(long)]
         default_mech: bool,
+        /// With --heavy: machine preset (see `c64 --machine`). Speeds stay in units of
+        /// PAL realtime (985 248 cycles/s) so ratios to x64sc compare across presets.
+        #[arg(long = "machine", default_value = "c64", value_parser = parse_vic)]
+        machine: VicModel,
         #[arg(long)]
         roms: Option<PathBuf>,
     },
@@ -358,6 +373,7 @@ fn gui(file: Option<PathBuf>, args: GuiArgs) -> Result<(), String> {
         file,
         roms: args.roms,
         crop: args.crop,
+        machine: args.machine,
         no_anti_stutter: args.no_anti_stutter,
         integer_scale: args.integer_scale,
         mcp: args.mcp,
@@ -485,15 +501,20 @@ fn main() -> ExitCode {
             sid: model,
             board,
             digiboost,
+            machine,
             wav,
             rate,
             roms,
         } => badline_cli::archive::resolve(&file, &["sid"]).and_then(|file| {
+            let vic = match machine.as_str() {
+                "auto" => None,
+                m => Some(parse_vic(m)?),
+            };
             sid(
                 &file,
                 song,
                 seconds,
-                (model, board, digiboost),
+                (model, board, digiboost, vic),
                 wav,
                 rate,
                 roms.as_deref(),
@@ -521,12 +542,13 @@ fn main() -> ExitCode {
             disk,
             from,
             default_mech,
+            machine,
             roms,
         } => {
             if let Some(disk) = disk {
                 bench_disk(&disk, from, cycles, hash, default_mech, roms.as_deref())
             } else if heavy {
-                bench_heavy(cycles, hash, drive, roms.as_deref())
+                bench_heavy(cycles, hash, drive, machine, roms.as_deref())
             } else if c64 {
                 bench_c64(cycles, roms.as_deref())
             } else {
@@ -883,7 +905,7 @@ fn sid(
     file: &std::path::Path,
     song: u16,
     seconds: f64,
-    (model, board, digiboost): (SidModel, Board, bool),
+    (model, board, digiboost, vic): (SidModel, Board, bool, Option<VicModel>),
     wav: Option<PathBuf>,
     rate: u32,
     roms_dir: Option<&std::path::Path>,
@@ -908,14 +930,21 @@ fn sid(
     m.set_sid_model(model);
     m.set_sid_board(board);
     m.set_sid_digiboost(digiboost);
+    let vic = vic.unwrap_or(if tune.ntsc_only() {
+        VicModel::Mos6567R8
+    } else {
+        VicModel::Mos6569
+    });
+    m.set_vic_model(vic);
     if !m.run_until_ready(10_000_000) {
         return Err("no READY. after 10M cycles".into());
     }
     let driver = m.start_sid_tune(&tune, song)?;
-    eprintln!("driver at ${driver:04X}");
+    eprintln!("driver at ${driver:04X}, machine {}", vic.preset_label());
     m.set_audio_rate(rate);
     let t = Instant::now();
-    let cycles = (seconds * PAL_CPU_HZ) as u64;
+    let clock = m.clock_hz() as f64;
+    let cycles = (seconds * clock) as u64;
     let mut samples = Vec::new();
     let mut left = cycles;
     while left > 0 {
@@ -932,7 +961,7 @@ fn sid(
     eprintln!(
         "wav: {} ({seconds:.1} s, peak {peak:.3}, rms {rms:.3}; {:.1}x realtime)",
         path.display(),
-        cycles as f64 / PAL_CPU_HZ / secs
+        cycles as f64 / clock / secs
     );
     Ok(())
 }
@@ -1000,6 +1029,7 @@ fn bench_heavy(
     cycles: u64,
     hash: bool,
     drive: bool,
+    machine: VicModel,
     roms_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let roms = roms::load(&roms::resolve_dir(roms_dir))?;
@@ -1012,6 +1042,7 @@ fn bench_heavy(
         None
     };
     let mut m = Box::new(C64::new(roms));
+    m.set_vic_model(machine);
     if let Some(dos) = dos {
         m.set_drive(8, Some(dos));
         m.set_drive_config(8, MechConfig::ideal());
@@ -1037,10 +1068,15 @@ fn bench_heavy(
         );
     }
     println!(
-        "{cycles} cycles in {secs:.3} s = {:.1} MHz = {:.1}x PAL realtime (C64 heavy{}, {samples} samples)",
+        "{cycles} cycles in {secs:.3} s = {:.1} MHz = {:.1}x PAL realtime (C64 heavy{}{}, {samples} samples)",
         cycles as f64 / secs / 1e6,
         cycles as f64 / secs / PAL_CPU_HZ,
-        if drive { " + idle 1541" } else { "" }
+        if drive { " + idle 1541" } else { "" },
+        if machine == VicModel::Mos6569 {
+            String::new()
+        } else {
+            format!(", {}", machine.preset_label())
+        }
     );
     if m.bus.peek(0x0426) == m.bus.ram[0x0426] && m.cpu.pc < 0x0801 {
         return Err("heavy PRG not running".into());
@@ -1406,8 +1442,11 @@ fn parse_board(s: &str) -> Result<Board, String> {
 }
 
 fn parse_vic(s: &str) -> Result<VicModel, String> {
-    VicModel::by_name(s)
-        .ok_or_else(|| format!("unknown VIC-II model {s} (6569, 8565, 6567R8, 6567R56A or 8562)"))
+    VicModel::by_name(s).ok_or_else(|| {
+        format!(
+            "unknown machine {s} (presets c64, c64c, ntsc, ntsc-old, c64c-ntsc or VIC-II chips 6569, 8565, 6567R8, 6567R56A, 8562)"
+        )
+    })
 }
 
 fn parse_sid(s: &str) -> Result<SidModel, String> {

@@ -422,8 +422,15 @@ impl Filter {
 
     /// Set the chip clock (Hz): the coefficients keep the cutoff in Hz.
     pub fn set_clock(&mut self, hz: u64) {
-        self.clock = ClockHz(hz);
-        self.apply();
+        if self.clock.0 != hz {
+            self.clock = ClockHz(hz);
+            self.apply();
+        }
+    }
+
+    /// Chip clock the coefficients are computed for (Hz).
+    pub fn clock_hz(&self) -> u64 {
+        self.clock.0
     }
 
     /// Coefficients from the per-setting values and the operating point.
