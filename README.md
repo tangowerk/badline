@@ -131,8 +131,10 @@ All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
   graphics modes incl. invalid ones, border flip-flops, sprites with priorities,
   expansion, crunch and collisions; raw 504×312 framebuffer, PNG screenshots.
 - VIC-II 8565 (C64C, `--vic 8565`, GUI Machine page, MCP `machine_reset vic`): grey
-  dot on every color register write, light pen latch one X unit earlier. The 8565's
-  sprite multicolor split timing is not modelled yet.
+  dot on every color register write, light pen latch one X unit earlier; the early
+  8565 without grey dot (`--vic 8565early`, preset `c64c-early`). Sprite multicolor
+  switches in the middle of a sprite follow the real chips (6569 and 8565 differ).
+  The 8565's graphics mode-split timing is not modelled yet.
 - SID 6581 or 8580 (`--sid`), digital part: oscillators with hard sync and ring
   modulation, combined waveforms from tables measured on a real 6581 and 8580
   (incl. how they settle over time), 23-bit noise LFSR with two-phase shifting and

@@ -237,6 +237,7 @@ fn fetch_testprogs(dir: &Path) -> Result<(), String> {
     prgs.dedup();
     refs.sort();
     refs.dedup();
+    let variants = chip_references(dir, &refs)?;
     if prgs.len() < 700 {
         return Err(format!(
             "testprogs: only {} PRGs in the test list",
@@ -245,13 +246,92 @@ fn fetch_testprogs(dir: &Path) -> Result<(), String> {
     }
     download(&prgs)?;
     download_optional(&refs)?;
+    download(&variants)?;
     let have = refs.iter().filter(|(_, p)| p.exists()).count();
     println!(
-        "VICE testprogs: {} PRGs, {have}/{} reference screenshots ok",
+        "VICE testprogs: {} PRGs, {have}/{} reference screenshots ok, {} chip-specific",
         prgs.len(),
-        refs.len()
+        refs.len(),
+        variants.len()
     );
     Ok(())
+}
+
+/// Chip suffixes of model-specific references (`<prg>-8565.png` …) the VICE
+/// testbench prefers over `<prg>.png`.
+const CHIP_SUFFIXES: &[&str] = &[
+    "6569",
+    "8565",
+    "8565early",
+    "8565late",
+    "6567",
+    "8562",
+    "8562early",
+    "8562late",
+    "ntsc",
+    "ntscold",
+];
+
+/// Model-specific references next to the generic ones in `refs`: each `references/`
+/// directory is listed once on the SVN server, the names are kept in
+/// `references/.chip-refs` (so later fetches need no listing).
+fn chip_references(
+    dir: &Path,
+    refs: &[(String, PathBuf)],
+) -> Result<Vec<(String, PathBuf)>, String> {
+    use std::collections::BTreeMap;
+    // references dir (relative) → generic reference names without `.png`.
+    let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (url, _) in refs {
+        let rel = url
+            .strip_prefix(TESTPROGS_URL)
+            .unwrap()
+            .trim_start_matches('/');
+        if let Some((d, f)) = rel.rsplit_once('/') {
+            let name = f.strip_suffix(".png").unwrap_or(f).to_string();
+            by_dir.entry(d.to_string()).or_default().push(name);
+        }
+    }
+    let mut out = Vec::new();
+    for (d, names) in by_dir {
+        let stamp = dir.join(&d).join(".chip-refs");
+        let listed = match std::fs::read_to_string(&stamp) {
+            Ok(t) => t,
+            Err(_) => {
+                let index = Command::new("curl")
+                    .args(["-sSL", "--retry", "3", &format!("{TESTPROGS_URL}/{d}/")])
+                    .output()
+                    .map_err(|e| format!("curl: {e}"))?;
+                if !index.status.success() {
+                    return Err(format!("listing {d} failed"));
+                }
+                let html = String::from_utf8_lossy(&index.stdout);
+                let mut found: Vec<String> = html
+                    .split("href=\"")
+                    .skip(1)
+                    .filter_map(|h| h.split('"').next())
+                    .filter(|f| {
+                        names.iter().any(|n| {
+                            CHIP_SUFFIXES
+                                .iter()
+                                .any(|sfx| *f == format!("{n}-{sfx}.png"))
+                        })
+                    })
+                    .map(str::to_string)
+                    .collect();
+                found.sort();
+                let text: String = found.iter().map(|f| format!("{f}\n")).collect();
+                std::fs::create_dir_all(stamp.parent().unwrap()).map_err(|e| e.to_string())?;
+                std::fs::write(&stamp, &text).map_err(|e| e.to_string())?;
+                text
+            }
+        };
+        for f in listed.lines().filter(|l| !l.is_empty()) {
+            let p = format!("{d}/{f}");
+            out.push((format!("{TESTPROGS_URL}/{p}"), dir.join(&p)));
+        }
+    }
+    Ok(out)
 }
 
 fn main() -> ExitCode {
