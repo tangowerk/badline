@@ -81,16 +81,10 @@ pub struct C64Bus {
     /// (`u64::MAX` while nothing moves).
     pub tape: Box<datasette::Datasette>,
     tape_next: u64,
+    /// One C64 cycle in drive time base units (PAL/NTSC, follows the VIC model; not
+    /// saved, see [`C64::apply_clock`]).
+    cycle_units: u64,
 }
-
-/// IEC sync offsets (common time base, see [`drive`]): a CIA2 port read samples the
-/// lines half a C64 cycle before the cycle ends; a drive cycle still misses a C64 write
-/// if it ends up to a quarter C64 cycle after the C64 cycle of the write. Calibrated by
-/// a sweep over VICE `drive/selftest`, `openbus`, `iecdelay`, `interrupts/timera` and
-/// `viavarious/via1`: every combination with 0.4 <= read + write <= 1.0 cycles passes,
-/// this is the middle (verify against real hardware).
-const IEC_READ_OFFSET: u64 = drive::C64_CYCLE_UNITS / 2;
-const IEC_WRITE_OFFSET: u64 = drive::C64_CYCLE_UNITS / 4;
 
 /// Deterministic power-on RAM pattern of a C64C (ASSY 250469 R4, OKI M41464 RAMs,
 /// measured by gpz – VICE `C64/raminitpattern` readme): repeating
@@ -141,6 +135,7 @@ impl C64Bus {
             map: pla::decode(Lines::from_mode(31)),
             tape: Box::default(),
             tape_next: u64::MAX,
+            cycle_units: drive::C64_CYCLE_UNITS,
         };
         bus.update_map();
         bus
@@ -315,10 +310,18 @@ impl C64Bus {
 
     /// Before a CIA2 port read in the current cycle: run the drive cycles that end
     /// before the CIA samples its pins.
+    ///
+    /// IEC sync offsets (common time base, see [`drive`]): a CIA2 port read samples the
+    /// lines half a C64 cycle before the cycle ends; a drive cycle still misses a C64 write
+    /// if it ends up to a quarter C64 cycle after the C64 cycle of the write. Calibrated by
+    /// a sweep over VICE `drive/selftest`, `openbus`, `iecdelay`, `interrupts/timera` and
+    /// `viavarious/via1`: every combination with 0.4 <= read + write <= 1.0 cycles passes,
+    /// this is the middle (verify against real hardware).
+    /// The offsets are fractions of `cycle_units` (PAL/NTSC).
     #[inline]
     fn sync_drives_read(&mut self) {
         let c64 = self.c64_iec_pulls();
-        let t = (self.now + 1) * drive::C64_CYCLE_UNITS - IEC_READ_OFFSET;
+        let t = (self.now + 1) * self.cycle_units - self.cycle_units / 2;
         self.iec.catch_up(t, c64);
     }
 
@@ -327,7 +330,7 @@ impl C64Bus {
     #[inline]
     fn sync_drives_write(&mut self) {
         let c64 = self.c64_iec_pulls();
-        let t = (self.now + 1) * drive::C64_CYCLE_UNITS + IEC_WRITE_OFFSET;
+        let t = (self.now + 1) * self.cycle_units + self.cycle_units / 4;
         self.iec.catch_up(t, c64);
     }
 
@@ -633,8 +636,12 @@ pub struct C64 {
     pub breakpoints: Vec<u16>,
     /// Scripted typing through the keyboard matrix (see [`C64::type_keys`]).
     pub typer: Option<Typer>,
-    /// TOD pulse phase accumulator (PAL_TOD_HZ per PAL_CLOCK_HZ).
+    /// TOD pulse phase accumulator (`mains_hz` per `clock_hz`).
     tod_phase: u32,
+    /// System clock and mains frequency of the VIC model (not saved, see
+    /// [`C64::apply_clock`]).
+    clock_hz: u32,
+    mains_hz: u32,
     /// Light pen held to the screen (see [`C64::set_lightpen`]).
     lightpen: Option<input::LightPen>,
     /// A virtual drive is attached: look for KERNAL LOAD/SAVE traps.
@@ -652,9 +659,37 @@ impl C64 {
             breakpoints: Vec::new(),
             typer: None,
             tod_phase: 0,
+            clock_hz: PAL_CLOCK_HZ,
+            mains_hz: PAL_TOD_HZ,
             lightpen: None,
             trap_check: false,
         }
+    }
+
+    /// System clock in Hz (PAL 985 248, NTSC 1 022 727).
+    pub fn clock_hz(&self) -> u32 {
+        self.clock_hz
+    }
+
+    /// Derive the clock-dependent state from the VIC model: TOD mains, the drive time
+    /// base, the SID's sample clock.
+    /// `switch`: a model change (catch the SID up at the old clock, rescale the tape);
+    /// `false` after a state load, where everything is already in the model's clock.
+    fn apply_clock(&mut self, switch: bool) {
+        let t = self.bus.vic.timing();
+        self.clock_hz = t.clock_hz;
+        self.mains_hz = t.mains_hz;
+        self.tod_phase %= t.clock_hz;
+        self.bus.cycle_units = t.cycle_units;
+        if self.bus.sid.clock_hz() != t.clock_hz as u64 {
+            if switch {
+                let now = self.bus.now;
+                self.bus.sid.clock_to(now);
+            }
+            self.bus.sid.set_clock(t.clock_hz as u64);
+        }
+        self.bus.tape.set_clock(t.clock_hz as u64, switch);
+        self.bus.tape_sync();
     }
 
     /// Select the SID chip (6581/8580); the register and oscillator state is kept.
@@ -673,9 +708,10 @@ impl C64 {
     /// frame is arbitrary; tests that depend on that beat (VICE `CIA/tod/hzsync6`,
     /// "not 100% stable - rerun on failure") get rerun with other phases.
     pub fn shift_mains_phase(&mut self, cycles: u32) {
-        let period = PAL_CLOCK_HZ / PAL_TOD_HZ;
-        let back = (cycles % period) * PAL_TOD_HZ;
-        self.tod_phase = (self.tod_phase + PAL_CLOCK_HZ - back) % PAL_CLOCK_HZ;
+        let (hz, mains) = (self.clock_hz, self.mains_hz);
+        let period = hz / mains;
+        let back = (cycles % period) * mains;
+        self.tod_phase = (self.tod_phase + hz - back) % hz;
     }
 
     pub fn set_sid_digiboost(&mut self, on: bool) {
@@ -690,9 +726,13 @@ impl C64 {
         self.bus.cia2.model = model;
     }
 
-    /// Switch the VIC-II revision (PAL 6569 or 8565); the raster keeps running.
+    /// Switch the VIC-II revision. Within PAL (6569/8565) the raster keeps running;
+    /// a switch between PAL and NTSC also changes the system clock (SID, TOD mains,
+    /// drive time base) and restarts the frame – meant for power-on.
     pub fn set_vic_model(&mut self, model: vic::VicModel) {
-        self.bus.vic.model = model;
+        self.sync_drives();
+        self.bus.vic.set_model(model);
+        self.apply_clock(true);
     }
 
     /// Hold a light pen to the screen (`None` takes it away). Lives in control port 1:
@@ -826,7 +866,7 @@ impl C64 {
     pub fn set_drive(&mut self, device: u8, rom: Option<DosRom>) {
         let c64 = self.bus.c64_iec_pulls();
         let drive = rom.map(|r| Drive::new(r, device));
-        let t = self.cpu.cycles * drive::C64_CYCLE_UNITS;
+        let t = self.cpu.cycles * self.bus.cycle_units;
         self.bus.iec.set_drive(device, drive, t, c64);
     }
 
@@ -904,7 +944,7 @@ impl C64 {
         let c64 = self.bus.c64_iec_pulls();
         self.bus
             .iec
-            .catch_up(self.cpu.cycles * drive::C64_CYCLE_UNITS, c64);
+            .catch_up(self.cpu.cycles * self.bus.cycle_units, c64);
     }
 
     #[inline]
@@ -929,9 +969,9 @@ impl C64 {
         self.bus.vic_phi2();
         self.bus.cia1.clock(self.bus.now);
         self.bus.cia2.clock(self.bus.now);
-        self.tod_phase += PAL_TOD_HZ;
-        if self.tod_phase >= PAL_CLOCK_HZ {
-            self.tod_phase -= PAL_CLOCK_HZ;
+        self.tod_phase += self.mains_hz;
+        if self.tod_phase >= self.clock_hz {
+            self.tod_phase -= self.clock_hz;
             self.bus.cia1.tod_pulse();
             self.bus.cia2.tod_pulse();
         }
@@ -1011,6 +1051,7 @@ impl C64 {
         use crate::state::Blank;
         let mut c = C64::new(Roms::blank());
         crate::state::load(data, crate::state::MachineKind::C64, |s| c.snap(s))?;
+        c.apply_clock(false);
         Ok(c)
     }
 
@@ -1022,6 +1063,8 @@ impl C64 {
             breakpoints: _,
             typer,
             tod_phase,
+            clock_hz: _,
+            mains_hz: _,
             lightpen,
             trap_check,
         } = self;
@@ -1052,6 +1095,7 @@ impl C64 {
             map,
             tape,
             tape_next,
+            cycle_units: _,
         } = bus;
         s.chunk(*b"ROMS", |s| roms.field(s));
         s.chunk(*b"CPU ", |s| cpu.field(s));

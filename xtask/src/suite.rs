@@ -22,6 +22,13 @@ fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
         "-limitcycles".into(),
         e.timeout.to_string(),
     ]);
+    // Machine model: NTSC machines (clock, TOD, VIC) via -ntsc, the 8565 by VIC model.
+    use badline_core::c64::vic::VicModel;
+    match e.vic_model() {
+        VicModel::Mos6567R8 => args.push("-ntsc".into()),
+        VicModel::Mos8565 => args.extend(["-VICIImodel".into(), "8565".into()]),
+        VicModel::Mos6569 => {}
+    }
     if e.dir.starts_with("SID/") {
         // `+sound` switches the SID engine off: SID tests need sound on (dummy device)
         // (dummy device, kept running in warp) and reSID with the requested model

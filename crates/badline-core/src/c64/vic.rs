@@ -30,19 +30,191 @@
 pub const CYCLES_PER_LINE: u8 = 63;
 /// Raster lines per frame (PAL 6569).
 pub const LINES: u16 = 312;
-/// Raw framebuffer width: 63 cycles × 8 pixels.
+/// Raw framebuffer width (PAL): 63 cycles × 8 pixels.
 pub const FB_WIDTH: usize = CYCLES_PER_LINE as usize * 8;
-/// Raw framebuffer height: all raster lines.
+/// Raw framebuffer height (PAL): all raster lines.
 pub const FB_HEIGHT: usize = LINES as usize;
-/// Sprite X coordinate of framebuffer column 0 (first pixel of cycle 1).
+/// Sprite X coordinate of framebuffer column 0 (first pixel of cycle 1, PAL).
 pub const X_ORIGIN: u16 = 0x194;
 /// The X coordinate counter wraps here (PAL: 504 positions).
 pub const X_WRAP: u16 = 0x1F8;
 
-/// Framebuffer column of sprite X coordinate `x` (0..$1F7).
+/// Framebuffer column of sprite X coordinate `x` (0..$1F7) on the PAL 6569.
 pub fn column_of_x(x: u16) -> usize {
-    ((x + X_WRAP - X_ORIGIN) % X_WRAP) as usize
+    PAL.column_of_x(x)
 }
+
+/// Line geometry of a VIC revision: line length, frame height, the X coordinate of
+/// every cycle's window and the cycle tables derived from them. Cycles 1..=54 are the
+/// same on all revisions (Bauer); the NTSC chips insert their extra cycles before
+/// sprite 0's p-access.
+pub struct Timing {
+    /// Cycles per line and lines per frame.
+    pub cycles: u8,
+    pub lines: u16,
+    /// Framebuffer width (cycles × 8).
+    pub fb_width: usize,
+    /// The X counter wraps here (PAL $1F8, NTSC $200).
+    pub x_wrap: u16,
+    /// X coordinate of the first pixel of cycle c's window, X(c−1, 4) (index 1..=cycles).
+    window_x: [u16; 66],
+    /// Border edge pixels per window (see `BORDER_EDGES`).
+    border_edges: [[(u8, u8); 66]; 2],
+    sprite_ba: [u8; 66],
+    sprite_slot: [u8; 66],
+    /// Cycle in which MC is loaded and sprite display switches (PAL 58).
+    pub sp_load: u8,
+    /// System clock (φ2, Hz), mains frequency on the TOD pins (Hz) and the length of
+    /// one C64 cycle in the common drive time base ([`crate::drive::C64_CYCLE_UNITS`]).
+    pub clock_hz: u32,
+    pub mains_hz: u32,
+    pub cycle_units: u64,
+    /// Visible crop: first X, first line, size (VICE's "normal" border crop).
+    pub visible_x: u16,
+    pub visible_y: usize,
+    pub visible_w: usize,
+    pub visible_h: usize,
+}
+
+impl Timing {
+    /// `origin`: X of cycle 1's first pixel; `dup`: cycle whose window repeats the
+    /// X coordinates of the previous one (0 = none; the 6567R8 has 520 pixels per line
+    /// for 512 X values).
+    const fn new(cycles: u8, lines: u16, origin: u16, wrap: u16, dup: usize, sp0: u8) -> Timing {
+        let n = cycles as usize;
+        let mut window_x = [0u16; 66];
+        let mut c = 1;
+        let mut x = (origin + wrap - 4) % wrap;
+        while c <= n {
+            if c > 1 && c != dup {
+                x = (x + 8) % wrap;
+            }
+            window_x[c] = x;
+            c += 1;
+        }
+        let mut border_edges = [[(8u8, 8u8); 66]; 2];
+        let mut c = 1;
+        while c <= n {
+            border_edges[0][c] = (
+                Self::at(window_x[c], wrap, 31),
+                Self::at(window_x[c], wrap, 335),
+            );
+            border_edges[1][c] = (
+                Self::at(window_x[c], wrap, 24),
+                Self::at(window_x[c], wrap, 344),
+            );
+            c += 1;
+        }
+        // Sprite n's p-access: from `sp0` on, every second cycle, wrapping into the
+        // next line.
+        let mut p_cycle = [0u8; 8];
+        let mut i = 0;
+        while i < 8 {
+            p_cycle[i] = ((sp0 as usize - 1 + 2 * i) % n + 1) as u8;
+            i += 1;
+        }
+        let mut sprite_ba = [0u8; 66];
+        let mut sprite_slot = [NO_SPRITE; 66];
+        let mut i = 0;
+        while i < 8 {
+            let p = p_cycle[i] as usize;
+            // BA goes low three cycles before the p-access and stays low through the
+            // two access cycles.
+            let mut k = 0;
+            while k < 5 {
+                let c = (p + n - 3 + k - 1) % n + 1;
+                sprite_ba[c] |= 1 << i;
+                k += 1;
+            }
+            sprite_slot[p] = i as u8;
+            sprite_slot[p % n + 1] = i as u8 | 8;
+            i += 1;
+        }
+        Timing {
+            cycles,
+            lines,
+            fb_width: n * 8,
+            x_wrap: wrap,
+            window_x,
+            border_edges,
+            sprite_ba,
+            sprite_slot,
+            sp_load: 58,
+            clock_hz: 985_248,
+            mains_hz: 50,
+            cycle_units: crate::drive::C64_CYCLE_UNITS,
+            visible_x: 0x1F0,
+            visible_y: 16,
+            visible_w: 384,
+            visible_h: 272,
+        }
+    }
+
+    const fn ntsc_clock(mut self) -> Timing {
+        self.clock_hz = 1_022_727;
+        self.mains_hz = 60;
+        self.cycle_units = crate::drive::NTSC_C64_CYCLE_UNITS;
+        self
+    }
+
+    const fn at(x0: u16, wrap: u16, x: u16) -> u8 {
+        let off = (x + wrap - x0) % wrap;
+        if off < 8 { off as u8 } else { 8 }
+    }
+
+    const fn crop(mut self, x: u16, y: usize, w: usize, h: usize) -> Timing {
+        self.visible_x = x;
+        self.visible_y = y;
+        self.visible_w = w;
+        self.visible_h = h;
+        self
+    }
+
+    /// X coordinate of pixel `i` (0..8) of cycle `c`'s columns, X(c, i).
+    #[inline]
+    pub fn x_at(&self, c: u8, i: u16) -> u16 {
+        (self.window_x[c as usize] + 4 + i) % self.x_wrap
+    }
+
+    /// X coordinate of framebuffer column `col`.
+    pub fn x_of_col(&self, col: usize) -> u16 {
+        let col = col % self.fb_width;
+        // Cycle c draws columns (c−1)·8−4 ..= (c−1)·8+3; columns past the line's last
+        // window belong to cycle 1 of the next line.
+        let c = ((col + 4) / 8 + 1).min(self.cycles as usize + 1);
+        let (c, k) = if c > self.cycles as usize {
+            (1, col + 4 - self.fb_width)
+        } else {
+            (c, (col + 4) % 8)
+        };
+        (self.window_x[c] + k as u16) % self.x_wrap
+    }
+
+    /// Framebuffer column of X coordinate `x` (the first one if it repeats).
+    pub fn column_of_x(&self, x: u16) -> usize {
+        (0..self.fb_width)
+            .find(|&col| self.x_of_col(col) == x)
+            .unwrap_or(0)
+    }
+
+    /// Framebuffer length in bytes.
+    pub fn fb_len(&self) -> usize {
+        self.fb_width * self.lines as usize
+    }
+}
+
+/// PAL 6569/8565: 63 × 312, cycle 1 starts at X = $194, 504 X positions.
+pub static PAL: Timing = Timing::new(63, 312, 0x194, 0x1F8, 0, 58);
+/// NTSC 6567R8/8562: 65 × 263, cycle 1 at X = $19C (Bauer); 520 pixels for 512 X
+/// values: one window repeats its predecessor's X range (which one: verify).
+/// Sprite 0's p-access in cycle 59, sprites 4-7 in 2, 4, 6, 8 (phi1timing_ntsc,
+/// real 6567R8/8562 measurement – Bauer's diagram has them one cycle later).
+pub static NTSC: Timing = Timing::new(65, 263, 0x19C, 0x200, 64, 59)
+    .crop(0x1F8, 28, 384, 247)
+    .ntsc_clock();
+
+const _: () = assert!(PAL.border_edges[0][55].1 == 7 && PAL.border_edges[1][57].1 == 0);
+const _: () = assert!(PAL.window_x[1] & 7 == 0 && NTSC.window_x[1] & 7 == 0);
 
 /// Light pen X latch: offset from the first pixel of the trigger cycle (verify).
 const LP_X_OFFSET: u16 = 8;
@@ -95,15 +267,6 @@ const SPREAD_REV: [u64; 256] = {
 /// Never matches a [`Vic::cycle_stamp`].
 const NO_STAMP: u32 = u32::MAX;
 
-/// X coordinate of the first pixel of cycle `c`'s window, X(c−1, 4).
-const fn window_x(c: usize) -> u16 {
-    (X_ORIGIN + (c as u16 - 1) * 8 + X_WRAP - 4) % X_WRAP
-}
-
-/// The right border edges (X = 335 / 344) lie in the windows of cycles 55 and 57.
-const _: () = assert!(BORDER_EDGES[0][55].1 == 7 && BORDER_EDGES[1][57].1 == 0);
-const _: () = assert!(window_x(1) & 7 == 0);
-
 /// Placeholder colors (16 + register index) used while a color write is half visible
 /// in a window; replaced per pixel afterwards (see [`Vic::resolve_colors`]).
 const COLOR_CODES: [u8; 16] = {
@@ -116,60 +279,9 @@ const COLOR_CODES: [u8; 16] = {
     t
 };
 
-/// Pixel index (0..8, 8 = none) of the left and right border edge in each cycle's
-/// window (index 1..=63), for CSEL = 0 (38 columns) and CSEL = 1 (40 columns).
-const BORDER_EDGES: [[(u8, u8); 64]; 2] = {
-    const fn at(cycle: usize, x: u16) -> u8 {
-        let x0 = window_x(cycle);
-        let off = (x + X_WRAP - x0) % X_WRAP;
-        if off < 8 { off as u8 } else { 8 }
-    }
-    let mut t = [[(8, 8); 64]; 2];
-    let mut c = 1;
-    while c < 64 {
-        t[0][c] = (at(c, 31), at(c, 335));
-        t[1][c] = (at(c, 24), at(c, 344));
-        c += 1;
-    }
-    t
-};
-
-/// Per cycle (index 1..=63): sprites whose BA window covers it. Sprite n's BA goes low
-/// three cycles before its p-access and stays low through its two access cycles.
-const SPRITE_BA: [u8; 64] = {
-    let mut t = [0u8; 64];
-    let mut n = 0;
-    while n < 8 {
-        let p = SPRITE_P_CYCLE[n] as usize;
-        let mut k = 0;
-        while k < 5 {
-            // p - 3 .. p + 1, wrapping within 1..=63.
-            let c = (p + 63 - 3 + k - 1) % 63 + 1;
-            t[c] |= 1 << n;
-            k += 1;
-        }
-        n += 1;
-    }
-    t
-};
-
-/// Cycle of sprite n's p-access (the s-accesses follow in its φ2 and the next cycle).
-const SPRITE_P_CYCLE: [u8; 8] = [58, 60, 62, 1, 3, 5, 7, 9];
-
 /// Per cycle: sprite number | phase << 3 (phase 0 = p-access cycle, 1 = the cycle
-/// after), or `NO_SPRITE`.
+/// after), or `NO_SPRITE` (`Timing::sprite_slot`).
 const NO_SPRITE: u8 = 0xFF;
-const SPRITE_SLOT: [u8; 64] = {
-    let mut t = [NO_SPRITE; 64];
-    let mut n = 0;
-    while n < 8 {
-        let p = SPRITE_P_CYCLE[n] as usize;
-        t[p] = n as u8;
-        t[p % 63 + 1] = n as u8 | 8;
-        n += 1;
-    }
-    t
-};
 
 /// MCBASE after a sprite crunch (Y expansion cleared in cycle 15 while the expansion
 /// flip-flop was reset) (verify against VICE testprogs).
@@ -270,14 +382,16 @@ impl crate::state::Field for ColWritten {
     }
 }
 
-/// PAL VIC-II revision.
+/// VIC-II revision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum VicModel {
-    /// 6569 (R3/R5): breadbin and early C64C boards, NMOS.
+    /// 6569 (R3/R5): PAL breadbin and early C64C boards, NMOS.
     #[default]
     Mos6569,
-    /// 8565 (HMOS-II): later C64C boards.
+    /// 8565 (HMOS-II): later PAL C64C boards.
     Mos8565,
+    /// 6567R8: NTSC breadbin, 65 cycles × 263 lines.
+    Mos6567R8,
 }
 
 impl VicModel {
@@ -285,13 +399,28 @@ impl VicModel {
         match self {
             VicModel::Mos6569 => "6569",
             VicModel::Mos8565 => "8565",
+            VicModel::Mos6567R8 => "6567R8",
         }
+    }
+
+    /// Line geometry of this revision.
+    pub fn timing(self) -> &'static Timing {
+        match self {
+            VicModel::Mos6569 | VicModel::Mos8565 => &PAL,
+            VicModel::Mos6567R8 => &NTSC,
+        }
+    }
+
+    /// NTSC chip (1.0227 MHz system clock, 60 Hz mains).
+    pub fn is_ntsc(self) -> bool {
+        self.timing().lines != PAL.lines
     }
 
     pub fn by_name(s: &str) -> Option<VicModel> {
         match s {
             "6569" | "old" => Some(VicModel::Mos6569),
             "8565" | "new" => Some(VicModel::Mos8565),
+            "6567R8" | "6567" | "ntsc" => Some(VicModel::Mos6567R8),
             _ => None,
         }
     }
@@ -304,9 +433,10 @@ impl crate::state::Field for VicModel {
             *self = VicModel::Mos6569;
             return;
         }
-        let t = s.tag(*self as u8, 2);
+        const ALL: [VicModel; 3] = [VicModel::Mos6569, VicModel::Mos8565, VicModel::Mos6567R8];
+        let t = s.tag(*self as u8, ALL.len() as u8);
         if s.loading() {
-            *self = [VicModel::Mos6569, VicModel::Mos8565][t as usize];
+            *self = ALL[t as usize];
         }
     }
 }
@@ -314,7 +444,10 @@ impl crate::state::Field for VicModel {
 #[derive(Clone)]
 pub struct Vic {
     /// Chip revision (the VIC has no reset: switching it keeps the raster running).
+    /// Change it with [`Vic::set_model`] (the line geometry follows it).
     pub model: VicModel,
+    /// Line geometry of `model`.
+    t: &'static Timing,
     /// Register file as written (reads are assembled in [`Vic::peek`]).
     pub regs: [u8; 0x40],
     /// Internal raster line (0..312) and cycle (1..=63) of the cycle being executed.
@@ -450,7 +583,7 @@ pub struct Vic {
     pend_from: u8,
     pend_to: u8,
     pend_line: u16,
-    pend_g: [GData; 64],
+    pend_g: [GData; 66],
     /// A register was written in this cycle: its window is drawn directly.
     dirty: bool,
     /// Draw every window directly (equivalence tests).
@@ -461,9 +594,10 @@ pub struct Vic {
     /// Frames completed (incremented when line 0 starts).
     pub frame: u64,
     /// Raw framebuffer being drawn.
-    pub fb: Box<[u8; FB_WIDTH * FB_HEIGHT]>,
+    /// `timing().fb_width` × `timing().lines`.
+    pub fb: Box<[u8]>,
     /// Last completed frame.
-    pub last_frame: Box<[u8; FB_WIDTH * FB_HEIGHT]>,
+    pub last_frame: Box<[u8]>,
 }
 
 impl Default for Vic {
@@ -476,6 +610,7 @@ impl Vic {
     pub fn new() -> Self {
         Vic {
             model: VicModel::Mos6569,
+            t: &PAL,
             regs: [0; 0x40],
             line: 0,
             cycle: 1,
@@ -548,13 +683,35 @@ impl Vic {
             pend_from: 0,
             pend_to: 0,
             pend_line: 0,
-            pend_g: [GData::NONE; 64],
+            pend_g: [GData::NONE; 66],
             dirty: false,
             no_defer: false,
             phi1_data: 0xFF,
             frame: 0,
-            fb: Box::new([0; FB_WIDTH * FB_HEIGHT]),
-            last_frame: Box::new([0; FB_WIDTH * FB_HEIGHT]),
+            fb: vec![0; PAL.fb_len()].into_boxed_slice(),
+            last_frame: vec![0; PAL.fb_len()].into_boxed_slice(),
+        }
+    }
+
+    /// Line geometry of the current model.
+    #[inline]
+    pub fn timing(&self) -> &'static Timing {
+        self.t
+    }
+
+    /// Switch the revision. A change of line geometry (PAL ↔ NTSC) reallocates the
+    /// framebuffers and restarts the frame at line 0, cycle 1.
+    pub fn set_model(&mut self, model: VicModel) {
+        self.flush();
+        self.model = model;
+        let t = model.timing();
+        if !std::ptr::eq(t, self.t) {
+            self.t = t;
+            self.fb = vec![0; t.fb_len()].into_boxed_slice();
+            self.last_frame = vec![0; t.fb_len()].into_boxed_slice();
+            self.line = 0;
+            self.cycle = 1;
+            self.raster_y = 0;
         }
     }
 
@@ -691,7 +848,7 @@ impl Vic {
             }
             // The light pen latch is blocked from here to its re-arm in line 0
             // (split-tests/lightpen, see `set_lightpen`).
-            if self.line == LINES - 1 {
+            if self.line == self.t.lines - 1 {
                 self.lp_triggered = true;
             }
         } else if c == 2 && self.line == 0 {
@@ -740,7 +897,7 @@ impl Vic {
                 }
                 self.sprite_dma_check();
             }
-            58 => {
+            c if c == self.t.sp_load => {
                 let ymatch = self.sprite_y_match();
                 self.sp_mc = self.sp_mcbase;
                 // A sprite switched on here starts at an X match later in this line
@@ -774,7 +931,7 @@ impl Vic {
                 v
             }
             16..=55 => self.g_access(mem, g_display),
-            _ => match SPRITE_SLOT[c as usize] {
+            _ => match self.t.sprite_slot[c as usize] {
                 NO_SPRITE => mem.read(0x3FFF),
                 slot if slot & 8 == 0 => {
                     let n = slot as usize;
@@ -797,8 +954,8 @@ impl Vic {
         };
         self.g_ctrl = self.ctrl1();
 
-        self.ba_low =
-            (self.bad_line && (12..=54).contains(&c)) || self.sp_dma & SPRITE_BA[c as usize] != 0;
+        self.ba_low = (self.bad_line && (12..=54).contains(&c))
+            || self.sp_dma & self.t.sprite_ba[c as usize] != 0;
         self.ba_cycles = if self.ba_low {
             self.ba_cycles.saturating_add(1)
         } else {
@@ -812,7 +969,7 @@ impl Vic {
         if c == 1 && self.line == 0 {
             self.lightpen_rearm();
         }
-        let slot = SPRITE_SLOT[c as usize];
+        let slot = self.t.sprite_slot[c as usize];
         let n = (slot & 7) as usize;
         let dma = slot != NO_SPRITE && self.sp_dma & (1 << n) != 0;
         // Without DMA the CPU has the bus in φ2 and the sprite's data buffer latches its
@@ -863,10 +1020,10 @@ impl Vic {
             };
         }
         self.cycle += 1;
-        if self.cycle > CYCLES_PER_LINE {
+        if self.cycle > self.t.cycles {
             self.cycle = 1;
             self.line += 1;
-            if self.line == LINES {
+            if self.line == self.t.lines {
                 self.line = 0;
             }
         }
@@ -1021,12 +1178,12 @@ impl Vic {
         }
         if low && !self.lp_low && !self.lp_triggered {
             let off = match self.model {
-                VicModel::Mos6569 => LP_X_OFFSET,
+                VicModel::Mos6569 | VicModel::Mos6567R8 => LP_X_OFFSET,
                 VicModel::Mos8565 => LP_X_OFFSET_8565,
             };
-            let x = (X_ORIGIN + (self.cycle as u16 - 1) * 8 + off) % X_WRAP;
-            // Latched with the next cycle's position: after cycle 63 the next line.
-            let y = if self.cycle == CYCLES_PER_LINE {
+            let x = self.t.x_at(self.cycle, off);
+            // Latched with the next cycle's position: after the last cycle the next line.
+            let y = if self.cycle == self.t.cycles {
                 self.line + 1
             } else {
                 self.raster_y
@@ -1062,12 +1219,12 @@ impl Vic {
     pub fn set_pen(&mut self, pen: Option<(u16, u16, u8)>) {
         self.pen_cycle = 0;
         if let Some((col, line, min_luma)) = pen {
-            let (col, line) = (col % FB_WIDTH as u16, line % LINES);
+            let (col, line) = (col % self.t.fb_width as u16, line % self.t.lines);
             // Cycle c draws columns (c−1)·8−4 ..= (c−1)·8+3 (see `store`); the last
             // four columns belong to cycle 1 of the next line.
             let c = (col + 4) / 8 + 1;
-            (self.pen_cycle, self.pen_draw_line) = if c > CYCLES_PER_LINE as u16 {
-                (1, (line + 1) % LINES)
+            (self.pen_cycle, self.pen_draw_line) = if c > self.t.cycles as u16 {
+                (1, (line + 1) % self.t.lines)
             } else {
                 (c as u8, line)
             };
@@ -1080,7 +1237,7 @@ impl Vic {
     /// The beam has just drawn the pen's pixel (end of φ2 of its cycle).
     #[cold]
     fn pen_sense(&mut self) {
-        let i = self.pen_line as usize * FB_WIDTH + self.pen_col as usize;
+        let i = self.pen_line as usize * self.t.fb_width + self.pen_col as usize;
         // Cycle 1 of line 0 has already swapped the frame buffers.
         let buf = if self.line == 0 && self.pen_line != 0 {
             &self.last_frame
@@ -1092,8 +1249,10 @@ impl Vic {
         }
         if !self.lp_low && !self.lp_triggered {
             let (dx, dy) = self.pen_off;
-            let x = (X_ORIGIN as i32 + self.pen_col as i32 + dx as i32).rem_euclid(X_WRAP as i32);
-            let y = (self.pen_line as i32 + dy as i32).rem_euclid(LINES as i32);
+            let w = self.t.fb_width as i32;
+            let col = (self.pen_col as i32 + dx as i32).rem_euclid(w);
+            let x = self.t.x_of_col(col as usize) as i32;
+            let y = (self.pen_line as i32 + dy as i32).rem_euclid(self.t.lines as i32);
             self.lightpen_latch(x as u16, y as u16);
         }
         self.lp_low = true;
@@ -1135,13 +1294,13 @@ impl Vic {
         let cycle = self.cycle as usize;
 
         // Border edges inside this window (8 = none).
-        let (left_at, right_at) = BORDER_EDGES[(ctrl2 >> 3) as usize & 1][cycle];
+        let (left_at, right_at) = self.t.border_edges[(ctrl2 >> 3) as usize & 1][cycle];
         let (left_at, right_at) = (left_at as usize, right_at as usize);
 
         // Sprites starting or shifting in this window.
         // Sprite whose s-accesses run in this cycle (`load_p`: first cycle, `load_s`:
         // second cycle).
-        let slot = SPRITE_SLOT[cycle];
+        let slot = self.t.sprite_slot[cycle];
         let (load_p, load_s) = if slot == NO_SPRITE {
             (0, 0)
         } else {
@@ -1149,17 +1308,17 @@ impl Vic {
             if slot & 8 == 0 { (bit, 0) } else { (0, bit) }
         };
         let sp_starts = if self.sp_armed != 0 {
-            let (late, gone) = if cycle == 58 {
+            let (late, gone) = if cycle == self.t.sp_load as usize {
                 (self.sp_new, self.sp_gone)
             } else {
                 (0, 0)
             };
-            self.sprite_starts(window_x(cycle), load_p, load_s, late, gone)
+            self.sprite_starts(self.t.window_x[cycle], load_p, load_s, late, gone)
         } else {
             0
         };
         let sprites = self.sp_shifting != 0 || sp_starts != 0;
-        if cycle == 58 {
+        if cycle == self.t.sp_load as usize {
             self.sp_armed &= !self.sp_gone;
         }
 
@@ -1241,8 +1400,8 @@ impl Vic {
         let mode = ((ctrl1 >> 4) & 0x06) | ((ctrl2 >> 4) & 0x01);
         let cols = self.col_b;
         let border = cols[0] as u64 * 0x0101_0101_0101_0101;
-        let edges = &BORDER_EDGES[(ctrl2 >> 3) as usize & 1];
-        let row = self.pend_line as usize * FB_WIDTH;
+        let edges = &self.t.border_edges[(ctrl2 >> 3) as usize & 1];
+        let row = self.pend_line as usize * self.t.fb_width;
         // XSCROLL 0 in a valid non-ECM mode: a window inside the display shows exactly
         // the byte armed for it.
         let whole = load_at == 0 && mode & 0b100 == 0;
@@ -1481,7 +1640,7 @@ impl Vic {
     /// of the line, the first half of cycle 1's window ends the previous line.
     #[inline]
     fn store(&mut self, out: u64) {
-        let base = self.line as usize * FB_WIDTH + (self.cycle as usize - 1) * 8;
+        let base = self.line as usize * self.t.fb_width + (self.cycle as usize - 1) * 8;
         let px = out.to_le_bytes();
         if base >= 4 {
             self.fb[base - 4..base + 4].copy_from_slice(&px);
@@ -1503,20 +1662,20 @@ impl Vic {
     /// Stamp of the current cycle (unique per cycle; only compared for equality).
     #[inline]
     fn cycle_stamp(&self) -> u32 {
-        (self.frame as u32) << 15 | (self.line as u32) << 6 | self.cycle as u32
+        (self.frame as u32) << 16 | (self.line as u32) << 7 | self.cycle as u32
     }
 
     /// Stamps of the current and the next cycle, for [`Self::coll_clr`].
     #[cold]
     fn clear_stamps(&self) -> (u32, u32) {
         let now = self.cycle_stamp();
-        let next = if self.cycle < 63 {
+        let next = if self.cycle < self.t.cycles {
             now + 1
-        } else if self.line + 1 < LINES {
-            ((self.frame as u32) << 15 | (self.line as u32 + 1) << 6) + 1
+        } else if self.line + 1 < self.t.lines {
+            ((self.frame as u32) << 16 | (self.line as u32 + 1) << 7) + 1
         } else {
             // Line 0 cycle 1 still has the old frame number when sprites are drawn.
-            (self.frame as u32) << 15 | 1
+            (self.frame as u32) << 16 | 1
         };
         (now, next)
     }
@@ -1594,6 +1753,7 @@ impl Vic {
     fn sprite_starts(&self, x0: u16, load_p: u8, load_s: u8, late: u8, gone: u8) -> u32 {
         let mut r = 0u32;
         let special = load_p | load_s | late | gone;
+        let wrap = self.t.x_wrap;
         let mut armed = self.sp_armed;
         while armed != 0 {
             let n = armed.trailing_zeros() as usize;
@@ -1601,14 +1761,14 @@ impl Vic {
             let sx = self.sp_x[n];
             if special & (1 << n) == 0 {
                 // Plain case: the window starts at X ≡ 0 (mod 8) and ends before
-                // X_WRAP, so the start lies inside it iff the X bits above 2 match
-                // (sx < X_WRAP: the PAL X counter never reaches $1F8-$1FF).
-                if sx & !7 == x0 && sx < X_WRAP {
+                // the wrap, so the start lies inside it iff the X bits above 2 match
+                // (sx < wrap: the PAL X counter never reaches $1F8-$1FF).
+                if sx & !7 == x0 && sx < wrap {
                     r |= 1 << n | ((sx & 7) as u32) << (8 + 3 * n);
                 }
                 continue;
             }
-            let off = (sx + X_WRAP - x0) % X_WRAP;
+            let off = (sx + wrap - x0) % wrap;
             // No start while the shift register is being loaded (x64sc sweep).
             let (first, end) = if load_p & (1 << n) != 0 {
                 (0, 3)
@@ -1623,7 +1783,7 @@ impl Vic {
                 // references and x64sc).
                 (0, if n == 0 { 2 } else { 4 })
             };
-            if (first..end).contains(&off) && sx < X_WRAP {
+            if (first..end).contains(&off) && sx < wrap {
                 r |= 1 << n | (off as u32) << (8 + 3 * n);
             }
         }
@@ -1898,88 +2058,182 @@ impl crate::state::Field for GData {
     }
 }
 
-crate::fields!(Vic {
-    model,
-    regs,
-    line,
-    cycle,
-    raster_y,
-    raster_compare,
-    irq_latch,
-    raster_match,
-    vc,
-    vcbase,
-    rc,
-    vmli,
-    display_state,
-    den_latch,
-    bad_line,
-    vmatrix,
-    ba_low,
-    ba_cycles,
-    refresh,
-    sprite_ptr,
-    sp_dma,
-    sp_display,
-    sp_exp,
-    sp_crunched,
-    sp_armed,
-    sp_new,
-    sp_gone,
-    sp_shifting,
-    sp_x,
-    sp_pri,
-    sp_mcm,
-    sp_xexp,
-    sp_reg_pend,
-    sp_mcbase,
-    sp_mc,
-    sp_data,
-    sp_shift,
-    sp_pos,
-    sp_xff,
-    coll_ss,
-    coll_sb,
-    coll_clr,
-    gfetch,
-    glatch,
-    shifter,
-    shift_c,
-    mc_phase,
-    mc_pair,
-    gmode,
-    g_ctrl,
-    main_border,
-    vert_border,
-    gfx_blank,
-    col_a,
-    col_b,
-    xscroll,
-    xs_pend,
-    col_split,
-    col_written,
-    lp_low,
-    lp_triggered,
-    lpx,
-    lpy,
-    pen_cycle,
-    pen_draw_line,
-    pen_col,
-    pen_line,
-    pen_min_luma,
-    pen_off,
-    pen_hold,
-    pend_from,
-    pend_to,
-    pend_line,
-    pend_g,
-    dirty,
-    no_defer,
-    phi1_data,
-    frame,
-    fb,
-    last_frame,
-});
+impl crate::state::Field for Vic {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        let Vic {
+            model,
+            t,
+            regs,
+            line,
+            cycle,
+            raster_y,
+            raster_compare,
+            irq_latch,
+            raster_match,
+            vc,
+            vcbase,
+            rc,
+            vmli,
+            display_state,
+            den_latch,
+            bad_line,
+            vmatrix,
+            ba_low,
+            ba_cycles,
+            refresh,
+            sprite_ptr,
+            sp_dma,
+            sp_display,
+            sp_exp,
+            sp_crunched,
+            sp_armed,
+            sp_new,
+            sp_gone,
+            sp_shifting,
+            sp_x,
+            sp_pri,
+            sp_mcm,
+            sp_xexp,
+            sp_reg_pend,
+            sp_mcbase,
+            sp_mc,
+            sp_data,
+            sp_shift,
+            sp_pos,
+            sp_xff,
+            coll_ss,
+            coll_sb,
+            coll_clr,
+            gfetch,
+            glatch,
+            shifter,
+            shift_c,
+            mc_phase,
+            mc_pair,
+            gmode,
+            g_ctrl,
+            main_border,
+            vert_border,
+            gfx_blank,
+            col_a,
+            col_b,
+            xscroll,
+            xs_pend,
+            col_split,
+            col_written,
+            lp_low,
+            lp_triggered,
+            lpx,
+            lpy,
+            pen_cycle,
+            pen_draw_line,
+            pen_col,
+            pen_line,
+            pen_min_luma,
+            pen_off,
+            pen_hold,
+            pend_from,
+            pend_to,
+            pend_line,
+            pend_g,
+            dirty,
+            no_defer,
+            phi1_data,
+            frame,
+            fb,
+            last_frame,
+        } = self;
+        model.field(s);
+        // The geometry follows the model; the framebuffers are saved as raw bytes of
+        // the model's size.
+        if s.loading() {
+            *t = model.timing();
+            if fb.len() != t.fb_len() {
+                *fb = vec![0; t.fb_len()].into_boxed_slice();
+                *last_frame = vec![0; t.fb_len()].into_boxed_slice();
+            }
+        }
+        regs.field(s);
+        line.field(s);
+        cycle.field(s);
+        raster_y.field(s);
+        raster_compare.field(s);
+        irq_latch.field(s);
+        raster_match.field(s);
+        vc.field(s);
+        vcbase.field(s);
+        rc.field(s);
+        vmli.field(s);
+        display_state.field(s);
+        den_latch.field(s);
+        bad_line.field(s);
+        vmatrix.field(s);
+        ba_low.field(s);
+        ba_cycles.field(s);
+        refresh.field(s);
+        sprite_ptr.field(s);
+        sp_dma.field(s);
+        sp_display.field(s);
+        sp_exp.field(s);
+        sp_crunched.field(s);
+        sp_armed.field(s);
+        sp_new.field(s);
+        sp_gone.field(s);
+        sp_shifting.field(s);
+        sp_x.field(s);
+        sp_pri.field(s);
+        sp_mcm.field(s);
+        sp_xexp.field(s);
+        sp_reg_pend.field(s);
+        sp_mcbase.field(s);
+        sp_mc.field(s);
+        sp_data.field(s);
+        sp_shift.field(s);
+        sp_pos.field(s);
+        sp_xff.field(s);
+        coll_ss.field(s);
+        coll_sb.field(s);
+        coll_clr.field(s);
+        gfetch.field(s);
+        glatch.field(s);
+        shifter.field(s);
+        shift_c.field(s);
+        mc_phase.field(s);
+        mc_pair.field(s);
+        gmode.field(s);
+        g_ctrl.field(s);
+        main_border.field(s);
+        vert_border.field(s);
+        gfx_blank.field(s);
+        col_a.field(s);
+        col_b.field(s);
+        xscroll.field(s);
+        xs_pend.field(s);
+        col_split.field(s);
+        col_written.field(s);
+        lp_low.field(s);
+        lp_triggered.field(s);
+        lpx.field(s);
+        lpy.field(s);
+        pen_cycle.field(s);
+        pen_draw_line.field(s);
+        pen_col.field(s);
+        pen_line.field(s);
+        pen_min_luma.field(s);
+        pen_off.field(s);
+        pen_hold.field(s);
+        pend_from.field(s);
+        pend_to.field(s);
+        pend_line.field(s);
+        pend_g.field(s);
+        dirty.field(s);
+        no_defer.field(s);
+        phi1_data.field(s);
+        frame.field(s);
+        s.bytes(fb);
+        s.bytes(last_frame);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -2149,6 +2403,51 @@ mod tests {
         assert_eq!((v.line, v.cycle, v.frame), (0, 1, 1));
         run(&mut v, &m, 1);
         assert_eq!(v.frame, 2);
+    }
+
+    #[test]
+    fn ntsc_frame_is_65_by_263() {
+        let m = Mem::new();
+        let mut v = Vic::new();
+        v.set_model(VicModel::Mos6567R8);
+        assert_eq!(v.fb.len(), 520 * 263);
+        run(&mut v, &m, 65 * 263);
+        assert_eq!((v.line, v.cycle, v.frame), (0, 1, 1));
+        // Back to PAL: geometry and buffers follow.
+        v.set_model(VicModel::Mos6569);
+        assert_eq!(v.fb.len(), FB_WIDTH * FB_HEIGHT);
+        run(&mut v, &m, 63 * 312);
+        assert_eq!(v.frame, 2);
+    }
+
+    /// phi1timing_ntsc (real 6567R8): p-accesses of sprites 0-3 in cycles 59, 61, 63,
+    /// 65, sprites 4-7 in 2, 4, 6, 8; BA three cycles ahead.
+    #[test]
+    fn ntsc_sprite_slots() {
+        let t = &NTSC;
+        let p: Vec<usize> = (0..8)
+            .map(|n| (1..=65).find(|&c| t.sprite_slot[c] == n as u8).unwrap())
+            .collect();
+        assert_eq!(p, [59, 61, 63, 65, 2, 4, 6, 8]);
+        assert_eq!(t.sprite_slot[1], 3 | 8);
+        assert_eq!(t.sprite_ba[56] & 1, 1);
+        assert_eq!(t.sprite_ba[55] & 1, 0);
+        // PAL stays as before.
+        let p: Vec<usize> = (0..8)
+            .map(|n| (1..=63).find(|&c| PAL.sprite_slot[c] == n as u8).unwrap())
+            .collect();
+        assert_eq!(p, [58, 60, 62, 1, 3, 5, 7, 9]);
+    }
+
+    #[test]
+    fn x_columns_round_trip() {
+        for t in [&PAL, &NTSC] {
+            for x in (0..t.x_wrap).step_by(7) {
+                assert_eq!(t.x_of_col(t.column_of_x(x)), x, "x {x:#x}");
+            }
+            assert_eq!(t.x_at(1, 0), if t.cycles == 63 { 0x194 } else { 0x19C });
+        }
+        assert_eq!(PAL.column_of_x(0x194), 0);
     }
 
     #[test]
@@ -2440,7 +2739,9 @@ mod tests {
         run(&mut v, &m, 63 * 312 * 2);
         // Clear MxXE in the cycle whose window starts at X = 112: from X = 118 on
         // (bit 9, first half) every pixel shifts, so bits 9..23 cover X = 118..132.
-        let c = (1..=63u8).find(|&c| window_x(c as usize) == 112).unwrap();
+        let c = (1..=63u8)
+            .find(|&c| PAL.window_x[c as usize] == 112)
+            .unwrap();
         to(&mut v, &m, 70, c);
         cycle_with_write(&mut v, &m, 0x1D, 0x00);
         to(&mut v, &m, 71, 1);
@@ -2746,7 +3047,7 @@ mod tests {
         mem.ram[0x07F8] = 13;
         mem.ram[0x07F9] = 13;
         mem.ram[0x0340 + 30] = 0x80;
-        let (x0, x1) = (window_x(30) - 8, window_x(40) - 8);
+        let (x0, x1) = (PAL.window_x[30] - 8, PAL.window_x[40] - 8);
         let mut lost = Vec::new();
         for x in x0..x1 {
             let mut v = Vic::new();

@@ -11,9 +11,10 @@
 //! at outside events (port writes, buttons). [`Datasette::next_event`] is the next
 //! cycle that needs [`Datasette::service`]: a read pulse in PLAY or a speed step.
 //!
-//! Positions are in q16 PAL cycles of tape time (1 << 16 = one cycle at nominal speed).
+//! Positions are in q16 machine cycles of tape time (1 << 16 = one cycle at nominal speed).
 
-use crate::media::tap::{PAL_HZ, Tap};
+use crate::c64::sid::ClockHz;
+use crate::media::tap::{NTSC_HZ, PAL_HZ, Tap};
 
 /// Nominal tape speed (q16 per C64 cycle).
 pub const NOMINAL: u32 = 1 << 16;
@@ -93,21 +94,24 @@ struct Recording {
     carry: u64,
     /// Position of the last pulse end (or the recording start).
     prev: u64,
-    /// New pulses (PAL cycles).
+    /// New pulses (machine cycles).
     pulses: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Datasette {
-    /// Pulse lengths in PAL cycles (converted from the image clock on insert).
+    /// Pulse lengths in machine cycles (converted from the image clock on insert).
     pulses: Vec<u32>,
+    /// Machine clock (PAL/NTSC; not saved – the machine sets it, see
+    /// [`Datasette::set_clock`]).
+    clock: ClockHz,
     inserted: bool,
     /// Machine/video bytes of the inserted image (kept for export).
     machine: u8,
     /// Current pulse and the tape position where it starts.
     idx: usize,
     start: u64,
-    /// Tape position (q16 PAL cycles).
+    /// Tape position (q16 machine cycles).
     pos: u64,
     /// Cycle up to which `pos` is integrated.
     last: u64,
@@ -141,6 +145,7 @@ impl Datasette {
     pub fn new(cfg: TapeConfig) -> Self {
         Datasette {
             pulses: Vec::new(),
+            clock: ClockHz(PAL_HZ as u64),
             inserted: false,
             machine: 0,
             idx: 0,
@@ -197,12 +202,12 @@ impl Datasette {
 
     /// Tape position in seconds.
     pub fn seconds(&self) -> f64 {
-        (self.pos >> 16) as f64 / PAL_HZ as f64
+        (self.pos >> 16) as f64 / self.clock.0 as f64
     }
 
     /// Total length of the tape contents in seconds.
     pub fn length_seconds(&self) -> f64 {
-        self.pulses.iter().map(|&p| p as u64).sum::<u64>() as f64 / PAL_HZ as f64
+        self.pulses.iter().map(|&p| p as u64).sum::<u64>() as f64 / self.clock.0 as f64
     }
 
     /// Three-digit tape counter (take-up reel revolutions through the counter gear;
@@ -218,18 +223,7 @@ impl Datasette {
     /// Insert a tape at its start (ejects the old one; a recording in progress ends).
     pub fn insert(&mut self, tap: &Tap, now: u64) {
         self.eject(now);
-        let clock = tap.clock_hz() as u64;
-        self.pulses = tap
-            .pulses
-            .iter()
-            .map(|&p| {
-                if clock == PAL_HZ as u64 {
-                    p
-                } else {
-                    ((p as u64 * PAL_HZ as u64 + clock / 2) / clock).max(1) as u32
-                }
-            })
-            .collect();
+        self.pulses = rescale(&tap.pulses, tap.clock_hz() as u64, self.clock.0);
         self.machine = tap.machine;
         self.inserted = true;
         self.modified = false;
@@ -260,9 +254,22 @@ impl Datasette {
         Tap {
             version: 1,
             machine: self.machine,
-            video: 0,
+            video: if self.clock.0 == NTSC_HZ as u64 { 1 } else { 0 },
             pulses: self.pulses.clone(),
         }
+    }
+
+    /// Machine clock in Hz. `rescale`: convert the pulses of the inserted tape from the
+    /// old clock (a power cycle into another machine model); `false` after loading a
+    /// state, whose pulses are already in the machine's cycles.
+    pub fn set_clock(&mut self, hz: u64, rescale_pulses: bool) {
+        if rescale_pulses && hz != self.clock.0 {
+            self.pulses = rescale(&self.pulses, self.clock.0, hz);
+            self.idx = 0;
+            self.start = 0;
+            self.pos = 0;
+        }
+        self.clock = ClockHz(hz);
     }
 
     /// Press a transport key before cycle `now` (host side, between ticks; STOP
@@ -559,8 +566,20 @@ impl crate::state::Blank for Recording {
     }
 }
 
+/// Pulse lengths from cycles of clock `from` to cycles of clock `to` (never 0).
+fn rescale(pulses: &[u32], from: u64, to: u64) -> Vec<u32> {
+    if from == to {
+        return pulses.to_vec();
+    }
+    pulses
+        .iter()
+        .map(|&p| ((p as u64 * to + from / 2) / from).max(1) as u32)
+        .collect()
+}
+
 crate::fields!(Datasette {
     pulses,
+    clock,
     inserted,
     machine,
     idx,

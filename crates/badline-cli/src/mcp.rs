@@ -10,7 +10,6 @@ use badline_core::c64::cia::CiaModel;
 use badline_core::c64::input::{
     JOY_DOWN, JOY_FIRE, JOY_LEFT, JOY_RIGHT, JOY_UP, Key, LightPen, PenKind, PotDevice, key_by_name,
 };
-use badline_core::c64::vic::{FB_WIDTH, X_ORIGIN, X_WRAP};
 use badline_core::cpu::disasm;
 use badline_core::machine::{BareMachine, Machine};
 use serde_json::{Value, json};
@@ -298,10 +297,13 @@ impl State {
         } else {
             &m.bus.vic.last_frame[..]
         };
-        let crop =
-            screenshot::Crop::by_name(a.get("crop").and_then(Value::as_str).unwrap_or("visible"))?;
+        let t = m.bus.vic.timing();
+        let crop = screenshot::Crop::for_timing(
+            a.get("crop").and_then(Value::as_str).unwrap_or("visible"),
+            t,
+        )?;
         let scale = a.get("scale").map(num).transpose()?.unwrap_or(2) as usize;
-        let png = screenshot::png(fb, crop, scale)?;
+        let png = screenshot::png_of(fb, t.fb_width, crop, scale)?;
         let mut text = format!(
             "frame {} ({}), raster line {} cycle {}",
             m.bus.vic.frame,
@@ -1233,8 +1235,10 @@ impl State {
                     m.set_lightpen(None);
                 } else {
                     let mut p = m.lightpen().unwrap_or(LightPen::new(0, 0));
-                    let crop = screenshot::Crop::by_name(
+                    let t = m.bus.vic.timing();
+                    let crop = screenshot::Crop::for_timing(
                         a.get("crop").and_then(Value::as_str).unwrap_or("visible"),
+                        t,
                     )?;
                     let scale = a.get("scale").map(num).transpose()?.unwrap_or(2).max(1);
                     let x = a.get("x").map(num).transpose()?;
@@ -1250,8 +1254,8 @@ impl State {
                                 crop.w, crop.h
                             ));
                         }
-                        p.x = ((crop.x + x) % FB_WIDTH) as u16;
-                        p.y = (crop.y + y) as u16;
+                        p.x = ((crop.x + x) % t.fb_width) as u16;
+                        p.y = ((crop.y + y) % t.lines as usize) as u16;
                     } else if m.lightpen().is_none() {
                         return Err("no pen on the screen yet: give x and y".into());
                     }
@@ -1283,7 +1287,7 @@ impl State {
                         "pen at raw ({}, {}) = sprite X ${:03X}, line {}, button {:?} {}, min_luma {}",
                         p.x,
                         p.y,
-                        (X_ORIGIN + p.x) % X_WRAP,
+                        v.timing().x_of_col(p.x as usize),
                         p.y,
                         p.kind,
                         if p.button { "pressed" } else { "released" },

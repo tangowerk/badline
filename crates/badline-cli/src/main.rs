@@ -464,9 +464,11 @@ fn main() -> ExitCode {
             )
             .and_then(|m| match screenshot {
                 Some(path) => {
-                    let png = screenshot::png(
+                    let t = m.bus.vic.timing();
+                    let png = screenshot::png_of(
                         &m.bus.vic.last_frame[..],
-                        screenshot::Crop::by_name(&crop)?,
+                        t.fb_width,
+                        screenshot::Crop::for_timing(&crop, t)?,
                         scale,
                     )?;
                     std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;

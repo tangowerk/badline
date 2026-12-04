@@ -31,6 +31,9 @@ pub const DRIVE_CLOCK_HZ: u32 = 1_000_000;
 /// in units of 1 / (18 * 10^6 * 17 734 475 / 25) s – both integers, so the ratio is exact.
 pub const C64_CYCLE_UNITS: u64 = 18_000_000;
 pub const DRIVE_CYCLE_UNITS: u64 = 17_734_475;
+/// One NTSC C64 cycle (14.31818 MHz / 14 = 1.0227 MHz) in the same units: 44/45 of a
+/// drive cycle, rounded (0.03 ppm).
+pub const NTSC_C64_CYCLE_UNITS: u64 = 17_340_376;
 
 pub const DOS_ROM_SIZE: usize = 0x4000;
 
