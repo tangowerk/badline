@@ -47,9 +47,12 @@ badline game.d64           # autostart a disk (.d64/.g64/.scp/.p64/.nib/.nbz), a
 
 Files can also be dropped onto the window; zip and 7z archives are browsed like
 folders (an archive with a single C64 medium starts it right away; on the command
-line `game.zip/disk2.d64` picks one of several). The picture is
-scaled sharply at the PAL pixel aspect (`--integer-scale`,
-`--crop visible|full|window`). badline measures the display and picks the smoothest
+line `game.zip/disk2.d64` picks one of several). A dropped PNG becomes a Koala
+Painter picture shown on the C64 (`badline koala pic.png pic.koa|pic.prg` converts
+on the command line). The picture is
+scaled sharply at the PAL pixel aspect or stretched to 4:3 (`--integer-scale`,
+`--crop visible|full|window|smart`; *smart* zooms onto the screen plus whatever the
+program draws into the border and follows it smoothly). badline measures the display and picks the smoothest
 way to show 50 Hz frames on it: on a display running at about 100 Hz (or 50, 150 …)
 the emulation locks to its VSync (each frame shown exactly twice, speed and pitch
 change by well under 1 %), with working VRR/FreeSync it follows the emulation, and
@@ -99,8 +102,13 @@ All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
 
 - **Keyboard**: *symbolic* (default) – types what your host layout prints, so `"`
   is `"` on German and US keyboards alike; *positional* – keys by position;
-  *Keyrah* – for real C64 keyboards on a Keyrah V2 adapter.
+  *Keyrah* – for real C64 keyboards on a Keyrah V2 adapter. Any PC key can be
+  put on another C64 key per mode on the Keys page (click the C64 key on the
+  keyboard picture, press the PC key).
 - **Joysticks**: gamepads (gilrs) and the numpad.
+- **Mouse and paddles**: with a 1351 mouse or paddles in a control port (Input
+  page), a click into the picture captures the host mouse; middle click or Alt+G
+  releases it.
 - **Drives #8/#9**: true 1541, virtual drive (image or host folder) or off; insert,
   eject, write protect, directory listing with LOAD+RUN by double-click. Changes to
   a disk are never written behind your back – on eject or quit badline asks

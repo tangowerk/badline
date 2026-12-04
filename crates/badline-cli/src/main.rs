@@ -38,8 +38,8 @@ struct Cli {
 struct GuiArgs {
     #[arg(long)]
     roms: Option<PathBuf>,
-    /// Picture region: visible (384×272, NTSC 384×247), full (whole frame) or window
-    /// (320×200);
+    /// Picture region: visible (384×272, NTSC 384×247), full (whole frame), window
+    /// (320×200) or smart (screen plus used border, GUI only);
     /// default from the config (visible).
     #[arg(long)]
     crop: Option<String>,
@@ -203,6 +203,9 @@ enum Cmd {
         #[arg(long)]
         save_state: Option<PathBuf>,
     },
+    /// Convert a PNG into a Koala Painter picture: `out.koa` (Koala file) or
+    /// `out.prg` (self-starting viewer). A .koa/.kla input only builds the viewer.
+    Koala { input: PathBuf, output: PathBuf },
     /// Play a PSID/RSID tune headless and record it as WAV.
     Sid {
         file: PathBuf,
@@ -498,6 +501,24 @@ fn main() -> ExitCode {
                 }
                 None => Ok(()),
             })
+        })(),
+        Cmd::Koala { input, output } => (|| {
+            let data = std::fs::read(&input).map_err(|e| format!("{}: {e}", input.display()))?;
+            let ext = |p: &std::path::Path| {
+                p.extension()
+                    .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default()
+            };
+            let koa = match ext(&input).as_str() {
+                "koa" | "kla" => data,
+                _ => badline_cli::koala::png_to_koala(&data)?,
+            };
+            let out = match ext(&output).as_str() {
+                "prg" => badline_cli::koala::viewer_prg(&koa)?,
+                "koa" | "kla" => koa,
+                e => return Err(format!("output must be .koa, .kla or .prg, not .{e}")),
+            };
+            std::fs::write(&output, out).map_err(|e| format!("{}: {e}", output.display()))
         })(),
         Cmd::Sid {
             file,

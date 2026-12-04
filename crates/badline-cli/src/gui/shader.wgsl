@@ -31,8 +31,11 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 }
 
 fn texel(t: texture_2d<u32>, p: vec2<i32>) -> vec4<f32> {
-    let size = vec2<i32>(u.crop.zw);
-    let c = clamp(p, vec2<i32>(0), size - vec2<i32>(1)) + vec2<i32>(u.crop.xy);
+    // The crop origin may be fractional (smart crop easing): `p` counts from its
+    // whole-pixel floor.
+    let o = vec2<i32>(floor(u.crop.xy));
+    let size = vec2<i32>(ceil(u.crop.xy + u.crop.zw)) - o;
+    let c = clamp(p, vec2<i32>(0), size - vec2<i32>(1)) + o;
     return u.palette[textureLoad(t, c, 0).r & 15u];
 }
 
@@ -95,7 +98,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (any(q < vec2<f32>(0.0)) || any(q >= vec2<f32>(1.0))) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let uv = q * u.crop.zw;
+    let uv = q * u.crop.zw + fract(u.crop.xy);
     let a = sharp(tex_a, uv);
     let b = sharp(tex_b, uv);
     if (u.bfi.x < 0.5) {

@@ -2,6 +2,7 @@
 //! (`~/.config/badline/config.toml`, macOS Application Support, `%APPDATA%`).
 //! Missing or unknown fields fall back to defaults, so old files keep loading.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,35 @@ impl KeyboardMode {
     }
 }
 
+/// Keymap overrides (#16): per keyboard mode, PC key name (`keymap::PC_KEYS`) →
+/// C64 target (`keymap::parse_target`: key name, `SHIFT+<key>`, `RESTORE`, `NONE`).
+/// They lie on top of the mode's own map.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KeymapConfig {
+    pub symbolic: BTreeMap<String, String>,
+    pub positional: BTreeMap<String, String>,
+    pub keyrah: BTreeMap<String, String>,
+}
+
+impl KeymapConfig {
+    pub fn get(&self, mode: KeyboardMode) -> &BTreeMap<String, String> {
+        match mode {
+            KeyboardMode::Symbolic => &self.symbolic,
+            KeyboardMode::Positional => &self.positional,
+            KeyboardMode::Keyrah => &self.keyrah,
+        }
+    }
+
+    pub fn get_mut(&mut self, mode: KeyboardMode) -> &mut BTreeMap<String, String> {
+        match mode {
+            KeyboardMode::Symbolic => &mut self.symbolic,
+            KeyboardMode::Positional => &mut self.positional,
+            KeyboardMode::Keyrah => &mut self.keyrah,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DriveMode {
@@ -63,8 +93,11 @@ impl DriveMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VideoConfig {
-    /// visible (384×272), full (504×312) or window (320×200).
+    /// visible (384×272), full (504×312), window (320×200) or smart (#27: the
+    /// screen plus whatever is drawn into the border, eased).
     pub crop: String,
+    /// Stretch the picture to 4:3 instead of the true pixel aspect.
+    pub force_43: bool,
     /// Anti-Micro-Stuttering: blend 50 Hz frames to the display rate (config key
     /// `anti_stutter`; the old key `blend` is still read).
     #[serde(alias = "blend")]
@@ -86,6 +119,7 @@ impl Default for VideoConfig {
     fn default() -> Self {
         VideoConfig {
             crop: "visible".into(),
+            force_43: false,
             anti_stutter: true,
             integer_scale: false,
             status_line: true,
@@ -167,7 +201,7 @@ impl DrivesConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InputConfig {
     pub keyboard: KeyboardMode,
@@ -175,9 +209,24 @@ pub struct InputConfig {
     pub numpad_joystick: bool,
     /// Pad 1 → port 1 instead of port 2 (F9).
     pub swap_ports: bool,
-    /// POT device in control port 1 / 2: "none", "paddles", "mouse", "koala" (M6d;
-    /// host mouse coupling comes later).
+    /// POT device in control port 1 / 2: "none", "paddles", "mouse", "koala" (M6d).
+    /// A 1351 or paddles are driven by the host mouse once a click captures it.
     pub port_devices: [String; 2],
+    /// Host mouse speed for the 1351/paddles in percent (100 = one 1351 step per
+    /// host pixel).
+    pub mouse_speed: u16,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        InputConfig {
+            keyboard: KeyboardMode::default(),
+            numpad_joystick: false,
+            swap_ports: false,
+            port_devices: Default::default(),
+            mouse_speed: 100,
+        }
+    }
 }
 
 impl InputConfig {
@@ -347,6 +396,8 @@ pub struct Config {
     pub hotkeys: super::hotkeys::HotkeyConfig,
     pub machine: MachineConfig,
     pub input: InputConfig,
+    /// Keymap overrides per keyboard mode (#16).
+    pub keymap: KeymapConfig,
     pub video: VideoConfig,
     pub display: DisplayConfig,
     pub audio: AudioConfig,

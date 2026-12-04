@@ -31,8 +31,10 @@ pub fn rotation(t: &Timing) -> usize {
 }
 
 /// Crop by name in the published (rotated) frame of `model`.
+/// `smart` (#27) gives the visible crop – its bounds; the renderer narrows it.
 pub fn crop(name: &str, model: VicModel) -> Result<Crop, String> {
     let t = model.timing();
+    let name = if name == "smart" { "visible" } else { name };
     let mut c = Crop::for_timing(name, t)?;
     if name != "full" {
         let lines = t.lines as usize;
@@ -59,7 +61,7 @@ mod tests {
         for model in VicModel::ALL {
             let t = model.timing();
             assert!(t.fb_width <= MAX_W && t.lines as usize <= MAX_H);
-            for name in ["visible", "full", "window"] {
+            for name in ["visible", "full", "window", "smart"] {
                 let c = crop(name, model).unwrap();
                 assert!(c.x + c.w <= t.fb_width, "{model:?} {name}");
                 assert!(c.y + c.h <= t.lines as usize, "{model:?} {name}");

@@ -13,17 +13,17 @@ use super::geometry::{self, MAX_H, MAX_W};
 use crate::screenshot::Crop;
 use crate::timing::bfi::{self, Light};
 
-/// Picture rectangle `(x, y, w, h)` in a `win_w × win_h` window: as large as fits at
-/// the pixel aspect `aspect`, centred; with `integer` the vertical scale is a whole
-/// number (if ≥ 1).
+/// Picture rectangle `(x, y, w, h)` in a `win_w × win_h` window for a crop of
+/// `crop_w × crop_h` frame pixels: as large as fits at the pixel aspect `aspect`,
+/// centred; with `integer` the vertical scale is a whole number (if ≥ 1).
 pub fn fit_picture(
     win_w: u32,
     win_h: u32,
-    crop: Crop,
+    (crop_w, crop_h): (f64, f64),
     aspect: f64,
     integer: bool,
 ) -> (f32, f32, f32, f32) {
-    let (cw, ch) = (crop.w as f64 * aspect, crop.h as f64);
+    let (cw, ch) = (crop_w * aspect, crop_h);
     let mut k = (win_w as f64 / cw).min(win_h as f64 / ch);
     if integer && k >= 1.0 {
         k = k.floor();
@@ -77,6 +77,11 @@ pub struct Renderer {
     pub crop_name: String,
     model: VicModel,
     pub integer: bool,
+    /// Stretch the picture to 4:3 whatever the crop (#27).
+    pub force_43: bool,
+    /// Smart crop state (crop name `smart`) and the frame it saw last.
+    smart: super::smartcrop::SmartCrop,
+    smart_seq: u64,
     /// Physical pixels at the bottom kept free for a panel (display setup): the
     /// picture fits into the rest.
     pub reserve_bottom: u32,
@@ -234,6 +239,9 @@ impl Renderer {
             crop_name,
             model,
             integer: false,
+            force_43: false,
+            smart: super::smartcrop::SmartCrop::new(),
+            smart_seq: u64::MAX,
             reserve_bottom: 0,
         })
     }
@@ -301,15 +309,37 @@ impl Renderer {
         self.loaded[slot] = frame.seq;
     }
 
-    /// Picture area in the frames of the model shown last.
+    /// Picture area in the frames of the model shown last (whole pixels; the smart
+    /// crop rounded).
     pub fn crop(&self) -> Crop {
+        if self.crop_name == "smart"
+            && let Some(c) = self.smart.crop(self.model)
+        {
+            return c;
+        }
         geometry::crop(&self.crop_name, self.model)
             .unwrap_or_else(|_| geometry::crop("visible", self.model).unwrap())
     }
 
-    /// Pixel aspect of the model shown last.
-    pub fn aspect(&self) -> f64 {
-        geometry::aspect(self.model)
+    /// Picture area `[x, y, w, h]` as drawn (fractional while the smart crop eases).
+    fn crop_f32(&self) -> [f32; 4] {
+        if self.crop_name == "smart"
+            && let Some(r) = self.smart.shown(self.model)
+        {
+            return r;
+        }
+        let c = self.crop();
+        [c.x as f32, c.y as f32, c.w as f32, c.h as f32]
+    }
+
+    /// Pixel aspect for a crop of `w × h` pixels: the model's, or the one that makes
+    /// the crop 4:3.
+    pub fn aspect_for(&self, w: f64, h: f64) -> f64 {
+        if self.force_43 {
+            4.0 / 3.0 * h / w
+        } else {
+            geometry::aspect(self.model)
+        }
     }
 
     pub fn max_texture_side(&self) -> usize {
@@ -365,21 +395,26 @@ impl Renderer {
         self.upload(1, newer);
         self.model = newer.model;
         self.refresh_palette();
-        let crop = self.crop();
+        if self.crop_name == "smart" && newer.seq != self.smart_seq {
+            self.smart_seq = newer.seq;
+            self.smart.update(newer.model, &newer.pixels);
+        }
+        let crop = self.crop_f32();
+        let (cw, ch) = (crop[2] as f64, crop[3] as f64);
         let (x, y, vw, vh) = fit_picture(
             self.config.width,
             self.config
                 .height
                 .saturating_sub(self.reserve_bottom)
                 .max(self.config.height / 3),
-            crop,
-            self.aspect(),
+            (cw, ch),
+            self.aspect_for(cw, ch),
             self.integer,
         );
         let u = Uniforms {
-            crop: [crop.x as f32, crop.y as f32, crop.w as f32, crop.h as f32],
+            crop,
             view: [x, y, vw, vh],
-            params: [w, vw / crop.w as f32, vh / crop.h as f32, 0.0],
+            params: [w, vw / crop[2], vh / crop[3], 0.0],
             bfi: [mode, light.phase as f32, light.k as f32, light.lit as f32],
             bfi2: [
                 light.gain(compensation),
@@ -480,15 +515,23 @@ mod tests {
         use super::geometry::PAL_ASPECT;
         let crop = Crop::by_name("visible").unwrap();
         // Wide window: height limits, picture centred horizontally.
-        let (x, y, w, h) = fit_picture(1920, 1080, crop, PAL_ASPECT, false);
+        let (x, y, w, h) = fit_picture(
+            1920,
+            1080,
+            (crop.w as f64, crop.h as f64),
+            PAL_ASPECT,
+            false,
+        );
         assert_eq!((y, h), (0.0, 1080.0));
         assert!((w as f64 / h as f64 - 384.0 * PAL_ASPECT / 272.0).abs() < 0.01);
         assert_eq!(x, ((1920.0 - w) / 2.0).floor());
         // Integer scaling: 1080 / 272 = 3.97 → 3×.
-        let (_, _, _, h) = fit_picture(1920, 1080, crop, PAL_ASPECT, true);
+        let (_, _, _, h) =
+            fit_picture(1920, 1080, (crop.w as f64, crop.h as f64), PAL_ASPECT, true);
         assert_eq!(h, 816.0);
         // Narrow window: width limits.
-        let (x, _, w, _) = fit_picture(400, 1000, crop, PAL_ASPECT, false);
+        let (x, _, w, _) =
+            fit_picture(400, 1000, (crop.w as f64, crop.h as f64), PAL_ASPECT, false);
         assert_eq!((x, w), (0.0, 400.0));
     }
 }

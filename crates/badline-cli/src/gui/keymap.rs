@@ -288,6 +288,9 @@ pub struct Keyboard {
     pub numpad_joy: bool,
     /// Port index (0 = port 1) the numpad joystick drives.
     pub numpad_port: usize,
+    /// User overrides of the current mode (#16): checked before the mode's own map;
+    /// `None` = the PC key does nothing.
+    pub overrides: Vec<(KeyCode, Option<Mapped>)>,
     held: Vec<(KeyCode, Held)>,
 }
 
@@ -296,7 +299,10 @@ impl Keyboard {
     /// the key does anything.
     pub fn press(&mut self, code: KeyCode, ch: Option<char>) -> bool {
         self.held.retain(|(c, _)| *c != code);
-        let held = if self.mode == KeyboardMode::Keyrah {
+        let over = self.overrides.iter().find(|(c, _)| *c == code);
+        let held = if let Some(&(_, m)) = over {
+            m.map(|m| Held::Press(m.into()))
+        } else if self.mode == KeyboardMode::Keyrah {
             match keyrah_joy(code) {
                 Some((port, bits)) => Some(Held::Joy(port, bits)),
                 None => keyrah(code).map(|m| Held::Press(m.into())),
@@ -377,6 +383,232 @@ pub fn matrix_for(held: impl IntoIterator<Item = KeyCode>) -> ([u8; 8], bool) {
     }
     (matrix, restore)
 }
+
+/// PC keys that can carry a keymap override, by their config names (winit
+/// `KeyCode` names, US positions).
+pub const PC_KEYS: &[(&str, KeyCode)] = {
+    use KeyCode::*;
+    &[
+        ("Backquote", Backquote),
+        ("Digit1", Digit1),
+        ("Digit2", Digit2),
+        ("Digit3", Digit3),
+        ("Digit4", Digit4),
+        ("Digit5", Digit5),
+        ("Digit6", Digit6),
+        ("Digit7", Digit7),
+        ("Digit8", Digit8),
+        ("Digit9", Digit9),
+        ("Digit0", Digit0),
+        ("Minus", Minus),
+        ("Equal", Equal),
+        ("Backspace", Backspace),
+        ("Tab", Tab),
+        ("KeyQ", KeyQ),
+        ("KeyW", KeyW),
+        ("KeyE", KeyE),
+        ("KeyR", KeyR),
+        ("KeyT", KeyT),
+        ("KeyY", KeyY),
+        ("KeyU", KeyU),
+        ("KeyI", KeyI),
+        ("KeyO", KeyO),
+        ("KeyP", KeyP),
+        ("BracketLeft", BracketLeft),
+        ("BracketRight", BracketRight),
+        ("Backslash", Backslash),
+        ("CapsLock", CapsLock),
+        ("KeyA", KeyA),
+        ("KeyS", KeyS),
+        ("KeyD", KeyD),
+        ("KeyF", KeyF),
+        ("KeyG", KeyG),
+        ("KeyH", KeyH),
+        ("KeyJ", KeyJ),
+        ("KeyK", KeyK),
+        ("KeyL", KeyL),
+        ("Semicolon", Semicolon),
+        ("Quote", Quote),
+        ("Enter", Enter),
+        ("ShiftLeft", ShiftLeft),
+        ("IntlBackslash", IntlBackslash),
+        ("KeyZ", KeyZ),
+        ("KeyX", KeyX),
+        ("KeyC", KeyC),
+        ("KeyV", KeyV),
+        ("KeyB", KeyB),
+        ("KeyN", KeyN),
+        ("KeyM", KeyM),
+        ("Comma", Comma),
+        ("Period", Period),
+        ("Slash", Slash),
+        ("ShiftRight", ShiftRight),
+        ("ControlLeft", ControlLeft),
+        ("SuperLeft", SuperLeft),
+        ("AltLeft", AltLeft),
+        ("Space", Space),
+        ("AltRight", AltRight),
+        ("SuperRight", SuperRight),
+        ("ContextMenu", ContextMenu),
+        ("ControlRight", ControlRight),
+        ("Escape", Escape),
+        ("F1", F1),
+        ("F2", F2),
+        ("F3", F3),
+        ("F4", F4),
+        ("F5", F5),
+        ("F6", F6),
+        ("F7", F7),
+        ("F8", F8),
+        ("F9", F9),
+        ("F10", F10),
+        ("F11", F11),
+        ("F12", F12),
+        ("Insert", Insert),
+        ("Delete", Delete),
+        ("Home", Home),
+        ("End", End),
+        ("PageUp", PageUp),
+        ("PageDown", PageDown),
+        ("ArrowUp", ArrowUp),
+        ("ArrowDown", ArrowDown),
+        ("ArrowLeft", ArrowLeft),
+        ("ArrowRight", ArrowRight),
+        ("NumLock", NumLock),
+        ("NumpadDivide", NumpadDivide),
+        ("NumpadMultiply", NumpadMultiply),
+        ("NumpadSubtract", NumpadSubtract),
+        ("NumpadAdd", NumpadAdd),
+        ("NumpadEnter", NumpadEnter),
+        ("NumpadDecimal", NumpadDecimal),
+        ("Numpad0", Numpad0),
+        ("Numpad1", Numpad1),
+        ("Numpad2", Numpad2),
+        ("Numpad3", Numpad3),
+        ("Numpad4", Numpad4),
+        ("Numpad5", Numpad5),
+        ("Numpad6", Numpad6),
+        ("Numpad7", Numpad7),
+        ("Numpad8", Numpad8),
+        ("Numpad9", Numpad9),
+    ]
+};
+
+pub fn pc_key_name(code: KeyCode) -> Option<&'static str> {
+    PC_KEYS.iter().find(|(_, k)| *k == code).map(|(n, _)| *n)
+}
+
+pub fn pc_key_by_name(name: &str) -> Option<KeyCode> {
+    PC_KEYS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, k)| *k)
+}
+
+/// Override target from the config: a C64 key name (`key_by_name`), `SHIFT+<key>`
+/// (with right SHIFT), `RESTORE`, or `NONE` (the PC key does nothing) → `Some(None)`.
+/// `None` = not understood.
+pub fn parse_target(s: &str) -> Option<Option<Mapped>> {
+    let up = s.trim().to_ascii_uppercase();
+    match up.as_str() {
+        "NONE" => return Some(None),
+        "RESTORE" => return Some(Some(Mapped::Restore)),
+        _ => {}
+    }
+    if let Some(base) = up.strip_prefix("SHIFT+") {
+        return Some(Some(Mapped::Keys(key_by_name(base)?, Some(RSHIFT))));
+    }
+    Some(Some(Mapped::Keys(key_by_name(&up)?, None)))
+}
+
+/// Overrides from config entries (PC key name → target); unknown entries are
+/// skipped.
+pub fn overrides<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a String)>,
+) -> Vec<(KeyCode, Option<Mapped>)> {
+    entries
+        .into_iter()
+        .filter_map(|(k, v)| Some((pc_key_by_name(k)?, parse_target(v)?)))
+        .collect()
+}
+
+/// The C64 keyboard for the keymap picture: rows of (key name, keycap label,
+/// width in key units). `RESTORE` is not in the matrix.
+pub const C64_LAYOUT: &[&[(&str, &str, f32)]] = &[
+    &[
+        ("LEFT_ARROW", "←", 1.0),
+        ("1", "1", 1.0),
+        ("2", "2", 1.0),
+        ("3", "3", 1.0),
+        ("4", "4", 1.0),
+        ("5", "5", 1.0),
+        ("6", "6", 1.0),
+        ("7", "7", 1.0),
+        ("8", "8", 1.0),
+        ("9", "9", 1.0),
+        ("0", "0", 1.0),
+        ("+", "+", 1.0),
+        ("-", "−", 1.0),
+        ("POUND", "£", 1.0),
+        ("HOME", "CLR", 1.0),
+        ("DEL", "DEL", 1.0),
+        ("F1", "F1", 1.5),
+    ],
+    &[
+        ("CTRL", "CTRL", 1.5),
+        ("Q", "Q", 1.0),
+        ("W", "W", 1.0),
+        ("E", "E", 1.0),
+        ("R", "R", 1.0),
+        ("T", "T", 1.0),
+        ("Y", "Y", 1.0),
+        ("U", "U", 1.0),
+        ("I", "I", 1.0),
+        ("O", "O", 1.0),
+        ("P", "P", 1.0),
+        ("@", "@", 1.0),
+        ("*", "*", 1.0),
+        ("UP_ARROW", "↑", 1.0),
+        ("RESTORE", "RESTORE", 1.5),
+        ("F3", "F3", 1.5),
+    ],
+    &[
+        ("RUNSTOP", "STOP", 1.0),
+        ("A", "A", 1.0),
+        ("S", "S", 1.0),
+        ("D", "D", 1.0),
+        ("F", "F", 1.0),
+        ("G", "G", 1.0),
+        ("H", "H", 1.0),
+        ("J", "J", 1.0),
+        ("K", "K", 1.0),
+        ("L", "L", 1.0),
+        (":", ":", 1.0),
+        (";", ";", 1.0),
+        ("=", "=", 1.0),
+        ("RETURN", "RETURN", 2.0),
+        ("F5", "F5", 1.5),
+    ],
+    &[
+        ("CBM", "C=", 1.0),
+        ("LSHIFT", "SHIFT", 1.5),
+        ("Z", "Z", 1.0),
+        ("X", "X", 1.0),
+        ("C", "C", 1.0),
+        ("V", "V", 1.0),
+        ("B", "B", 1.0),
+        ("N", "N", 1.0),
+        ("M", "M", 1.0),
+        (",", ",", 1.0),
+        (".", ".", 1.0),
+        ("/", "/", 1.0),
+        ("RSHIFT", "SHIFT", 1.5),
+        ("CRSR_DOWN", "↓↑", 1.0),
+        ("CRSR_RIGHT", "→←", 1.0),
+        ("F7", "F7", 1.5),
+    ],
+    &[("SPACE", "SPACE", 9.0)],
+];
 
 #[cfg(test)]
 mod tests {
@@ -656,5 +888,57 @@ mod tests {
             F8,
         ];
         CODES.get(i as usize).copied()
+    }
+
+    #[test]
+    fn overrides_win_over_the_mode_and_can_disable_keys() {
+        let entries: std::collections::BTreeMap<String, String> = [
+            ("KeyZ", "Y"),
+            ("KeyY", "Z"),
+            ("F2", "shift+F1"),
+            ("PageDown", "RESTORE"),
+            ("KeyQ", "none"),
+            ("Bogus", "A"),
+            ("KeyA", "NOPE"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let mut k = kb(KeyboardMode::Positional);
+        k.overrides = overrides(&entries);
+        assert_eq!(k.overrides.len(), 5);
+        assert!(k.press(KeyCode::KeyZ, None));
+        only(&k.state(), &["Y"]);
+        k.release(KeyCode::KeyZ);
+        assert!(k.press(KeyCode::F2, None));
+        only(&k.state(), &["F1", "RSHIFT"]);
+        k.release(KeyCode::F2);
+        assert!(k.press(KeyCode::PageDown, None));
+        assert!(k.state().restore);
+        k.release(KeyCode::PageDown);
+        assert!(!k.press(KeyCode::KeyQ, None));
+        only(&k.state(), &[]);
+        // Not overridden: the mode's map.
+        assert!(k.press(KeyCode::KeyA, None));
+        only(&k.state(), &["A"]);
+    }
+
+    #[test]
+    fn layout_names_every_c64_key_once() {
+        let mut names: Vec<&str> = C64_LAYOUT
+            .iter()
+            .flat_map(|r| r.iter().map(|k| k.0))
+            .collect();
+        assert_eq!(names.len(), 65);
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 65);
+        for n in names {
+            assert!(parse_target(n).flatten().is_some(), "{n}");
+        }
+        for (n, k) in PC_KEYS {
+            assert_eq!(pc_key_by_name(n), Some(*k));
+            assert_eq!(pc_key_name(*k), Some(*n));
+        }
     }
 }

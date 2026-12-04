@@ -14,10 +14,12 @@ pub mod emu;
 pub mod geometry;
 pub mod hotkeys;
 pub mod keymap;
+pub mod mouse;
 pub mod pads;
 pub mod presented;
 pub mod report;
 pub mod setup;
+pub mod smartcrop;
 pub mod sound;
 pub mod states;
 pub mod states_page;
@@ -35,13 +37,12 @@ use std::time::{Duration, Instant};
 
 use egui_winit::winit;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Fullscreen, Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::roms;
-use crate::screenshot::Crop;
 use config::Config;
 use emu::{Cmd, Shared};
 use hotkeys::Hot;
@@ -88,7 +89,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     }
     let mut cfg = file_cfg.clone();
     if let Some(c) = &opts.crop {
-        Crop::by_name(c)?;
+        geometry::crop(c, badline_core::c64::vic::VicModel::Mos6569)?;
         cfg.video.crop = c.clone();
     }
     if let Some(m) = &opts.machine {
@@ -142,6 +143,11 @@ pub fn run(opts: Options) -> Result<(), String> {
         refresh_hz: None,
         under_base: 0,
         steady_since: Instant::now(),
+        grab: None,
+        mouse_motion: mouse::Motion::default(),
+        mouse_dev: None,
+        mouse_buttons: [false; 2],
+        mouse_dirty: false,
         fps: 0.0,
         stat_t: Instant::now(),
         env: None,
@@ -281,12 +287,118 @@ struct App {
     steady_since: Instant,
     error: Option<String>,
     exit: bool,
+    /// Port whose 1351/paddles the captured host mouse drives (#20).
+    grab: Option<usize>,
+    mouse_motion: mouse::Motion,
+    /// Device whose motion counts while captured (X11 reports the same raw motion
+    /// for the master and the slave pointer – taking both doubled the speed).
+    mouse_dev: Option<DeviceId>,
+    mouse_buttons: [bool; 2],
+    /// Buttons changed since the last `Cmd::HostMouse`.
+    mouse_dirty: bool,
 }
 
 impl App {
     fn send(&self, cmd: Cmd) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(cmd);
+        }
+    }
+
+    /// First control port with a device the host mouse drives (1351, paddles).
+    fn mouse_port(&self) -> Option<usize> {
+        (0..2).find(|&p| mouse::drives(&self.cfg.input.port_device(p)))
+    }
+
+    /// Capture the host pointer for the 1351/paddles (#20): relative motion, hidden
+    /// cursor. Notice when no port has such a device.
+    fn capture_mouse(&mut self) {
+        let Some(port) = self.mouse_port() else {
+            self.shared
+                .notice("no mouse or paddles in a control port (Input page)".into());
+            return;
+        };
+        let Some(r) = &self.renderer else { return };
+        let grabbed = r
+            .window
+            .set_cursor_grab(CursorGrabMode::Locked)
+            .or_else(|_| r.window.set_cursor_grab(CursorGrabMode::Confined));
+        if let Err(e) = grabbed {
+            self.shared.notice(format!("mouse capture failed: {e}"));
+            return;
+        }
+        r.window.set_cursor_visible(false);
+        self.grab = Some(port);
+        self.mouse_motion = mouse::Motion::default();
+        self.mouse_dev = None;
+        let release = self
+            .cfg
+            .hotkeys
+            .chords(Hot::MouseCapture)
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        self.shared.notice(format!(
+            "mouse → port {} ({}) – middle click or {release} releases",
+            port + 1,
+            self.cfg.input.port_device(port).name()
+        ));
+    }
+
+    fn release_mouse(&mut self) {
+        let Some(port) = self.grab.take() else { return };
+        if let Some(r) = &self.renderer {
+            let _ = r.window.set_cursor_grab(CursorGrabMode::None);
+            r.window.set_cursor_visible(true);
+        }
+        if self.mouse_buttons != [false; 2] {
+            self.mouse_buttons = [false; 2];
+            self.send(Cmd::HostMouse(port, (0, 0), [false; 2]));
+        }
+        self.mouse_motion = mouse::Motion::default();
+        self.mouse_dirty = false;
+        self.shared.notice("mouse released".into());
+    }
+
+    /// Send the captured mouse's motion and buttons to the emulation (once per
+    /// event-loop turn).
+    fn flush_mouse(&mut self) {
+        let Some(port) = self.grab else { return };
+        let dev = self.cfg.input.port_device(port);
+        if !mouse::drives(&dev) {
+            // The device was changed on the Input page.
+            self.release_mouse();
+            return;
+        }
+        let speed = self.cfg.input.mouse_speed.clamp(10, 1000) as f64 / 100.0;
+        let units = self.mouse_motion.take(&dev, speed);
+        if units != (0, 0) || self.mouse_dirty {
+            self.mouse_dirty = false;
+            self.send(Cmd::HostMouse(port, units, self.mouse_buttons));
+        }
+    }
+
+    /// A click into the picture (overlay closed, nothing under the pointer) captures
+    /// the mouse when a port has a 1351 or paddles.
+    fn mouse_button(&mut self, button: MouseButton, down: bool) {
+        if self.grab.is_some() {
+            match button {
+                MouseButton::Left => self.mouse_buttons[0] = down,
+                MouseButton::Right => self.mouse_buttons[1] = down,
+                MouseButton::Middle if down => return self.release_mouse(),
+                _ => return,
+            }
+            self.mouse_dirty = true;
+            return;
+        }
+        let free = !self.ui.open
+            && self.rom_dialog.is_none()
+            && !self.ui.prompting()
+            && self.setup.is_none()
+            && !self.egui_ctx.is_pointer_over_egui()
+            && !self.egui_ctx.egui_wants_pointer_input();
+        if button == MouseButton::Left && down && free && self.mouse_port().is_some() {
+            self.capture_mouse();
         }
     }
 
@@ -398,10 +510,16 @@ impl App {
     /// Push config values into the renderer and keyboard.
     fn apply_config(&mut self) {
         if let Some(r) = &mut self.renderer {
-            if Crop::by_name(&self.cfg.video.crop).is_ok() {
+            if geometry::crop(
+                &self.cfg.video.crop,
+                badline_core::c64::vic::VicModel::Mos6569,
+            )
+            .is_ok()
+            {
                 r.crop_name = self.cfg.video.crop.clone();
             }
             r.integer = self.cfg.video.integer_scale;
+            r.force_43 = self.cfg.video.force_43;
             r.set_palette(&self.cfg.video.palette);
         }
         let prefs = crate::timing::Prefs {
@@ -416,6 +534,7 @@ impl App {
         self.shared.sync.lock().unwrap().set_prefs(prefs, now);
         self.keyboard.mode = self.cfg.input.keyboard;
         self.keyboard.numpad_joy = self.cfg.input.numpad_joystick;
+        self.keyboard.overrides = keymap::overrides(self.cfg.keymap.get(self.cfg.input.keyboard));
         self.keyboard.numpad_port = pads::port_of_pad(0, self.cfg.input.swap_ports);
         self.keyboard.clear();
         self.send_keys();
@@ -900,7 +1019,7 @@ impl App {
             Hot::TapePlay => self.send(Cmd::TapeKey(Tape::Play)),
             Hot::TapeStop => self.send(Cmd::TapeKey(Tape::Stop)),
             Hot::CycleCrop => {
-                let order = ["visible", "full", "window"];
+                let order = ["visible", "full", "window", "smart"];
                 let i = order.iter().position(|&c| c == self.cfg.video.crop);
                 let next = order[i.map_or(0, |i| (i + 1) % order.len())];
                 self.cfg.video.crop = next.into();
@@ -918,6 +1037,13 @@ impl App {
                 self.save_config();
                 self.shared
                     .notice(format!("volume {} %", self.cfg.audio.volume));
+            }
+            Hot::MouseCapture => {
+                if self.grab.is_some() {
+                    self.release_mouse();
+                } else {
+                    self.capture_mouse();
+                }
             }
             Hot::Mute => {
                 self.cfg.audio.mute = !self.cfg.audio.mute;
@@ -979,8 +1105,12 @@ impl App {
         let Some(frame) = self.shared.frames.lock().unwrap().back().cloned() else {
             return;
         };
-        let crop = geometry::crop(&self.cfg.video.crop, frame.model)
-            .unwrap_or_else(|_| geometry::crop("visible", frame.model).unwrap());
+        let crop = match &self.renderer {
+            // The smart crop as shown now.
+            Some(r) if self.cfg.video.crop == "smart" => r.crop(),
+            _ => geometry::crop(&self.cfg.video.crop, frame.model)
+                .unwrap_or_else(|_| geometry::crop("visible", frame.model).unwrap()),
+        };
         let dir = self.cfg.video.screenshot_dir();
         let rgb = palette_rgb(&self.cfg.video.palette, frame.model.is_ntsc());
         let res = crate::screenshot::png_stride(&frame.pixels, frame.width(), crop, 1, rgb)
@@ -1092,6 +1222,27 @@ impl App {
                     let chord = hotkeys::Chord::new(self.mods, code);
                     self.cfg.hotkeys.set_chords(h, vec![chord.text()]);
                     self.save_config();
+                }
+                self.ui.capture_done();
+            }
+            return;
+        }
+        // Keymap capture on the keys page (#16): the next PC key gets the C64 target.
+        if let Some(target) = self.ui.capturing_map() {
+            if down && !ev.repeat {
+                if code != KeyCode::Escape {
+                    match keymap::pc_key_name(code) {
+                        Some(name) => {
+                            let mode = self.cfg.input.keyboard;
+                            self.cfg
+                                .keymap
+                                .get_mut(mode)
+                                .insert(name.to_string(), target);
+                            self.save_config();
+                            self.apply_config();
+                        }
+                        None => self.shared.notice(format!("{code:?} can't be mapped")),
+                    }
                 }
                 self.ui.capture_done();
             }
@@ -1727,14 +1878,19 @@ impl ApplicationHandler for App {
             return;
         }
         let model = self.cfg.machine.vic_model();
-        let crop_name = if Crop::by_name(&self.cfg.video.crop).is_ok() {
+        let crop_name = if geometry::crop(&self.cfg.video.crop, model).is_ok() {
             self.cfg.video.crop.clone()
         } else {
             "visible".to_string()
         };
         let crop = geometry::crop(&crop_name, model).unwrap();
+        let aspect = if self.cfg.video.force_43 {
+            4.0 / 3.0 * crop.h as f64 / crop.w as f64
+        } else {
+            geometry::aspect(model)
+        };
         let size = winit::dpi::LogicalSize::new(
-            (crop.w as f64 * geometry::aspect(model) * 2.0).round(),
+            (crop.w as f64 * aspect * 2.0).round(),
             crop.h as f64 * 2.0,
         );
         let attrs = Window::default_attributes()
@@ -1818,6 +1974,10 @@ impl ApplicationHandler for App {
                 // Keys released while unfocused never arrive: let go of everything.
                 self.keyboard.clear();
                 self.send_keys();
+                self.release_mouse();
+            }
+            WindowEvent::MouseInput { state, button, .. } if self.tx.is_some() => {
+                self.mouse_button(button, state == ElementState::Pressed);
             }
             WindowEvent::DroppedFile(path) if self.tx.is_some() => {
                 self.cfg.add_recent(&path);
@@ -1829,7 +1989,16 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn device_event(&mut self, _el: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        if let (Some(_), DeviceEvent::MouseMotion { delta }) = (self.grab, event)
+            && *self.mouse_dev.get_or_insert(id) == id
+        {
+            self.mouse_motion.add(delta.0, delta.1);
+        }
+    }
+
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        self.flush_mouse();
         // Render continuously; presentation blocks on VSync. While paused the picture
         // stands still: redraw only after window events (input for the overlay,
         // resize, expose), so a paused emulator costs next to no CPU.

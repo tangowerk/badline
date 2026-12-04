@@ -26,7 +26,14 @@ const WARN: Color32 = Color32::from_rgb(0xFF, 0xCF, 0x7A);
 pub const STATUS_H: f32 = 24.0;
 
 /// File types the browser offers.
-pub const MEDIA_EXT: [&str; 11] = crate::archive::MEDIA_EXT;
+/// Media the browser lists: archive media plus pictures (PNG → Koala, #6) – those
+/// stay out of `archive::MEDIA_EXT` so screenshots in a game zip don't count.
+pub const MEDIA_EXT: [&str; 14] = {
+    let a = crate::archive::MEDIA_EXT;
+    [
+        a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], "png", "koa", "kla",
+    ]
+};
 /// How long the start hotkey card stays.
 const HINTS_TIME: std::time::Duration = std::time::Duration::from_secs(12);
 const DISK_EXT: [&str; 6] = ["d64", "g64", "scp", "p64", "nib", "nbz"];
@@ -167,6 +174,10 @@ pub struct Ui {
     pub open: bool,
     /// Keys page: waiting for a key chord (false) or pad button (true) to bind.
     capture: Option<(super::hotkeys::Hot, bool)>,
+    /// Keys page keymap (#16): C64 target waiting for the PC key to put it on.
+    map_capture: Option<String>,
+    /// Keymap picture: the clicked C64 key gets SHIFT added.
+    map_shift: bool,
     /// The start hotkey card shows until then (or until the overlay opens).
     hints_until: Option<std::time::Instant>,
     /// Screenshot folder being edited on the video page.
@@ -193,6 +204,8 @@ impl Ui {
         Ui {
             open: false,
             capture: None,
+            map_capture: None,
+            map_shift: false,
             hints_until: Some(std::time::Instant::now() + HINTS_TIME),
             shot_dir: None,
             page: Page::Media,
@@ -217,8 +230,14 @@ impl Ui {
         self.capture.filter(|c| c.1 && self.open).map(|c| c.0)
     }
 
+    /// The keymap target waiting for a PC key on the keys page.
+    pub fn capturing_map(&self) -> Option<String> {
+        self.map_capture.clone().filter(|_| self.open)
+    }
+
     pub fn capture_done(&mut self) {
         self.capture = None;
+        self.map_capture = None;
     }
 
     pub fn toggle(&mut self) {
@@ -282,7 +301,7 @@ impl Ui {
         if !crate::archive::is_archive(&path) {
             return Some(path);
         }
-        if let Ok([one]) = crate::archive::media(&path, &MEDIA_EXT).as_deref()
+        if let Ok([one]) = crate::archive::media(&path, &crate::archive::MEDIA_EXT).as_deref()
             && let Ok(p) = crate::archive::extract(&path, one, &archive_cache())
         {
             return Some(p);
@@ -393,6 +412,7 @@ impl Ui {
                         .clicked()
                     {
                         self.capture = Some((h, false));
+                        self.map_capture = None;
                     }
                     let pb = cfg.hotkeys.pad_button(h);
                     let pt = if waiting(true) {
@@ -411,6 +431,7 @@ impl Ui {
                         .clicked()
                     {
                         self.capture = Some((h, true));
+                        self.map_capture = None;
                     }
                     if ui.small_button("×").on_hover_text("unbind").clicked() {
                         cfg.hotkeys.set_chords(h, Vec::new());
@@ -435,7 +456,120 @@ impl Ui {
             self.actions.push(Action::Config);
         }
         ui.add_space(10.0);
+        self.keymap_editor(ui, cfg);
         keys_page_rest(ui, cfg);
+    }
+
+    /// Keymap overrides of the current keyboard mode (#16): click a C64 key, press
+    /// the PC key that should type it.
+    fn keymap_editor(&mut self, ui: &mut egui::Ui, cfg: &mut Config) {
+        use super::keymap::{C64_LAYOUT, parse_target};
+        let mode = cfg.input.keyboard;
+        heading(
+            ui,
+            "Keyboard mapping",
+            &format!(
+                "{} keyboard – click a C64 key, then press the PC key for it (Esc cancels)",
+                mode.label()
+            ),
+        );
+        let map = cfg.keymap.get(mode).clone();
+        // C64 keys some override points at (highlighted).
+        let used: Vec<String> = map
+            .values()
+            .map(|v| {
+                v.to_ascii_uppercase()
+                    .trim_start_matches("SHIFT+")
+                    .to_string()
+            })
+            .collect();
+        // Widest row: 15 keys + F-key (16.5 units) in the page column.
+        // (The page sits in a scroll area wider than its clip – measure the clip.)
+        let avail = (ui.clip_rect().right() - ui.cursor().left() - 6.0).min(ui.available_width());
+        let unit = ((avail - 34.0) / 16.5).clamp(18.0, 30.0);
+        ui.spacing_mut().button_padding = Vec2::new(1.0, 1.0);
+        for row in C64_LAYOUT {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if row.len() == 1 {
+                    // Space bar under the letters.
+                    ui.add_space(unit * 3.0);
+                }
+                for &(name, label, w) in *row {
+                    let target = if self.map_shift && name != "RESTORE" {
+                        format!("SHIFT+{name}")
+                    } else {
+                        name.to_string()
+                    };
+                    let waiting = self.map_capture.as_deref() == Some(target.as_str());
+                    let mut text = RichText::new(label).size(11.0);
+                    if used.iter().any(|u| u == name) {
+                        text = text.color(ACCENT);
+                    }
+                    let b = egui::Button::new(text)
+                        .selected(waiting)
+                        .stroke(Stroke::new(1.0, MUTED.gamma_multiply(0.5)));
+                    if ui
+                        .add_sized([unit * w - 2.0, 22.0], b)
+                        .on_hover_text(format!("{target}: click, then press a PC key"))
+                        .clicked()
+                    {
+                        self.capture = None;
+                        self.map_capture = Some(target);
+                    }
+                }
+            });
+        }
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut self.map_shift, "with SHIFT");
+            let waiting = self.map_capture.as_deref() == Some("NONE");
+            if ui
+                .add(egui::Button::selectable(waiting, "Disable a PC key…"))
+                .clicked()
+            {
+                self.map_capture = Some("NONE".into());
+            }
+            if self.map_capture.is_some() {
+                ui.label(RichText::new("press a PC key…").color(WARN));
+                if ui.button("Cancel").clicked() {
+                    self.map_capture = None;
+                }
+            }
+            if !map.is_empty() && ui.button("Reset to default").clicked() {
+                cfg.keymap.get_mut(mode).clear();
+                changed = true;
+            }
+        });
+        if !map.is_empty() {
+            egui::Grid::new("keymap").striped(true).show(ui, |ui| {
+                for (pc, target) in &map {
+                    ui.label(RichText::new(pc).monospace());
+                    let ok = parse_target(target).is_some()
+                        && super::keymap::pc_key_by_name(pc).is_some();
+                    let shown = if target.eq_ignore_ascii_case("none") {
+                        "(nothing)".to_string()
+                    } else {
+                        format!("→ {target}")
+                    };
+                    ui.label(if ok {
+                        RichText::new(shown)
+                    } else {
+                        RichText::new(format!("{shown} (not understood, ignored)")).color(WARN)
+                    });
+                    if ui.small_button("×").on_hover_text("remove").clicked() {
+                        cfg.keymap.get_mut(mode).remove(pc);
+                        changed = true;
+                    }
+                    ui.end_row();
+                }
+            });
+        } else {
+            ui.label(RichText::new("No overrides – the mode's own map applies").color(MUTED));
+        }
+        if changed {
+            self.actions.push(Action::Config);
+        }
     }
 
     fn system_check(&mut self, ui: &mut egui::Ui, v: &View) {
@@ -1407,8 +1541,8 @@ impl Ui {
                 egui::Checkbox::new(&mut cfg.input.numpad_joystick, numpad_text),
             )
             .changed();
-        // POT devices (M6d S2): plugged in next to the joystick; positions/buttons come
-        // from MCP for now (host mouse coupling: backlog #20/#21).
+        // POT devices (M6d S2): plugged in next to the joystick; a 1351 or paddles
+        // follow the host mouse once a click into the picture captures it (#20).
         for port in 0..2 {
             ui.horizontal(|ui| {
                 ui.label(format!("Port {} device", port + 1));
@@ -1429,6 +1563,32 @@ impl Ui {
                     changed = true;
                 }
             });
+        }
+        if (0..2).any(|p| super::mouse::drives(&cfg.input.port_device(p))) {
+            ui.horizontal(|ui| {
+                ui.label("Mouse speed");
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut cfg.input.mouse_speed, 25..=400)
+                            .suffix(" %")
+                            .logarithmic(true),
+                    )
+                    .changed();
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Click into the picture to capture the mouse (1351: buttons = fire / up; \
+                     paddles: x = A, y = B, buttons = fire A / B); middle click or {} \
+                     releases it",
+                    cfg.hotkeys
+                        .chords(super::hotkeys::Hot::MouseCapture)
+                        .first()
+                        .map(String::as_str)
+                        .unwrap_or("its hotkey")
+                ))
+                .small()
+                .color(MUTED),
+            );
         }
         ui.add_space(6.0);
         egui::Grid::new("pads").striped(true).show(ui, |ui| {
@@ -1471,6 +1631,7 @@ impl Ui {
                 ("visible", "Visible 384×272"),
                 ("full", "Full 504×312"),
                 ("window", "Screen 320×200"),
+                ("smart", "Smart"),
             ] {
                 if ui
                     .add(egui::Button::selectable(cfg.video.crop == name, label))
@@ -1487,8 +1648,19 @@ impl Ui {
                 "Anti-Micro-Stuttering (blend 50 Hz frames to the display rate)",
             )
             .changed();
+        ui.label(
+            egui::RichText::new(
+                "Smart: the screen plus whatever the program draws into the border, \
+                 adjusted smoothly",
+            )
+            .small()
+            .weak(),
+        );
         changed |= ui
             .checkbox(&mut cfg.video.integer_scale, "Integer scaling")
+            .changed();
+        changed |= ui
+            .checkbox(&mut cfg.video.force_43, "Stretch to 4:3")
             .changed();
         changed |= ui
             .checkbox(&mut cfg.video.status_line, "Status line")
