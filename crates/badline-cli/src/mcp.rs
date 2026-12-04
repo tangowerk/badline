@@ -303,7 +303,7 @@ impl State {
             t,
         )?;
         let scale = a.get("scale").map(num).transpose()?.unwrap_or(2) as usize;
-        let png = screenshot::png_of(fb, t.fb_width, crop, scale)?;
+        let png = screenshot::png_of(fb, t, crop, scale)?;
         let mut text = format!(
             "frame {} ({}), raster line {} cycle {}",
             m.bus.vic.frame,
