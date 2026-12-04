@@ -15,7 +15,9 @@ use crate::vice;
 static DISPLAY: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
 /// x64sc verdict for one entry.
-fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
+/// With `make_ref` the screenshot becomes the entry's stand-in reference instead
+/// (entries without an upstream reference).
+fn run_vice(root: &Path, e: &tp::Entry, shot: &Path, make_ref: bool) -> Result<bool, String> {
     let mut args = vice::base_args(e.cia_model() == badline_core::c64::cia::CiaModel::New);
     args.extend([
         "-debugcart".into(),
@@ -26,6 +28,8 @@ fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
     use badline_core::c64::vic::VicModel;
     match e.vic_model() {
         VicModel::Mos6567R8 => args.push("-ntsc".into()),
+        VicModel::Mos6567R56A => args.push("-ntscold".into()),
+        VicModel::Mos8562 => args.extend(["-ntsc".into(), "-VICIImodel".into(), "8562".into()]),
         VicModel::Mos8565 => args.extend(["-VICIImodel".into(), "8565".into()]),
         VicModel::Mos6569 => {}
     }
@@ -114,6 +118,11 @@ fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
     // Exit status: the $D7FF value, or 1 when the cycle limit was reached.
     let code = status.code().unwrap_or(-1);
     Ok(match e.kind {
+        Kind::Screenshot if make_ref => {
+            tp::load_reference(shot)?;
+            std::fs::copy(shot, e.x64sc_reference_path(root)).map_err(|e| e.to_string())?;
+            true
+        }
         Kind::Screenshot => {
             let ours = tp::load_reference(shot)?;
             let reference = tp::load_reference(&e.reference_path(root))?;
@@ -130,6 +139,7 @@ fn run_vice(root: &Path, e: &tp::Entry, shot: &Path) -> Result<bool, String> {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let all = args.iter().any(|a| a == "--all");
+    let make_refs = args.iter().any(|a| a == "--make-refs");
     let filter: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let repo = crate::root();
     let root = repo.join("testdata/testprogs");
@@ -137,8 +147,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut baseline = tp::Baseline::load(&baseline_path)?;
     let entries: Vec<tp::Entry> = tp::load_list(&root)?
         .into_iter()
-        .filter(|e| e.unsupported().is_none())
-        .filter(|e| all || baseline.entries.contains_key(&e.id))
+        .filter(|e| {
+            if make_refs {
+                e.no_reference && !e.x64sc_reference
+            } else {
+                e.unsupported().is_none() && (all || baseline.entries.contains_key(&e.id))
+            }
+        })
         .filter(|e| filter.is_empty() || filter.iter().any(|f| e.id.contains(f.as_str())))
         .collect();
     let mut xvfb = Command::new("Xvfb")
@@ -153,7 +168,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         eprintln!("note: no Xvfb – x64sc windows will show on the desktop");
     }
-    let result = run_entries(&entries, &root, &repo, &mut baseline, &baseline_path);
+    let result = run_entries(
+        &entries,
+        &root,
+        &repo,
+        &mut baseline,
+        &baseline_path,
+        make_refs,
+    );
     if let Some(x) = &mut xvfb {
         let _ = x.kill();
         let _ = x.wait();
@@ -167,6 +189,7 @@ fn run_entries(
     repo: &Path,
     baseline: &mut tp::Baseline,
     baseline_path: &Path,
+    make_refs: bool,
 ) -> Result<(), String> {
     let tmp = repo.join("target/vice-suite");
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
@@ -185,7 +208,7 @@ fn run_entries(
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(e) = entries.get(i) else { break };
-                    let r = run_vice(root, e, &shot);
+                    let r = run_vice(root, e, &shot, make_refs);
                     let label = match &r {
                         Ok(true) => "pass".to_string(),
                         Ok(false) => "FAIL".to_string(),

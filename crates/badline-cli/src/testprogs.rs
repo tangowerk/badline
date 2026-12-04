@@ -119,6 +119,12 @@ pub struct Entry {
     pub expect: Expect,
     /// Unique name: `<dir>/<prg>`, plus `:screenshot` and machine options if needed.
     pub id: String,
+    /// Screenshot entry whose reference does not exist upstream (`fetch` left a
+    /// `.missing` marker) – set by [`load_list`].
+    pub no_reference: bool,
+    /// For such an entry: an x64sc screenshot (`cargo xtask vice-suite --make-refs`)
+    /// stands in as the reference (`<prg>.png.x64sc`, local).
+    pub x64sc_reference: bool,
 }
 
 impl Entry {
@@ -138,6 +144,11 @@ impl Entry {
             Kind::Analyzer => return Some("analyzer".into()),
             _ => {}
         }
+        if self.no_reference && !self.x64sc_reference {
+            return Some(
+                "no reference screenshot upstream (cargo xtask vice-suite --make-refs)".into(),
+            );
+        }
         if !SCOPE
             .iter()
             .any(|s| format!("{}/", self.dir).starts_with(s))
@@ -155,8 +166,7 @@ impl Entry {
             let (key, _) = o.split_once(':').unwrap_or((o, ""));
             match key {
                 "cia-old" | "cia-new" | "vicii-pal" | "vicii-old" | "vicii-new" | "sid-old"
-                | "sid-new" | "comment" | "warn" | "expect" | "vicii-ntsc" => {}
-                "vicii-ntscold" => return Some("NTSC 6567R56A".into()),
+                | "sid-new" | "comment" | "warn" | "expect" | "vicii-ntsc" | "vicii-ntscold" => {}
                 "vicii-drean" => return Some("Drean (PAL-N)".into()),
                 // Entries with an image get a true drive (vdrive under `vdrive/`).
                 "mountd64" | "mountg64" | "mountp64" | "mountcrt" => {}
@@ -216,10 +226,15 @@ impl Entry {
         }
     }
 
-    /// `vicii-new` entries run with the 8565, `vicii-ntsc` with the 6567R8, everything
-    /// else with the 6569.
+    /// `vicii-new` entries run with the 8565, `vicii-ntsc` with the 6567R8 (with
+    /// `vicii-new`: the 8562), `vicii-ntscold` with the 6567R56A, everything else with
+    /// the 6569.
     pub fn vic_model(&self) -> VicModel {
-        if self.has("vicii-ntsc") {
+        if self.has("vicii-ntscold") {
+            VicModel::Mos6567R56A
+        } else if self.has("vicii-ntsc") && self.has("vicii-new") {
+            VicModel::Mos8562
+        } else if self.has("vicii-ntsc") {
             VicModel::Mos6567R8
         } else if self.has("vicii-new") {
             VicModel::Mos8565
@@ -251,6 +266,22 @@ impl Entry {
         root.join(&self.dir)
             .join("references")
             .join(format!("{name}.png"))
+    }
+
+    /// Stand-in reference made by x64sc for entries without an upstream one.
+    pub fn x64sc_reference_path(&self, root: &Path) -> PathBuf {
+        let mut p = self.reference_path(root).into_os_string();
+        p.push(".x64sc");
+        PathBuf::from(p)
+    }
+
+    /// The reference a screenshot run is judged against: upstream, else x64sc's.
+    pub fn judge_reference_path(&self, root: &Path) -> PathBuf {
+        if self.x64sc_reference {
+            self.x64sc_reference_path(root)
+        } else {
+            self.reference_path(root)
+        }
     }
 }
 
@@ -323,6 +354,8 @@ pub fn parse_list(text: &str) -> Vec<Entry> {
             options,
             expect,
             id,
+            no_reference: false,
+            x64sc_reference: false,
         });
     }
     out
@@ -333,7 +366,16 @@ pub fn load_list(root: &Path) -> Result<Vec<Entry>, String> {
     let path = root.join(TESTLIST);
     let text = std::fs::read_to_string(&path)
         .map_err(|e| format!("{}: {e} (run `cargo xtask fetch`)", path.display()))?;
-    Ok(parse_list(&text))
+    let mut list = parse_list(&text);
+    for e in &mut list {
+        if e.kind == Kind::Screenshot {
+            let mut marker = e.reference_path(root).into_os_string();
+            marker.push(".missing");
+            e.no_reference = Path::new(&marker).exists();
+            e.x64sc_reference = e.no_reference && e.x64sc_reference_path(root).exists();
+        }
+    }
+    Ok(list)
 }
 
 /// A colour-index image in the VICE default ("normal" border) crop: 384 pixels wide,
@@ -575,6 +617,8 @@ pub struct Booted {
     /// The same, booted on an NTSC machine (the KERNAL detects the system at boot).
     pub ntsc: C64,
     pub ntsc_drive: Option<C64>,
+    /// The same on a 6567R56A (64 × 262), drive-less.
+    pub ntsc_old: C64,
 }
 
 impl Booted {
@@ -584,6 +628,8 @@ impl Booted {
             if ntsc { &self.ntsc_drive } else { &self.drive }
                 .as_ref()
                 .ok_or_else(|| "no 1541 DOS ROM (badline roms fetch)".to_string())
+        } else if e.vic_model() == VicModel::Mos6567R56A {
+            Ok(&self.ntsc_old)
         } else if ntsc {
             Ok(&self.ntsc)
         } else {
@@ -624,6 +670,7 @@ pub fn boot(
         drive: with_drive(VicModel::Mos6569)?,
         ntsc: ready(new(VicModel::Mos6567R8))?,
         ntsc_drive: with_drive(VicModel::Mos6567R8)?,
+        ntsc_old: ready(new(VicModel::Mos6567R56A))?,
     })
 }
 
@@ -730,7 +777,7 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
     run.screen = m.screen_text();
     run.ram = m.bus.ram.to_vec();
     run.outcome = match e.kind {
-        Kind::Screenshot => match load_reference(&e.reference_path(root)) {
+        Kind::Screenshot => match load_reference(&e.judge_reference_path(root)) {
             Err(err) => Outcome::Error(err),
             Ok(reference) => {
                 let ours = current_frame(&m);
