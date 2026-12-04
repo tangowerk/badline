@@ -1,11 +1,10 @@
 //! PNG screenshots of the VIC-II framebuffer (palette applied here, not in the core).
 
 use badline_core::c64::palette::{PaletteParams, colodore};
-use badline_core::c64::vic::{
-    FB_HEIGHT, FB_WIDTH, VISIBLE_H, VISIBLE_W, VISIBLE_X, VISIBLE_Y, column_of_x,
-};
+use badline_core::c64::vic::{PAL, Timing};
 
-/// Region of the raw 504×312 framebuffer.
+/// Region of the raw framebuffer (PAL 504×312, NTSC 520×263); rows past the last line
+/// wrap to the top (the NTSC visible crop spans the frame start).
 #[derive(Clone, Copy, Debug)]
 pub struct Crop {
     pub x: usize,
@@ -15,23 +14,29 @@ pub struct Crop {
 }
 
 impl Crop {
+    /// Crop of the PAL framebuffer.
     pub fn by_name(name: &str) -> Result<Crop, String> {
+        Self::for_timing(name, &PAL)
+    }
+
+    /// Crop by name for a VIC geometry.
+    pub fn for_timing(name: &str, t: &Timing) -> Result<Crop, String> {
         Ok(match name {
             "visible" => Crop {
-                x: column_of_x(VISIBLE_X),
-                y: VISIBLE_Y,
-                w: VISIBLE_W,
-                h: VISIBLE_H,
+                x: t.column_of_x(t.visible_x),
+                y: t.visible_y,
+                w: t.visible_w,
+                h: t.visible_h,
             },
             "full" => Crop {
                 x: 0,
                 y: 0,
-                w: FB_WIDTH,
-                h: FB_HEIGHT,
+                w: t.fb_width,
+                h: t.lines as usize,
             },
             // The 320×200 display window (40 columns, 25 rows).
             "window" => Crop {
-                x: column_of_x(24),
+                x: t.column_of_x(24),
                 y: 0x33,
                 w: 320,
                 h: 200,
@@ -41,9 +46,14 @@ impl Crop {
     }
 }
 
-/// Encode a cropped, integer-scaled indexed PNG (Colodore palette).
+/// Encode a cropped, integer-scaled indexed PNG (Colodore palette) of a PAL frame.
 pub fn png(fb: &[u8], crop: Crop, scale: usize) -> Result<Vec<u8>, String> {
     png_with(fb, crop, scale, colodore(PaletteParams::default()))
+}
+
+/// [`png`] of a frame with the given width (`Timing::fb_width`).
+pub fn png_of(fb: &[u8], width: usize, crop: Crop, scale: usize) -> Result<Vec<u8>, String> {
+    png_stride(fb, width, crop, scale, colodore(PaletteParams::default()))
 }
 
 /// [`png`] with another palette.
@@ -53,11 +63,23 @@ pub fn png_with(
     scale: usize,
     palette: [[u8; 3]; 16],
 ) -> Result<Vec<u8>, String> {
+    png_stride(fb, PAL.fb_width, crop, scale, palette)
+}
+
+/// [`png_with`] for a frame of `width` columns.
+pub fn png_stride(
+    fb: &[u8],
+    width: usize,
+    crop: Crop,
+    scale: usize,
+    palette: [[u8; 3]; 16],
+) -> Result<Vec<u8>, String> {
+    let lines = fb.len() / width;
     let scale = scale.clamp(1, 8);
     let (w, h) = (crop.w * scale, crop.h * scale);
     let mut data = Vec::with_capacity(w * h);
     for y in 0..crop.h {
-        let row = &fb[(crop.y + y) * FB_WIDTH + crop.x..][..crop.w];
+        let row = &fb[(crop.y + y) % lines * width + crop.x..][..crop.w];
         let line: Vec<u8> = row
             .iter()
             .flat_map(|&p| std::iter::repeat_n(p & 0x0F, scale))

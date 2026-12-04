@@ -148,6 +148,30 @@ fn true_drive_fast_loader_round_trips() {
     check("hessian", m, 25_000_000, 10, 0x9E37_79B9);
 }
 
+/// NTSC machine: the clock-derived state (drive time base, SID clock, TOD mains) is
+/// not saved but re-derived from the VIC model on load.
+#[test]
+fn ntsc_true_drive_round_trips() {
+    let Some(roms) = load_roms() else { return };
+    let Some(dos) = load_dos_rom() else { return };
+    let Some(img) = local("testdata/fastloaders/cadaver/hessian.d64") else {
+        return;
+    };
+    let mut m = C64::new(roms);
+    m.set_vic_model(VicModel::Mos6567R8);
+    m.set_drive(8, Some(dos));
+    m.set_drive_config(8, MechConfig::default());
+    m.attach_disk(8, Some(d64::parse(&img).unwrap()));
+    assert!(m.run_until_ready(10_000_000));
+    m.type_text_buffered("LOAD\"*\",8,1\n", 10_000_000);
+    m.run_cycles(2_000_000);
+    m.set_audio_rate(48_000);
+    let b = C64::from_state(&m.save_state()).unwrap();
+    assert_eq!(b.bus.vic.model, VicModel::Mos6567R8);
+    assert_eq!(b.clock_hz(), 1_022_727);
+    check("hessian-ntsc", m, 25_000_000, 10, 0x6567);
+}
+
 #[test]
 fn easyflash_cartridge_round_trips() {
     let Some(roms) = load_roms() else { return };

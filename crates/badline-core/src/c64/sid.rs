@@ -20,6 +20,15 @@ const DIGIBOOST_DC: i32 = 1 << 20;
 
 pub const CLOCK_HZ: u64 = 985_248;
 
+/// The chip's φ2 clock in Hz (PAL [`CLOCK_HZ`], NTSC 1 022 727). Derived from the
+/// machine model, not saved: the machine sets it after loading a state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockHz(pub u64);
+
+impl crate::state::Field for ClockHz {
+    fn field(&mut self, _s: &mut crate::state::Snap) {}
+}
+
 /// Rate counter periods per ADSR nibble (cycles per envelope step = period + 1).
 /// Datasheet attack times scaled to the measured counter behaviour (verify with the
 /// U64 rig, ENV3 sampling).
@@ -788,6 +797,7 @@ pub struct Sid {
     /// Output sample rate (Hz), 0 = no samples collected.
     rate: u32,
     phase: u64,
+    clock: ClockHz,
     /// Volume-stage output summed over the cycles of the current sample (U · 2^20).
     sum: f64,
     n: u32,
@@ -836,6 +846,7 @@ impl Sid {
             bus_time: 0,
             rate: 0,
             phase: 0,
+            clock: ClockHz(CLOCK_HZ),
             sum: 0.0,
             n: 0,
             hp_a: 0.0,
@@ -959,6 +970,20 @@ impl Sid {
         };
     }
 
+    /// Chip clock in Hz.
+    pub fn clock_hz(&self) -> u64 {
+        self.clock.0
+    }
+
+    /// Set the chip clock (Hz): output sample timing and the filter's cutoff follow.
+    pub fn set_clock(&mut self, hz: u64) {
+        if self.clock.0 != hz {
+            self.clock = ClockHz(hz);
+            self.phase %= hz;
+            self.filter.set_clock(hz);
+        }
+    }
+
     /// Start (rate > 0) or stop (0) collecting output samples at `rate` Hz.
     pub fn set_sample_rate(&mut self, rate: u32) {
         self.rate = rate;
@@ -1057,8 +1082,8 @@ impl Sid {
         self.mix_n += k;
         self.n += k;
         self.phase += k as u64 * self.rate as u64;
-        if self.phase >= CLOCK_HZ {
-            self.phase -= CLOCK_HZ;
+        if self.phase >= self.clock.0 {
+            self.phase -= self.clock.0;
             self.flush_mix();
             let mut x = self.sum / (self.n as f64 * UNIT) * OUTPUT_LEVEL;
             // Board stage: RC low-pass, then the coupling capacitor (high-pass).
@@ -1170,8 +1195,8 @@ impl Sid {
             let rate = self.rate as u64;
             let mut left = n;
             while left > 0 {
-                // phase < CLOCK_HZ, so at least one cycle is needed.
-                let mut k = (CLOCK_HZ - self.phase).div_ceil(rate).min(left);
+                // phase < clock, so at least one cycle is needed.
+                let mut k = (self.clock.0 - self.phase).div_ceil(rate).min(left);
                 // A routed filter counts its level blocks per segment.
                 let routed = self.filter_on;
                 if routed {
@@ -1468,6 +1493,7 @@ crate::fields!(Sid {
     bus_time,
     rate,
     phase,
+    clock,
     sum,
     n,
     hp_a,

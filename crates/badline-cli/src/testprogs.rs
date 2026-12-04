@@ -17,7 +17,7 @@ use badline_core::c64::C64;
 use badline_core::c64::cia::CiaModel;
 use badline_core::c64::sid::SidModel;
 use badline_core::c64::vic::VicModel;
-use badline_core::c64::vic::{FB_WIDTH, VISIBLE_H, VISIBLE_W, VISIBLE_X, VISIBLE_Y, column_of_x};
+use badline_core::c64::vic::{NTSC, VISIBLE_H, VISIBLE_W};
 
 /// Test list inside a testprogs checkout.
 pub const TESTLIST: &str = "testbench/c64-testlist.in";
@@ -155,8 +155,9 @@ impl Entry {
             let (key, _) = o.split_once(':').unwrap_or((o, ""));
             match key {
                 "cia-old" | "cia-new" | "vicii-pal" | "vicii-old" | "vicii-new" | "sid-old"
-                | "sid-new" | "comment" | "warn" | "expect" => {}
-                "vicii-ntsc" | "vicii-ntscold" | "vicii-drean" => return Some("NTSC".into()),
+                | "sid-new" | "comment" | "warn" | "expect" | "vicii-ntsc" => {}
+                "vicii-ntscold" => return Some("NTSC 6567R56A".into()),
+                "vicii-drean" => return Some("Drean (PAL-N)".into()),
                 // Entries with an image get a true drive (vdrive under `vdrive/`).
                 "mountd64" | "mountg64" | "mountp64" | "mountcrt" => {}
                 k if k.starts_with("mount") => return Some("disk/cartridge image".into()),
@@ -215,9 +216,12 @@ impl Entry {
         }
     }
 
-    /// `vicii-new` entries run with the 8565, everything else with the 6569.
+    /// `vicii-new` entries run with the 8565, `vicii-ntsc` with the 6567R8, everything
+    /// else with the 6569.
     pub fn vic_model(&self) -> VicModel {
-        if self.has("vicii-new") {
+        if self.has("vicii-ntsc") {
+            VicModel::Mos6567R8
+        } else if self.has("vicii-new") {
             VicModel::Mos8565
         } else {
             VicModel::Mos6569
@@ -332,7 +336,8 @@ pub fn load_list(root: &Path) -> Result<Vec<Entry>, String> {
     Ok(parse_list(&text))
 }
 
-/// A 384×272 colour-index image in the VICE default ("normal" border) crop.
+/// A colour-index image in the VICE default ("normal" border) crop: 384 pixels wide,
+/// 272 lines (PAL) or 247 (NTSC).
 pub type Frame = Vec<u8>;
 
 /// Index of the nearest Pepto colour and its squared distance.
@@ -358,10 +363,11 @@ pub fn load_reference(path: &Path) -> Result<Frame, String> {
     let mut buf = vec![0; reader.output_buffer_size().ok_or("png too large")?];
     let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
     let (w, h) = (info.width as usize, info.height as usize);
-    if (w, h) != (VISIBLE_W, VISIBLE_H) {
+    if w != VISIBLE_W || (h != VISIBLE_H && h != NTSC.visible_h) {
         return Err(format!(
-            "{}: {w}×{h}, expected {VISIBLE_W}×{VISIBLE_H}",
-            path.display()
+            "{}: {w}×{h}, expected {VISIBLE_W}×{VISIBLE_H} or ×{}",
+            path.display(),
+            NTSC.visible_h
         ));
     }
     let ch = match info.color_type {
@@ -393,16 +399,19 @@ pub fn load_reference(path: &Path) -> Result<Frame, String> {
 /// has already drawn this frame, the previous frame below (verify against x64sc).
 pub fn current_frame(m: &C64) -> Frame {
     let vic = &m.bus.vic;
-    let x0 = column_of_x(VISIBLE_X);
-    let mut out = Vec::with_capacity(VISIBLE_W * VISIBLE_H);
-    for y in VISIBLE_Y..VISIBLE_Y + VISIBLE_H {
+    let t = vic.timing();
+    let x0 = t.column_of_x(t.visible_x);
+    let mut out = Vec::with_capacity(t.visible_w * t.visible_h);
+    for y in t.visible_y..t.visible_y + t.visible_h {
+        // The NTSC crop wraps past the last line.
+        let y = y % t.lines as usize;
         let fb = if (y as u16) < vic.line {
             &vic.fb
         } else {
             &vic.last_frame
         };
         out.extend(
-            fb[y * FB_WIDTH + x0..][..VISIBLE_W]
+            fb[y * t.fb_width + x0..][..t.visible_w]
                 .iter()
                 .map(|p| p & 0x0F),
         );
@@ -414,7 +423,7 @@ pub fn current_frame(m: &C64) -> Frame {
 #[derive(Clone, Debug)]
 pub struct Mismatch {
     pub pixels: usize,
-    /// First differing pixel (x, y) in the 384×272 crop.
+    /// First differing pixel (x, y) in the crop.
     pub first: (usize, usize),
     /// A small shift of our frame (dx, dy) that removes ≥ 90% of the differences.
     pub shift: Option<(i32, i32)>,
@@ -423,13 +432,22 @@ pub struct Mismatch {
 }
 
 pub fn compare(ours: &[u8], reference: &[u8]) -> Option<Mismatch> {
+    if ours.len() != reference.len() {
+        return Some(Mismatch {
+            pixels: reference.len(),
+            first: (0, 0),
+            shift: None,
+            shift_pixels: reference.len(),
+        });
+    }
+    let h = ours.len() / VISIBLE_W;
     let diff = |dx: i32, dy: i32| {
         let mut n = 0;
         let mut first = None;
-        for y in 0..VISIBLE_H as i32 {
+        for y in 0..h as i32 {
             for x in 0..VISIBLE_W as i32 {
                 let (sx, sy) = (x - dx, y - dy);
-                if sx < 0 || sy < 0 || sx >= VISIBLE_W as i32 || sy >= VISIBLE_H as i32 {
+                if sx < 0 || sy < 0 || sx >= VISIBLE_W as i32 || sy >= h as i32 {
                     continue;
                 }
                 let a = ours[(sy as usize) * VISIBLE_W + sx as usize];
@@ -464,7 +482,10 @@ pub fn compare(ours: &[u8], reference: &[u8]) -> Option<Mismatch> {
 
 /// Indexed PNG: ours | reference | difference (equal pixels dimmed, differing red).
 pub fn diff_png(ours: &[u8], reference: &[u8]) -> Result<Vec<u8>, String> {
-    let (w, h) = (VISIBLE_W * 3, VISIBLE_H);
+    if ours.len() != reference.len() {
+        return Err("frames of different size".into());
+    }
+    let (w, h) = (VISIBLE_W * 3, ours.len() / VISIBLE_W);
     let mut data = Vec::with_capacity(w * h);
     for y in 0..h {
         let row = y * VISIBLE_W..(y + 1) * VISIBLE_W;
@@ -551,14 +572,20 @@ impl Run {
 pub struct Booted {
     pub plain: C64,
     pub drive: Option<C64>,
+    /// The same, booted on an NTSC machine (the KERNAL detects the system at boot).
+    pub ntsc: C64,
+    pub ntsc_drive: Option<C64>,
 }
 
 impl Booted {
     pub fn for_entry(&self, e: &Entry) -> Result<&C64, String> {
+        let ntsc = e.vic_model().is_ntsc();
         if e.needs_drive() {
-            self.drive
+            if ntsc { &self.ntsc_drive } else { &self.drive }
                 .as_ref()
                 .ok_or_else(|| "no 1541 DOS ROM (badline roms fetch)".to_string())
+        } else if ntsc {
+            Ok(&self.ntsc)
         } else {
             Ok(&self.plain)
         }
@@ -577,18 +604,27 @@ pub fn boot(
             Err("C64 did not reach READY".to_string())
         }
     };
-    let plain = ready(C64::new(roms.clone()))?;
-    let drive = match dos {
+    let new = |vic: VicModel| {
+        let mut m = C64::new(roms.clone());
+        m.set_vic_model(vic);
+        m
+    };
+    let with_drive = |vic: VicModel| match &dos {
         Some(dos) => {
-            let mut m = C64::new(roms);
-            m.set_drive(8, Some(dos));
+            let mut m = new(vic);
+            m.set_drive(8, Some(dos.clone()));
             // Reproducible mechanics: 300 RPM, no wobble, no noise.
             m.set_drive_config(8, badline_core::drive::MechConfig::ideal());
-            Some(ready(m)?)
+            ready(m).map(Some)
         }
-        None => None,
+        None => Ok(None),
     };
-    Ok(Booted { plain, drive })
+    Ok(Booted {
+        plain: ready(new(VicModel::Mos6569))?,
+        drive: with_drive(VicModel::Mos6569)?,
+        ntsc: ready(new(VicModel::Mos6567R8))?,
+        ntsc_drive: with_drive(VicModel::Mos6567R8)?,
+    })
 }
 
 fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run {
@@ -600,6 +636,7 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
                 .and_then(|d| badline_core::media::crt::Crt::parse(&d))
                 .and_then(|c| badline_core::c64::cart::Cartridge::from_crt(&c));
             let mut m = C64::new(booted.bus.roms.clone());
+            m.set_vic_model(e.vic_model());
             match cart {
                 Ok(c) => m.bus.set_cartridge(Some(c)),
                 Err(err) => {

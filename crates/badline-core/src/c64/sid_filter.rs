@@ -12,7 +12,7 @@
 //! against LP/HP, and LP/HP are inverted against the unfiltered voices (DC level
 //! measurements, M6c S2a).
 
-use super::sid::CLOCK_HZ;
+use super::sid::{CLOCK_HZ, ClockHz};
 
 /// Fixed-point scale of the integrator coefficient and the damping (Q24).
 const ONE: i64 = 1 << 24;
@@ -259,6 +259,8 @@ pub struct Filter {
     bp: i64,
     /// 2 sin(π f0 / clock), Q24.
     w: i64,
+    /// Chip clock the coefficients are computed for.
+    clock: ClockHz,
     /// 1/Q, Q24.
     d: i64,
     /// w + d, Q24.
@@ -314,6 +316,7 @@ impl Filter {
             lp: 0,
             bp: 0,
             w: 0,
+            clock: ClockHz(CLOCK_HZ),
             d: 0,
             wd: 0,
             c: [0; 3],
@@ -417,6 +420,12 @@ impl Filter {
         }
     }
 
+    /// Set the chip clock (Hz): the coefficients keep the cutoff in Hz.
+    pub fn set_clock(&mut self, hz: u64) {
+        self.clock = ClockHz(hz);
+        self.apply();
+    }
+
     /// Coefficients from the per-setting values and the operating point.
     fn apply(&mut self) {
         let p = &self.profile;
@@ -425,7 +434,7 @@ impl Filter {
         let mu = dm + lv.mu_ref;
         let ds = sigma - lv.sigma_ref;
         let f0 = p.cutoff_base(self.set_dac, mu, sigma) * self.set_f0_corr;
-        let w = 2.0 * (std::f64::consts::PI * f0 / CLOCK_HZ as f64).sin();
+        let w = 2.0 * (std::f64::consts::PI * f0 / self.clock.0 as f64).sin();
         self.w = (w * ONE as f64).round() as i64;
         let z = (self.set_dac - lv.q_at) / lv.q_width;
         let q = self.set_q * (lv.q_dc * dm * (-z * z).exp()).exp();
@@ -572,6 +581,7 @@ crate::fields!(Filter {
     lp,
     bp,
     w,
+    clock,
     d,
     wd,
     c,
