@@ -310,6 +310,7 @@ impl App {
                     traps: self.cfg.drives.traps,
                     volume: ui::volume(&self.cfg),
                     sid: self.cfg.machine.sid_model(),
+                    vic: self.cfg.machine.vic_model(),
                     board: self.cfg.audio.board(),
                     digiboost: self.cfg.audio.digiboost,
                     keep_pitch: self.cfg.audio.keep_pitch,

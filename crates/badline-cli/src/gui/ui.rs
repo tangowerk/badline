@@ -3,6 +3,7 @@
 //! Sans (OFL, `assets/fonts`) for headings, navigation, buttons and the status line.
 
 use badline_core::c64::sid::{Board, SidModel};
+use badline_core::c64::vic::VicModel;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1318,6 +1319,21 @@ impl Ui {
             )
             .color(MUTED),
         );
+        ui.add_space(10.0);
+        heading(ui, "VIC-II", "takes effect at the next power cycle");
+        let mut vic = cfg.machine.vic_model();
+        let mut changed = false;
+        for (m, text) in [
+            (VicModel::Mos6569, "6569 – original C64"),
+            (VicModel::Mos8565, "8565 – C64C (grey dots on color writes)"),
+        ] {
+            changed |= ui.radio_value(&mut vic, m, text).changed();
+        }
+        if changed {
+            cfg.machine.vic = vic.name().into();
+            self.emu(Cmd::Vic(vic));
+            self.actions.push(Action::Config);
+        }
     }
 
     fn input_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {

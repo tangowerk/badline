@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use badline_core::c64::C64;
 use badline_core::c64::cia::CiaModel;
 use badline_core::c64::sid::SidModel;
+use badline_core::c64::vic::VicModel;
 use badline_core::c64::vic::{FB_WIDTH, VISIBLE_H, VISIBLE_W, VISIBLE_X, VISIBLE_Y, column_of_x};
 
 /// Test list inside a testprogs checkout.
@@ -153,10 +154,9 @@ impl Entry {
         for o in &self.options {
             let (key, _) = o.split_once(':').unwrap_or((o, ""));
             match key {
-                "cia-old" | "cia-new" | "vicii-pal" | "vicii-old" | "sid-old" | "sid-new"
-                | "comment" | "warn" | "expect" => {}
+                "cia-old" | "cia-new" | "vicii-pal" | "vicii-old" | "vicii-new" | "sid-old"
+                | "sid-new" | "comment" | "warn" | "expect" => {}
                 "vicii-ntsc" | "vicii-ntscold" | "vicii-drean" => return Some("NTSC".into()),
-                "vicii-new" => return Some("VIC-II 8565".into()),
                 // Entries with an image get a true drive (vdrive under `vdrive/`).
                 "mountd64" | "mountg64" | "mountp64" | "mountcrt" => {}
                 k if k.starts_with("mount") => return Some("disk/cartridge image".into()),
@@ -212,6 +212,15 @@ impl Entry {
             CiaModel::New
         } else {
             CiaModel::Old
+        }
+    }
+
+    /// `vicii-new` entries run with the 8565, everything else with the 6569.
+    pub fn vic_model(&self) -> VicModel {
+        if self.has("vicii-new") {
+            VicModel::Mos8565
+        } else {
+            VicModel::Mos6569
         }
     }
 
@@ -611,6 +620,7 @@ fn run_once(booted: &C64, root: &Path, e: &Entry, prg: &[u8], shift: u64) -> Run
         None => booted.clone(),
     };
     m.set_cia_model(e.cia_model());
+    m.set_vic_model(e.vic_model());
     m.set_sid_model(e.sid_model());
     if e.mains_sensitive() {
         m.shift_mains_phase(shift as u32);

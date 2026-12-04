@@ -278,6 +278,8 @@ pub enum Cmd {
     Traps(bool),
     /// SID chip for the next power cycle.
     Sid(SidModel),
+    /// VIC-II revision for the next power cycle.
+    Vic(badline_core::c64::vic::VicModel),
     /// Board audio output stage (takes effect at once).
     Board(Board),
     Digiboost(bool),
@@ -336,6 +338,7 @@ pub struct Setup {
     pub traps: bool,
     pub volume: f32,
     pub sid: SidModel,
+    pub vic: badline_core::c64::vic::VicModel,
     pub board: Board,
     pub digiboost: bool,
     pub ports: [badline_core::c64::input::PotDevice; 2],
@@ -413,6 +416,7 @@ impl Emu {
             c64: {
                 let mut c = C64::new(setup.roms.clone());
                 c.set_sid_model(setup.sid);
+                c.set_vic_model(setup.vic);
                 c.set_sid_board(setup.board);
                 c.set_sid_digiboost(setup.digiboost);
                 for (i, d) in setup.ports.into_iter().enumerate() {
@@ -1030,6 +1034,10 @@ impl Emu {
                 self.setup.sid = model;
                 Ok(())
             }
+            Cmd::Vic(model) => {
+                self.setup.vic = model;
+                Ok(())
+            }
             Cmd::Board(board) => {
                 self.setup.board = board;
                 self.c64.set_sid_board(board);
@@ -1134,6 +1142,7 @@ impl Emu {
         }
         let mut c = C64::new(self.setup.roms.clone());
         c.set_sid_model(self.setup.sid);
+        c.set_vic_model(self.setup.vic);
         c.set_sid_board(self.setup.board);
         c.set_sid_digiboost(self.setup.digiboost);
         if !c.run_until_ready(6_000_000) {
@@ -1229,6 +1238,7 @@ impl Emu {
             self.c64.bus.set_cartridge(Some(*c));
         }
         self.c64.set_sid_model(self.setup.sid);
+        self.c64.set_vic_model(self.setup.vic);
         self.c64.set_sid_board(self.setup.board);
         self.c64.set_sid_digiboost(self.setup.digiboost);
         for (i, d) in self.setup.ports.into_iter().enumerate() {

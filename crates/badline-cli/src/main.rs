@@ -11,6 +11,7 @@ use badline_core::PAL_CPU_HZ;
 use badline_core::c64::C64;
 use badline_core::c64::input::PotDevice;
 use badline_core::c64::sid::{Board, SidModel};
+use badline_core::c64::vic::VicModel;
 use badline_core::drive::MechConfig;
 use badline_core::machine::BareMachine;
 use clap::{Parser, Subcommand};
@@ -106,6 +107,9 @@ enum Cmd {
         /// SID chip: 6581 (default) or 8580.
         #[arg(long, default_value = "6581", value_parser = parse_sid)]
         sid: SidModel,
+        /// VIC-II chip: 6569 (default, PAL) or 8565 (PAL, later C64C).
+        #[arg(long, default_value = "6569", value_parser = parse_vic)]
+        vic: VicModel,
         /// Board audio output stage: auto (6581 → 250407, 8580 → 250469), 250407,
         /// 250469 or off (chip output, AC coupled only).
         #[arg(long, default_value = "auto", value_parser = parse_board)]
@@ -181,7 +185,7 @@ enum Cmd {
         /// are refused. --prg/--type/--cycles and the --save-* options work as usual
         /// (--drive picks the device for --save-disk).
         #[arg(long, conflicts_with_all = [
-            "cart", "roms", "sid", "board", "digiboost", "port1", "port2", "disk",
+            "cart", "roms", "sid", "vic", "board", "digiboost", "port1", "port2", "disk",
             "vdrive", "no_traps", "autoload", "dos", "write_protect", "rpm", "ideal_drive",
             "drive_seed", "tap", "ideal_tape",
         ])]
@@ -395,6 +399,7 @@ fn main() -> ExitCode {
             scale,
             roms,
             sid,
+            vic,
             board,
             digiboost,
             port1,
@@ -454,6 +459,7 @@ fn main() -> ExitCode {
                     save_tap,
                     load_state,
                     save_state,
+                    vic,
                 },
             )
             .and_then(|m| match screenshot {
@@ -634,6 +640,7 @@ struct DiskOpts {
     save_tap: Option<PathBuf>,
     load_state: Option<PathBuf>,
     save_state: Option<PathBuf>,
+    vic: VicModel,
 }
 
 fn c64(
@@ -772,6 +779,7 @@ fn boot_c64(
     let roms = roms::load(&dir)?;
     let mut m = Box::new(C64::new(roms));
     m.set_sid_model(model);
+    m.set_vic_model(disk.vic);
     m.set_sid_board(board);
     m.set_sid_digiboost(digiboost);
     for (i, d) in ports.into_iter().enumerate() {
@@ -1393,6 +1401,10 @@ fn parse_port_device(s: &str) -> Result<PotDevice, String> {
 
 fn parse_board(s: &str) -> Result<Board, String> {
     Board::parse(s).ok_or_else(|| format!("unknown board {s} (auto, 250407, 250469 or off)"))
+}
+
+fn parse_vic(s: &str) -> Result<VicModel, String> {
+    VicModel::by_name(s).ok_or_else(|| format!("unknown VIC-II model {s} (6569 or 8565)"))
 }
 
 fn parse_sid(s: &str) -> Result<SidModel, String> {

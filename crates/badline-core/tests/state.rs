@@ -7,6 +7,7 @@ mod common;
 use badline_core::c64::C64;
 use badline_core::c64::cart::Cartridge;
 use badline_core::c64::datasette::{Button, TapeConfig};
+use badline_core::c64::vic::VicModel;
 use badline_core::drive::MechConfig;
 use badline_core::machine::BareMachine;
 use badline_core::media::{crt::Crt, d64, tap::Tap};
@@ -113,6 +114,20 @@ fn heavy_scenario_round_trips() {
     m.run_cycles(1_000_000);
     m.set_audio_rate(48_000);
     check("heavy", m, 3_000_000, 12, 0x1234_5678);
+}
+
+#[test]
+fn mos8565_round_trips() {
+    let Some(roms) = load_roms() else { return };
+    let mut m = C64::new(roms);
+    m.set_vic_model(VicModel::Mos8565);
+    assert!(m.run_until_ready(10_000_000));
+    m.load_prg(HEAVY_PRG).unwrap();
+    m.type_text_buffered("RUN\n", 10_000_000);
+    m.run_cycles(1_000_000);
+    let b = C64::from_state(&m.save_state()).unwrap();
+    assert_eq!(b.bus.vic.model, VicModel::Mos8565);
+    check("heavy-8565", m, 3_000_000, 12, 0x8565);
 }
 
 #[test]
