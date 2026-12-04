@@ -1,0 +1,11 @@
+# NTSC smoke frames (tests/ntsc.rs): <name>@<cycle> <frame hash>, checked by eye against x64sc -ntsc 2026-12-04.
+4kaos@40000000 a9ec8dfc814d7b86
+cybernoid@40000000 b179b5809e6d1174
+days-gone@40000000 059e33e369060459
+timercompare@40000000 81bdc5748dec81bd
+timercompare-r56a@40000000 7066e56892bd84a5
+timercompare-8562@40000000 a788b2a4faf61343
+ntsc-ii@100000000 e536a4779eccb31e
+ntsc-4plus@100000000 bb708c81f9a44c5c
+ice-cream-castle@100000000 2b35845ff3f883e9
+final-frontier@100000000 665c8cc0aa53e2b3
