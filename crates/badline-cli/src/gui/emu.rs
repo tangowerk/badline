@@ -299,6 +299,9 @@ pub enum Cmd {
     Board(Board),
     Digiboost(bool),
     PortDevice(usize, badline_core::c64::input::PotDevice),
+    /// Captured host mouse (#20): motion in device units and buttons [left, right]
+    /// for the device in a port (see `gui::mouse`).
+    HostMouse(usize, (i32, i32), [bool; 2]),
     /// Re-read the directory of a drive.
     List(u8),
     /// `LOAD"<name>",<dev>,1` + RUN at the BASIC prompt.
@@ -1156,6 +1159,12 @@ impl Emu {
                 self.c64.set_port_device(port, dev);
                 Ok(())
             }
+            Cmd::HostMouse(port, motion, buttons) => {
+                let dev = super::mouse::apply(self.c64.port_device(port), motion, buttons);
+                self.setup.ports[port] = dev;
+                self.c64.set_port_device(port, dev);
+                Ok(())
+            }
             Cmd::Digiboost(on) => {
                 self.setup.digiboost = on;
                 self.c64.set_sid_digiboost(on);
@@ -1626,6 +1635,11 @@ impl Emu {
             .unwrap_or_default();
         let file = match ext.as_str() {
             "prg" => AutoFile::Prg(data),
+            // Pictures (#6): PNG → Koala, shown by a small viewer.
+            "png" => AutoFile::Prg(crate::koala::viewer_prg(&crate::koala::png_to_koala(
+                &data,
+            )?)?),
+            "koa" | "kla" => AutoFile::Prg(crate::koala::viewer_prg(&data)?),
             "t64" => return self.open_t64(path, 0),
             "crt" => {
                 let crt = badline_core::media::crt::Crt::parse(&data)?;

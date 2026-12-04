@@ -41,10 +41,12 @@ pub enum Hot {
     VolumeDown,
     /// Sound on / off.
     Mute,
+    /// Capture / release the host mouse for a 1351 or paddles (#20).
+    MouseCapture,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 29] = [
+    pub const ALL: [Hot; 30] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -74,6 +76,7 @@ impl Hot {
         Hot::VolumeUp,
         Hot::VolumeDown,
         Hot::Mute,
+        Hot::MouseCapture,
     ];
 
     /// Config key.
@@ -99,6 +102,7 @@ impl Hot {
             Hot::VolumeUp => "volume_up",
             Hot::VolumeDown => "volume_down",
             Hot::Mute => "mute",
+            Hot::MouseCapture => "mouse_capture",
             Hot::LoadState(n) => {
                 const IDS: [&str; 9] = [
                     "load_state",
@@ -138,6 +142,7 @@ impl Hot {
             Hot::VolumeUp => "volume up",
             Hot::VolumeDown => "volume down",
             Hot::Mute => "sound on / off",
+            Hot::MouseCapture => "capture / release the mouse (1351, paddles)",
             Hot::LoadState(n) => {
                 const LABELS: [&str; 9] = [
                     "load newest state",
@@ -178,6 +183,7 @@ impl Hot {
             Hot::VolumeUp => (&["Alt+PageUp"], ""),
             Hot::VolumeDown => (&["Alt+PageDown"], ""),
             Hot::Mute => (&["Alt+M"], ""),
+            Hot::MouseCapture => (&["Alt+G"], ""),
             Hot::LoadState(n) => {
                 const KEYS: [&[&str]; 9] = [
                     &["Alt+L", "Alt+1"],
