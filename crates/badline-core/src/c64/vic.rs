@@ -64,6 +64,9 @@ pub struct Timing {
     sprite_slot: [u8; 66],
     /// Cycle in which MC is loaded and sprite display switches (PAL 58).
     pub sp_load: u8,
+    /// First of the two sprite DMA check cycles (PAL 55; also the MxYE flip-flop
+    /// toggle) – three cycles before sprite 0's p-access.
+    pub sp_check: u8,
     /// System clock (φ2, Hz), mains frequency on the TOD pins (Hz) and the length of
     /// one C64 cycle in the common drive time base ([`crate::drive::C64_CYCLE_UNITS`]).
     pub clock_hz: u32,
@@ -140,6 +143,7 @@ impl Timing {
             sprite_ba,
             sprite_slot,
             sp_load: 58,
+            sp_check: sp0 - 3,
             clock_hz: 985_248,
             mains_hz: 50,
             cycle_units: crate::drive::C64_CYCLE_UNITS,
@@ -212,9 +216,16 @@ pub static PAL: Timing = Timing::new(63, 312, 0x194, 0x1F8, 0, 58);
 pub static NTSC: Timing = Timing::new(65, 263, 0x19C, 0x200, 64, 59)
     .crop(0x1F8, 28, 384, 247)
     .ntsc_clock();
+/// NTSC 6567R56A: 64 × 262, cycle 1 at X = $19C like the R8 (spritex/testsuite_ntscold
+/// fails for every other origin), 512 pixels for 512 X values (no repeated window).
+/// Sprite 0's p-access in cycle 59 like the R8 (phi1timing_ntscold, spritesteal_ntscold).
+pub static NTSC_OLD: Timing = Timing::new(64, 262, 0x19C, 0x200, 0, 59)
+    .crop(0x1F8, 28, 384, 247)
+    .ntsc_clock();
 
 const _: () = assert!(PAL.border_edges[0][55].1 == 7 && PAL.border_edges[1][57].1 == 0);
-const _: () = assert!(PAL.window_x[1] & 7 == 0 && NTSC.window_x[1] & 7 == 0);
+const _: () =
+    assert!(PAL.window_x[1] & 7 == 0 && NTSC.window_x[1] & 7 == 0 && NTSC_OLD.window_x[1] & 7 == 0);
 
 /// Light pen X latch: offset from the first pixel of the trigger cycle (verify).
 const LP_X_OFFSET: u16 = 8;
@@ -392,6 +403,10 @@ pub enum VicModel {
     Mos8565,
     /// 6567R8: NTSC breadbin, 65 cycles × 263 lines.
     Mos6567R8,
+    /// 6567R56A: early NTSC breadbin, 64 cycles × 262 lines.
+    Mos6567R56A,
+    /// 8562 (HMOS-II): NTSC C64C – 6567R8 timing with the 8565's grey dot and light pen.
+    Mos8562,
 }
 
 impl VicModel {
@@ -400,6 +415,8 @@ impl VicModel {
             VicModel::Mos6569 => "6569",
             VicModel::Mos8565 => "8565",
             VicModel::Mos6567R8 => "6567R8",
+            VicModel::Mos6567R56A => "6567R56A",
+            VicModel::Mos8562 => "8562",
         }
     }
 
@@ -407,8 +424,15 @@ impl VicModel {
     pub fn timing(self) -> &'static Timing {
         match self {
             VicModel::Mos6569 | VicModel::Mos8565 => &PAL,
-            VicModel::Mos6567R8 => &NTSC,
+            VicModel::Mos6567R8 | VicModel::Mos8562 => &NTSC,
+            VicModel::Mos6567R56A => &NTSC_OLD,
         }
+    }
+
+    /// HMOS-II chip (8565, 8562): grey dot on color writes, light pen one X/2 unit
+    /// earlier.
+    pub fn is_hmos(self) -> bool {
+        matches!(self, VicModel::Mos8565 | VicModel::Mos8562)
     }
 
     /// NTSC chip (1.0227 MHz system clock, 60 Hz mains).
@@ -421,6 +445,8 @@ impl VicModel {
             "6569" | "old" => Some(VicModel::Mos6569),
             "8565" | "new" => Some(VicModel::Mos8565),
             "6567R8" | "6567" | "ntsc" => Some(VicModel::Mos6567R8),
+            "6567R56A" | "r56a" | "ntscold" => Some(VicModel::Mos6567R56A),
+            "8562" | "ntscnew" => Some(VicModel::Mos8562),
             _ => None,
         }
     }
@@ -433,7 +459,13 @@ impl crate::state::Field for VicModel {
             *self = VicModel::Mos6569;
             return;
         }
-        const ALL: [VicModel; 3] = [VicModel::Mos6569, VicModel::Mos8565, VicModel::Mos6567R8];
+        const ALL: [VicModel; 5] = [
+            VicModel::Mos6569,
+            VicModel::Mos8565,
+            VicModel::Mos6567R8,
+            VicModel::Mos6567R56A,
+            VicModel::Mos8562,
+        ];
         let t = s.tag(*self as u8, ALL.len() as u8);
         if s.loading() {
             *self = ALL[t as usize];
@@ -788,7 +820,7 @@ impl Vic {
                 self.regs[r] = value;
                 // The flip-flop toggle of cycle 55 still sees MxYE written in that cycle
                 // (spritecrunch2): the φ1 toggle ran with the old value, redo it.
-                if self.cycle == 55 {
+                if self.cycle == self.t.sp_check {
                     self.sp_exp ^= value & !old;
                 }
                 // The expansion flip-flop is held set while MxYE is clear. Clearing MxYE
@@ -815,7 +847,7 @@ impl Vic {
             0x20..=0x2E => {
                 self.regs[r] = value;
                 self.col_b[r - 0x20] = value & 0x0F;
-                if self.model == VicModel::Mos8565 {
+                if self.model.is_hmos() {
                     // Every write shows the grey dot, also one that keeps the value.
                     self.col_written.0 |= 1 << (r - 0x20);
                     self.col_split = true;
@@ -891,12 +923,11 @@ impl Vic {
                 }
             }
             15 | 16 => self.sprite_mcbase_step(c),
-            55 | 56 => {
-                if c == 55 {
-                    self.sp_exp ^= self.regs[0x17];
-                }
+            c if c == self.t.sp_check => {
+                self.sp_exp ^= self.regs[0x17];
                 self.sprite_dma_check();
             }
+            c if c == self.t.sp_check + 1 => self.sprite_dma_check(),
             c if c == self.t.sp_load => {
                 let ymatch = self.sprite_y_match();
                 self.sp_mc = self.sp_mcbase;
@@ -1107,7 +1138,7 @@ impl Vic {
         m
     }
 
-    /// Cycles 55/56: start DMA for enabled sprites whose Y matches.
+    /// Cycles 55/56 (NTSC 56/57): start DMA for enabled sprites whose Y matches.
     fn sprite_dma_check(&mut self) {
         let start = self.regs[0x15] & self.sprite_y_match() & !self.sp_dma;
         if start == 0 {
@@ -1177,9 +1208,10 @@ impl Vic {
             low = true;
         }
         if low && !self.lp_low && !self.lp_triggered {
-            let off = match self.model {
-                VicModel::Mos6569 | VicModel::Mos6567R8 => LP_X_OFFSET,
-                VicModel::Mos8565 => LP_X_OFFSET_8565,
+            let off = if self.model.is_hmos() {
+                LP_X_OFFSET_8565
+            } else {
+                LP_X_OFFSET
             };
             let x = self.t.x_at(self.cycle, off);
             // Latched with the next cycle's position: after the last cycle the next line.
@@ -2439,9 +2471,50 @@ mod tests {
         assert_eq!(p, [58, 60, 62, 1, 3, 5, 7, 9]);
     }
 
+    /// 6567R56A: 64 × 262, sprite slots as on the R8 (phi1timing_ntscold), no
+    /// repeated X window; DMA checks three cycles before sprite 0's p-access.
+    #[test]
+    fn ntsc_old_geometry() {
+        let m = Mem::new();
+        let mut v = Vic::new();
+        v.set_model(VicModel::Mos6567R56A);
+        assert_eq!(v.fb.len(), 512 * 262);
+        run(&mut v, &m, 64 * 262);
+        assert_eq!((v.line, v.cycle, v.frame), (0, 1, 1));
+        let t = &NTSC_OLD;
+        let p: Vec<usize> = (0..8)
+            .map(|n| (1..=64).find(|&c| t.sprite_slot[c] == n as u8).unwrap())
+            .collect();
+        assert_eq!(p, [59, 61, 63, 1, 3, 5, 7, 9]);
+        for c in 2..=64 {
+            assert_eq!(t.window_x[c], (t.window_x[c - 1] + 8) % 0x200, "cycle {c}");
+        }
+        assert_eq!([PAL.sp_check, NTSC.sp_check, t.sp_check], [55, 56, 56]);
+        // The 8562 is an R8 with the HMOS extras.
+        assert!(std::ptr::eq(VicModel::Mos8562.timing(), &NTSC));
+        assert!(VicModel::Mos8562.is_hmos() && !VicModel::Mos6567R56A.is_hmos());
+    }
+
+    /// spriteenable1/2_ntsc(old): the DMA checks run in cycles 56/57 on NTSC – MxE set
+    /// in cycle 56 starts DMA in 57, too late for the first s-access ($FF).
+    #[test]
+    fn ntsc_late_sprite_dma_reads_ff_in_first_s_access() {
+        for model in [VicModel::Mos6567R8, VicModel::Mos6567R56A] {
+            let (mut v, m) = sprite_setup(0x00);
+            v.set_model(model);
+            v.write(0x15, 0x00);
+            run(&mut v, &m, 65 * 263);
+            to(&mut v, &m, 60, 56);
+            cycle_with_write(&mut v, &m, 0x15, 0x01);
+            to(&mut v, &m, 0, 1);
+            to(&mut v, &m, 1, 1);
+            assert_eq!(extent(&v, 1), Some(((61, 61), (100, 107))), "{model:?}");
+        }
+    }
+
     #[test]
     fn x_columns_round_trip() {
-        for t in [&PAL, &NTSC] {
+        for t in [&PAL, &NTSC, &NTSC_OLD] {
             for x in (0..t.x_wrap).step_by(7) {
                 assert_eq!(t.x_of_col(t.column_of_x(x)), x, "x {x:#x}");
             }
@@ -2641,9 +2714,10 @@ mod tests {
     fn extent(v: &Vic, c: u8) -> Option<((usize, usize), (usize, usize))> {
         let mut lines = (usize::MAX, 0);
         let mut cols = (usize::MAX, 0);
-        for y in 0..FB_HEIGHT {
-            for x in 0..0x1F8u16 {
-                if v.last_frame[y * FB_WIDTH + column_of_x(x)] == c {
+        let t = v.t;
+        for y in 0..t.lines as usize {
+            for x in 0..t.x_wrap {
+                if v.last_frame[y * t.fb_width + t.column_of_x(x)] == c {
                     lines = (lines.0.min(y), lines.1.max(y));
                     cols = (cols.0.min(x as usize), cols.1.max(x as usize));
                 }

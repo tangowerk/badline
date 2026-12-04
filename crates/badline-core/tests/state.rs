@@ -117,17 +117,23 @@ fn heavy_scenario_round_trips() {
 }
 
 #[test]
-fn mos8565_round_trips() {
+fn vic_models_round_trip() {
     let Some(roms) = load_roms() else { return };
-    let mut m = C64::new(roms);
-    m.set_vic_model(VicModel::Mos8565);
-    assert!(m.run_until_ready(10_000_000));
-    m.load_prg(HEAVY_PRG).unwrap();
-    m.type_text_buffered("RUN\n", 10_000_000);
-    m.run_cycles(1_000_000);
-    let b = C64::from_state(&m.save_state()).unwrap();
-    assert_eq!(b.bus.vic.model, VicModel::Mos8565);
-    check("heavy-8565", m, 3_000_000, 12, 0x8565);
+    for (model, seed) in [
+        (VicModel::Mos8565, 0x8565),
+        (VicModel::Mos6567R56A, 0x0656_756A),
+        (VicModel::Mos8562, 0x8562),
+    ] {
+        let mut m = C64::new(roms.clone());
+        m.set_vic_model(model);
+        assert!(m.run_until_ready(10_000_000));
+        m.load_prg(HEAVY_PRG).unwrap();
+        m.type_text_buffered("RUN\n", 10_000_000);
+        m.run_cycles(1_000_000);
+        let b = C64::from_state(&m.save_state()).unwrap();
+        assert_eq!(b.bus.vic.model, model);
+        check(&format!("heavy-{}", model.name()), m, 3_000_000, 12, seed);
+    }
 }
 
 #[test]

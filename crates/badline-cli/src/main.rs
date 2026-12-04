@@ -1406,7 +1406,8 @@ fn parse_board(s: &str) -> Result<Board, String> {
 }
 
 fn parse_vic(s: &str) -> Result<VicModel, String> {
-    VicModel::by_name(s).ok_or_else(|| format!("unknown VIC-II model {s} (6569 or 8565)"))
+    VicModel::by_name(s)
+        .ok_or_else(|| format!("unknown VIC-II model {s} (6569, 8565, 6567R8, 6567R56A or 8562)"))
 }
 
 fn parse_sid(s: &str) -> Result<SidModel, String> {
