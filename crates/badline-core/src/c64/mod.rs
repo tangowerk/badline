@@ -690,6 +690,11 @@ impl C64 {
         self.bus.cia2.model = model;
     }
 
+    /// Switch the VIC-II revision (PAL 6569 or 8565); the raster keeps running.
+    pub fn set_vic_model(&mut self, model: vic::VicModel) {
+        self.bus.vic.model = model;
+    }
+
     /// Hold a light pen to the screen (`None` takes it away). Lives in control port 1:
     /// the pen drives the LP line (wired-AND with CIA1 PB4), its button a joystick line.
     pub fn set_lightpen(&mut self, pen: Option<input::LightPen>) {

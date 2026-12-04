@@ -19,7 +19,11 @@ use std::sync::Arc;
 /// File magic.
 pub const MAGIC: [u8; 8] = *b"BLSTATE\x1a";
 /// Format version: bump on any change of the saved layout.
-pub const FORMAT_VERSION: u32 = 2;
+/// 3: VIC-II model (`Vic::model`).
+pub const FORMAT_VERSION: u32 = 3;
+/// Oldest format that still loads; fields added since read as their default
+/// (see [`Snap::format`]).
+pub const MIN_FORMAT_VERSION: u32 = 2;
 /// Version of every chunk (one global version, kept per chunk for diagnostics).
 const CHUNK_VERSION: u16 = 1;
 
@@ -49,7 +53,7 @@ impl fmt::Display for StateError {
             StateError::BadMagic => f.write_str("not a badline state file"),
             StateError::Version { found, saved_by } => write!(
                 f,
-                "state format {found} (saved by badline {saved_by}) – this build reads format {FORMAT_VERSION} only"
+                "state format {found} (saved by badline {saved_by}) – this build reads formats {MIN_FORMAT_VERSION}-{FORMAT_VERSION}"
             ),
             StateError::Machine { found } => {
                 let name = match found {
@@ -72,6 +76,8 @@ pub struct Snap {
     pos: usize,
     load: bool,
     err: Option<String>,
+    /// Format version of the data (the current one when saving).
+    format: u32,
 }
 
 impl Snap {
@@ -81,16 +87,24 @@ impl Snap {
             pos: 0,
             load: false,
             err: None,
+            format: FORMAT_VERSION,
         }
     }
 
-    fn loader(buf: Vec<u8>) -> Self {
+    fn loader(buf: Vec<u8>, format: u32) -> Self {
         Snap {
             buf,
             pos: 0,
             load: true,
             err: None,
+            format,
         }
+    }
+
+    /// Format version of the data: fields added in a later format skip themselves
+    /// when loading an older file.
+    pub fn format(&self) -> u32 {
+        self.format
     }
 
     /// True while loading.
@@ -492,7 +506,7 @@ pub fn kind(data: &[u8]) -> Result<MachineKind, StateError> {
         return Err(StateError::BadMagic);
     }
     let found = u32::from_le_bytes(data[8..12].try_into().unwrap());
-    if found != FORMAT_VERSION {
+    if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&found) {
         let vlen = data[13] as usize;
         let saved_by = data
             .get(14..14 + vlen)
@@ -521,7 +535,7 @@ pub fn load(
     let Some(vbytes) = data.get(14..14 + vlen) else {
         return Err(StateError::Corrupt("truncated header".into()));
     };
-    if found != FORMAT_VERSION {
+    if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&found) {
         let saved_by = String::from_utf8_lossy(vbytes).into_owned();
         return Err(StateError::Version { found, saved_by });
     }
@@ -530,7 +544,7 @@ pub fn load(
     }
     let raw = lz4_flex::block::decompress_size_prepended(&data[14 + vlen..])
         .map_err(|e| StateError::Corrupt(format!("decompression: {e}")))?;
-    let mut s = Snap::loader(raw);
+    let mut s = Snap::loader(raw, found);
     body(&mut s);
     if s.err.is_none() && s.remaining() != 0 {
         s.err = Some(format!("{} bytes after the last chunk", s.remaining()));

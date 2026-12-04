@@ -46,6 +46,9 @@ pub fn column_of_x(x: u16) -> usize {
 
 /// Light pen X latch: offset from the first pixel of the trigger cycle (verify).
 const LP_X_OFFSET: u16 = 8;
+/// The 8565 latches 2 pixels (one X/2 step) earlier (lp-trigger/test2new: X/2 = 1
+/// where the 6569 gives 2).
+const LP_X_OFFSET_8565: u16 = 6;
 
 /// Cycles a light pen device keeps the LP input low after the cycle in which the beam
 /// passed its pixel: a short photodiode pulse.
@@ -256,8 +259,62 @@ impl GData {
     }
 }
 
+/// Color registers written in the current cycle: set by the CPU access, cleared by
+/// the same cycle's window, so it is never saved (always 0 between ticks).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ColWritten(u16);
+
+impl crate::state::Field for ColWritten {
+    fn field(&mut self, _s: &mut crate::state::Snap) {
+        self.0 = 0;
+    }
+}
+
+/// PAL VIC-II revision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VicModel {
+    /// 6569 (R3/R5): breadbin and early C64C boards, NMOS.
+    #[default]
+    Mos6569,
+    /// 8565 (HMOS-II): later C64C boards.
+    Mos8565,
+}
+
+impl VicModel {
+    pub fn name(self) -> &'static str {
+        match self {
+            VicModel::Mos6569 => "6569",
+            VicModel::Mos8565 => "8565",
+        }
+    }
+
+    pub fn by_name(s: &str) -> Option<VicModel> {
+        match s {
+            "6569" | "old" => Some(VicModel::Mos6569),
+            "8565" | "new" => Some(VicModel::Mos8565),
+            _ => None,
+        }
+    }
+}
+
+impl crate::state::Field for VicModel {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        // Format 2 states have no model: they come from a 6569.
+        if s.loading() && s.format() < 3 {
+            *self = VicModel::Mos6569;
+            return;
+        }
+        let t = s.tag(*self as u8, 2);
+        if s.loading() {
+            *self = [VicModel::Mos6569, VicModel::Mos8565][t as usize];
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Vic {
+    /// Chip revision (the VIC has no reset: switching it keeps the raster running).
+    pub model: VicModel,
     /// Register file as written (reads are assembled in [`Vic::peek`]).
     pub regs: [u8; 0x40],
     /// Internal raster line (0..312) and cycle (1..=63) of the cycle being executed.
@@ -364,6 +421,8 @@ pub struct Vic {
     xscroll: u8,
     xs_pend: bool,
     col_split: bool,
+    /// Color registers written in this cycle (8565 grey dot; always 0 between ticks).
+    col_written: ColWritten,
 
     /// Light pen: input level (`true` = low), triggered this frame, latched X/2 and Y.
     lp_low: bool,
@@ -416,6 +475,7 @@ impl Default for Vic {
 impl Vic {
     pub fn new() -> Self {
         Vic {
+            model: VicModel::Mos6569,
             regs: [0; 0x40],
             line: 0,
             cycle: 1,
@@ -473,6 +533,7 @@ impl Vic {
             xscroll: 0,
             xs_pend: false,
             col_split: false,
+            col_written: ColWritten(0),
             lp_low: false,
             lp_triggered: false,
             lpx: 0,
@@ -597,7 +658,13 @@ impl Vic {
             0x20..=0x2E => {
                 self.regs[r] = value;
                 self.col_b[r - 0x20] = value & 0x0F;
-                self.col_split = self.col_a != self.col_b;
+                if self.model == VicModel::Mos8565 {
+                    // Every write shows the grey dot, also one that keeps the value.
+                    self.col_written.0 |= 1 << (r - 0x20);
+                    self.col_split = true;
+                } else {
+                    self.col_split = self.col_a != self.col_b;
+                }
             }
             0x1E | 0x1F | 0x2F..=0x3F => {}
             _ => self.regs[r] = value,
@@ -953,7 +1020,11 @@ impl Vic {
             low = true;
         }
         if low && !self.lp_low && !self.lp_triggered {
-            let x = (X_ORIGIN + (self.cycle as u16 - 1) * 8 + LP_X_OFFSET) % X_WRAP;
+            let off = match self.model {
+                VicModel::Mos6569 => LP_X_OFFSET,
+                VicModel::Mos8565 => LP_X_OFFSET_8565,
+            };
+            let x = (X_ORIGIN + (self.cycle as u16 - 1) * 8 + off) % X_WRAP;
             // Latched with the next cycle's position: after cycle 63 the next line.
             let y = if self.cycle == CYCLES_PER_LINE {
                 self.line + 1
@@ -1110,6 +1181,7 @@ impl Vic {
             out = self.resolve_colors(out);
             self.col_a = self.col_b;
             self.col_split = false;
+            self.col_written.0 = 0;
         }
         self.store(out);
 
@@ -1472,7 +1544,15 @@ impl Vic {
         for (i, p) in px.iter_mut().enumerate() {
             if *p >= 16 {
                 let k = (*p - 16) as usize;
-                *p = if i < 1 { self.col_a[k] } else { self.col_b[k] };
+                *p = if i >= 1 {
+                    self.col_b[k]
+                } else if self.col_written.0 & (1 << k) != 0 {
+                    // The 8565's grey dot: the first pixel of a written color register
+                    // shows light grey (greydot 8565 reference).
+                    0x0F
+                } else {
+                    self.col_a[k]
+                };
             }
         }
         u64::from_le_bytes(px)
@@ -1819,6 +1899,7 @@ impl crate::state::Field for GData {
 }
 
 crate::fields!(Vic {
+    model,
     regs,
     line,
     cycle,
@@ -1876,6 +1957,7 @@ crate::fields!(Vic {
     xscroll,
     xs_pend,
     col_split,
+    col_written,
     lp_low,
     lp_triggered,
     lpx,
@@ -2541,6 +2623,25 @@ mod tests {
         // Cycle 30's window starts at column 29 * 8 - 4 = 228; pixel 0 keeps the old color.
         assert!(row[..229].iter().all(|&p| p == 2));
         assert!(row[229..].iter().all(|&p| p == 7));
+    }
+
+    #[test]
+    fn mos8565_grey_dot_on_every_color_write() {
+        let m = Mem::new();
+        let mut v = Vic::new();
+        v.model = VicModel::Mos8565;
+        v.write(0x20, 2);
+        to(&mut v, &m, 20, 30);
+        cycle_with_write(&mut v, &m, 0x20, 7);
+        to(&mut v, &m, 20, 40);
+        // The same value again still shows the dot.
+        cycle_with_write(&mut v, &m, 0x20, 7);
+        to(&mut v, &m, 0, 2);
+        let row = &v.last_frame[20 * FB_WIDTH..21 * FB_WIDTH];
+        // Windows of cycles 30 and 40 start at columns 228 and 308.
+        assert!(row[..228].iter().all(|&p| p == 2));
+        assert_eq!((row[228], row[308]), (0x0F, 0x0F));
+        assert!(row[229..308].iter().chain(&row[309..]).all(|&p| p == 7));
     }
 
     #[test]

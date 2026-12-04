@@ -190,6 +190,8 @@ impl InputConfig {
 pub struct MachineConfig {
     /// SID chip: "6581" or "8580" (applied at the next power cycle).
     pub sid: String,
+    /// VIC-II: "6569" or "8565" (applied at the next power cycle).
+    pub vic: String,
     /// Save the machine on quit and continue there at the next start without a file.
     pub resume: bool,
 }
@@ -198,6 +200,7 @@ impl Default for MachineConfig {
     fn default() -> Self {
         MachineConfig {
             sid: "6581".into(),
+            vic: "6569".into(),
             resume: true,
         }
     }
@@ -206,6 +209,10 @@ impl Default for MachineConfig {
 impl MachineConfig {
     pub fn sid_model(&self) -> badline_core::c64::sid::SidModel {
         badline_core::c64::sid::SidModel::parse(&self.sid).unwrap_or_default()
+    }
+
+    pub fn vic_model(&self) -> badline_core::c64::vic::VicModel {
+        badline_core::c64::vic::VicModel::by_name(&self.vic).unwrap_or_default()
     }
 }
 

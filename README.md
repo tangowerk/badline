@@ -5,8 +5,8 @@ A cycle-exact, modern C64 emulator written in Rust.
 > Status: **early development, first preview release (v0.0.1)**. The CPU, memory
 > map, both CIAs, the VIC-II, the 1541 drive and the SID's digital part are cycle-exact
 > and run real software (games, demos, fast loaders) in a desktop window on Linux,
-> Windows and macOS. Missing: the 8580 filter and the SID's analog non-linearities,
-> NTSC and the newer VIC-II revisions, cartridges, tapes, save states.
+> Windows and macOS. Missing: the 8580 filter, the SID's analog non-linearities and
+> NTSC.
 
 ## Download
 
@@ -130,6 +130,9 @@ All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
 - VIC-II 6569: cycle-stepped φ1/φ2 accesses, bad lines and BA/RDY stalls, all
   graphics modes incl. invalid ones, border flip-flops, sprites with priorities,
   expansion, crunch and collisions; raw 504×312 framebuffer, PNG screenshots.
+- VIC-II 8565 (C64C, `--vic 8565`, GUI Machine page, MCP `machine_reset vic`): grey
+  dot on every color register write, light pen latch one X unit earlier. The 8565's
+  sprite multicolor split timing is not modelled yet.
 - SID 6581 or 8580 (`--sid`), digital part: oscillators with hard sync and ring
   modulation, combined waveforms from tables measured on a real 6581 and 8580
   (incl. how they settle over time), 23-bit noise LFSR with two-phase shifting and
