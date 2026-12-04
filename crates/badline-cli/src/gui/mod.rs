@@ -7,6 +7,7 @@
 //! how fast the emulation runs is decided by the display sync ([`sync`],
 //! [`crate::timing`]): VSync lock, VRR, or blending by time as the fallback.
 
+pub mod autowarp;
 pub mod config;
 pub mod display;
 pub mod emu;
@@ -331,6 +332,7 @@ impl App {
                     roms_dir: dir.clone(),
                     states_dir: states::Store::default_dir(),
                     resume: self.cfg.machine.resume,
+                    auto_warp: self.cfg.machine.auto_warp,
                     ports: [0, 1].map(|p| self.cfg.input.port_device(p)),
                 };
                 // An archive on the command line: its only medium starts, else the
@@ -1645,7 +1647,10 @@ impl App {
                 .current_monitor()
                 .and_then(|m| m.refresh_rate_millihertz())
                 .map(|mhz| mhz as f32 / 1000.0);
-            let mut title = "badline".to_string();
+            let mut title = match &status.program {
+                Some(p) => format!("{p} – badline"),
+                None => "badline".to_string(),
+            };
             if paused {
                 title.push_str(" – paused");
             } else if warp {

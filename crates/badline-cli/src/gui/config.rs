@@ -197,6 +197,8 @@ pub struct MachineConfig {
     pub vic: String,
     /// Save the machine on quit and continue there at the next start without a file.
     pub resume: bool,
+    /// Warp while a program loads from disk or tape and the picture stays calm.
+    pub auto_warp: bool,
 }
 
 impl Default for MachineConfig {
@@ -205,6 +207,7 @@ impl Default for MachineConfig {
             sid: "6581".into(),
             vic: "6569".into(),
             resume: true,
+            auto_warp: true,
         }
     }
 }

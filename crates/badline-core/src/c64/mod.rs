@@ -84,6 +84,9 @@ pub struct C64Bus {
     /// One C64 cycle in drive time base units (PAL/NTSC, follows the VIC model; not
     /// saved, see [`C64::apply_clock`]).
     cycle_units: u64,
+    /// Changes of the serial bus lines the C64 drives (CIA2 PA3-PA5: ATN, CLK,
+    /// DATA), wrapping. Host-side load detection only (auto-warp); not saved.
+    pub iec_toggles: u32,
 }
 
 /// Deterministic power-on RAM pattern of a C64C (ASSY 250469 R4, OKI M41464 RAMs,
@@ -136,6 +139,7 @@ impl C64Bus {
             tape: Box::default(),
             tape_next: u64::MAX,
             cycle_units: drive::C64_CYCLE_UNITS,
+            iec_toggles: 0,
         };
         bus.update_map();
         bus
@@ -400,8 +404,14 @@ impl C64Bus {
                 if reg & 0x0D == 0 {
                     // $DD00 / $DD02: the drives see the old lines up to this cycle.
                     self.sync_drives_write();
+                    let old = self.cia2.pa_out();
+                    self.cia2.write(reg, value);
+                    if (old ^ self.cia2.pa_out()) & 0x38 != 0 {
+                        self.iec_toggles = self.iec_toggles.wrapping_add(1);
+                    }
+                } else {
+                    self.cia2.write(reg, value)
                 }
-                self.cia2.write(reg, value)
             }
             _ => self.cart_write(Target::Io, addr, value),
         }
@@ -1096,6 +1106,7 @@ impl C64 {
             tape,
             tape_next,
             cycle_units: _,
+            iec_toggles: _,
         } = bus;
         s.chunk(*b"ROMS", |s| roms.field(s));
         s.chunk(*b"CPU ", |s| cpu.field(s));

@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::autowarp::{self, AutoWarp};
 use badline_core::c64::C64;
 use badline_core::c64::kernal::ascii_to_petscii;
 use badline_core::c64::roms::Roms;
@@ -151,6 +152,8 @@ pub struct Status {
     pub tape: Option<TapeStatus>,
     /// Counts saved states (the States page re-reads the list when it moves).
     pub states_gen: u64,
+    /// Name of the running program (window title), see `Emu::program_label`.
+    pub program: Option<String>,
 }
 
 /// Snapshot of the datasette.
@@ -317,6 +320,8 @@ pub enum Cmd {
     LoadState(Which),
     /// Save on quit / continue at the next start (setting).
     Resume(bool),
+    /// Auto-warp while loading on/off (#36).
+    AutoWarp(bool),
     /// Reset button (RAM kept).
     Reset,
     /// Power cycle (disks stay in the drives).
@@ -362,6 +367,8 @@ pub struct Setup {
     pub states_dir: PathBuf,
     /// Save the machine on quit; continue from it when started without a file.
     pub resume: bool,
+    /// Warp while a program loads (#36).
+    pub auto_warp: bool,
 }
 
 /// What sits in a drive slot, carried across power cycles.
@@ -396,9 +403,15 @@ pub struct Emu {
     /// Preset forced by the last opened file (NTSC-only PSID tune) instead of
     /// `setup.vic`, until another file is opened.
     model_override: Option<VicModel>,
-    /// Effective warp (user's F10 or a running autostart).
+    /// Effective warp (user's F10, a running autostart or auto-warp).
     warp: bool,
     user_warp: bool,
+    /// Warp while a program loads (#36).
+    auto: AutoWarp,
+    /// Per-frame measurements for `auto`.
+    probe: autowarp::Probe,
+    /// A key or joystick direction was pressed since the last frame end.
+    input_seen: bool,
     autostart: Option<Autostart>,
     seen_frame: u64,
     seq: u64,
@@ -427,6 +440,7 @@ pub struct Emu {
 impl Emu {
     pub fn new(setup: Setup, shared: Arc<Shared>) -> Emu {
         let setup_states_dir = setup.states_dir.clone();
+        let auto_warp = setup.auto_warp;
         let latency = latency_samples(super::sound::PREFERRED_RATE);
         let audio = Audio::open(latency);
         let rate = audio.rate;
@@ -460,6 +474,9 @@ impl Emu {
             model_override: None,
             warp: false,
             user_warp: false,
+            auto: AutoWarp::new(auto_warp),
+            probe: autowarp::Probe::default(),
+            input_seen: false,
             autostart: None,
             seen_frame: 0,
             seq: 0,
@@ -553,6 +570,11 @@ impl Emu {
     /// Program name for the state metadata: the program started last, else the
     /// cartridge, the disk in drive 8 or the tape.
     fn program_name(&self) -> String {
+        self.program_label().unwrap_or_else(|| "BASIC".into())
+    }
+
+    /// The running program's name, if anything was started or inserted (window title).
+    fn program_label(&self) -> Option<String> {
         let stem = |p: &Option<PathBuf>| {
             p.as_ref()
                 .and_then(|p| p.file_stem())
@@ -564,7 +586,6 @@ impl Emu {
             .filter(|n| !n.trim().is_empty())
             .or_else(|| stem(&self.media[0]))
             .or_else(|| stem(&self.tape_path))
-            .unwrap_or_else(|| "BASIC".into())
     }
 
     /// Save the machine with preview and metadata: a new list entry, or the resume
@@ -765,6 +786,7 @@ impl Emu {
             let n = self.frame_no;
             self.frame_no += 1;
             self.frame_start = self.c64.cpu.cycles;
+            self.auto_warp_frame();
             if !self.warp {
                 let t = self.shared.now();
                 self.shared.sync.lock().unwrap().completed(n, t);
@@ -778,6 +800,21 @@ impl Emu {
             if !self.warp || since >= WARP_FRAME_INTERVAL {
                 self.publish();
             }
+        }
+    }
+
+    /// Feed auto-warp one finished frame: serial bus or tape activity, picture
+    /// change in the display window, BASIC prompt, user input.
+    fn auto_warp_frame(&mut self) {
+        let input = std::mem::take(&mut self.input_seen);
+        if !self.auto.enabled || self.parked.is_some() {
+            return;
+        }
+        let was = self.auto.on();
+        let sample = self.probe.sample(&self.c64, input);
+        let on = self.auto.frame(sample);
+        if on != was {
+            self.update_warp();
         }
     }
 
@@ -849,6 +886,7 @@ impl Emu {
                 }
             }),
             states_gen: self.states_gen,
+            program: self.program_label(),
             ..Status::default()
         };
         for i in 0..2 {
@@ -974,6 +1012,9 @@ impl Emu {
         }
         let result = match cmd {
             Cmd::Keys(matrix, restore) => {
+                if (0..8).any(|c| matrix[c] & !self.keys.0[c] != 0) || (restore && !self.keys.1) {
+                    self.input_seen = true;
+                }
                 self.keys = (matrix, restore);
                 // An autostart types into the keyboard buffer and a paste owns the
                 // matrix until it is done; held keys wait. The setup's test machine
@@ -1007,6 +1048,9 @@ impl Emu {
                 Ok(())
             }
             Cmd::Joy(joy) => {
+                if (0..2).any(|p| joy[p] & !self.joy[p] != 0) {
+                    self.input_seen = true;
+                }
                 self.joy = joy;
                 self.c64.bus.input.joy1 = joy[0];
                 self.c64.bus.input.joy2 = joy[1];
@@ -1169,6 +1213,12 @@ impl Emu {
                 self.load_state(&which)
                     .map(|p| self.shared.notice(format!("state{n} loaded: {p}")))
             }
+            Cmd::AutoWarp(on) => {
+                self.auto.enabled = on;
+                self.auto.reset();
+                self.update_warp();
+                Ok(())
+            }
             Cmd::Resume(on) => {
                 self.setup.resume = on;
                 Ok(())
@@ -1252,6 +1302,8 @@ impl Emu {
 
     /// The machine was swapped: frame bookkeeping, warp and the schedule start over.
     fn swapped(&mut self) {
+        self.auto.reset();
+        self.probe.reset(&self.c64);
         self.seen_frame = self.c64.bus.vic.frame;
         self.frame_start = self.c64.cpu.cycles;
         self.update_warp();
@@ -1263,7 +1315,7 @@ impl Emu {
 
     /// Warp = the user's choice or a running autostart. Audio is off while warping.
     fn update_warp(&mut self) {
-        let on = self.user_warp || self.autostart.is_some();
+        let on = self.user_warp || self.autostart.is_some() || self.auto.on();
         if on != self.warp {
             self.warp = on;
             self.shared.warp.store(on, Ordering::Relaxed);
