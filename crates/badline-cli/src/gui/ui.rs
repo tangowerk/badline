@@ -1306,6 +1306,21 @@ impl Ui {
             self.emu(Cmd::Resume(cfg.machine.resume));
             self.actions.push(Action::Config);
         }
+        if ui
+            .checkbox(
+                &mut cfg.machine.auto_warp,
+                "Auto-warp while loading (disk or tape, calm picture)",
+            )
+            .on_hover_text(
+                "Warps while the serial bus or the datasette is busy and the picture \
+                 hardly changes. Back to 100 % when the load ends, the picture comes \
+                 alive, BASIC waits for input or you press a key or the joystick.",
+            )
+            .changed()
+        {
+            self.emu(Cmd::AutoWarp(cfg.machine.auto_warp));
+            self.actions.push(Action::Config);
+        }
         ui.add_space(10.0);
         heading(ui, "SID", "takes effect at the next power cycle");
         let mut model = cfg.machine.sid_model();
