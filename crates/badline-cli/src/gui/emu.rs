@@ -573,8 +573,7 @@ impl Emu {
         let data = self.c64.save_state();
         let t = self.c64.bus.vic.timing();
         let crop = crate::screenshot::Crop::for_timing("visible", t)?;
-        let preview =
-            crate::screenshot::png_of(&self.c64.bus.vic.last_frame[..], t.fb_width, crop, 1)?;
+        let preview = crate::screenshot::png_of(&self.c64.bus.vic.last_frame[..], t, crop, 1)?;
         let meta = Meta {
             program: self.program_name(),
             saved_ms: states::now_ms(),

@@ -483,7 +483,7 @@ fn main() -> ExitCode {
                     let t = m.bus.vic.timing();
                     let png = screenshot::png_of(
                         &m.bus.vic.last_frame[..],
-                        t.fb_width,
+                        t,
                         screenshot::Crop::for_timing(&crop, t)?,
                         scale,
                     )?;

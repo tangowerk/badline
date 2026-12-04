@@ -1,6 +1,6 @@
 //! PNG screenshots of the VIC-II framebuffer (palette applied here, not in the core).
 
-use badline_core::c64::palette::{PaletteParams, colodore};
+use badline_core::c64::palette::{PaletteParams, colodore, colodore_ntsc};
 use badline_core::c64::vic::{PAL, Timing};
 
 /// Region of the raw framebuffer (PAL 504×312, NTSC 520×263); rows past the last line
@@ -51,9 +51,16 @@ pub fn png(fb: &[u8], crop: Crop, scale: usize) -> Result<Vec<u8>, String> {
     png_with(fb, crop, scale, colodore(PaletteParams::default()))
 }
 
-/// [`png`] of a frame with the given width (`Timing::fb_width`).
-pub fn png_of(fb: &[u8], width: usize, crop: Crop, scale: usize) -> Result<Vec<u8>, String> {
-    png_stride(fb, width, crop, scale, colodore(PaletteParams::default()))
+/// [`png`] of a frame of the machine with timing `t`: its frame width and the
+/// Colodore palette of its video standard (NTSC machines: `colodore-ntsc`, like the
+/// GUI's default palette).
+pub fn png_of(fb: &[u8], t: &Timing, crop: Crop, scale: usize) -> Result<Vec<u8>, String> {
+    let palette = if t.mains_hz == 60 {
+        colodore_ntsc(PaletteParams::default())
+    } else {
+        colodore(PaletteParams::default())
+    };
+    png_stride(fb, t.fb_width, crop, scale, palette)
 }
 
 /// [`png`] with another palette.
