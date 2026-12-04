@@ -245,6 +245,53 @@ const LP_REARM_X: u16 = 0x1A2;
 /// sprite X/MSB (ss-pri*, spritebug-104/105/106).
 const SP_MODE_PIXEL: u32 = 6;
 
+/// [`Vic::gmode`]: a mode switch still in progress at the start of this window.
+const GMODE_CARRY: u8 = 0x80;
+/// [`Vic::gmode`] with [`GMODE_CARRY`]: MCM was cleared after a multicolor character.
+const GMODE_WAS_MC: u8 = 0x40;
+
+/// Pixels (of the write window; 8 and up reach into the next one) from which a mode bit
+/// write acts, per chip family. Rising and falling bits differ, and the analog delays
+/// differ between NMOS and HMOS chips (videomode readme: also per chip and temperature).
+struct ModeTiming {
+    /// ECM set / cleared.
+    ecm: (usize, usize),
+    /// BMM set / cleared / cleared while ECM stays set (colors and pixel data).
+    bmm: (usize, usize, usize),
+    /// BMM cleared: end of the invalid modes' black.
+    bmm_black_off: usize,
+    /// MCM set / cleared: start and end of the invalid modes' black.
+    mcm_black: (usize, usize),
+    /// MCM cleared out of an invalid mode: last pixel that can repeat the one before.
+    hold_invalid: usize,
+    /// The last black pixel of an ECM/BMM switch out of an invalid mode (pixel 8)
+    /// already shows the new mode when the shifter loads there and the pixel is
+    /// foreground.
+    fg_early: bool,
+}
+
+/// NMOS 6569/6567: real breadbin references of videomode, modesplit and fetchsplit.
+const MODE_NMOS: ModeTiming = ModeTiming {
+    ecm: (4, 6),
+    bmm: (4, 6, 5),
+    bmm_black_off: 5,
+    mcm_black: (4, 5),
+    hold_invalid: 7,
+    fg_early: false,
+};
+
+/// HMOS 8565/8562: modesplit `-8565` (matched against a C64C) – ECM/BMM act 2-4 pixels
+/// later than on the 6569, MCM the same; `fg_early` and the MCM-fall rules come from the
+/// videomode `-8565` C64C references (verify).
+const MODE_HMOS: ModeTiming = ModeTiming {
+    ecm: (8, 9),
+    bmm: (8, 8, 9),
+    bmm_black_off: 9,
+    mcm_black: (4, 4),
+    hold_invalid: 6,
+    fg_early: true,
+};
+
 /// Byte i = bit i of the index.
 const SPREAD: [u64; 256] = {
     let mut t = [0u64; 256];
@@ -658,7 +705,9 @@ pub struct Vic {
     mc_phase: bool,
     mc_pair: u8,
     /// Mode bits (ECM BMM MCM) the sequencer ended the last window with: a mode
-    /// write acts a few pixels into its window ([`Self::draw_gfx_split`]).
+    /// write acts a few pixels into its window ([`Self::draw_gfx_split`]). On the HMOS
+    /// chips a switch can reach into the next window: then [`GMODE_CARRY`] is set and
+    /// the byte holds the old mode (bits 0-2), the new one (3-5) and [`GMODE_WAS_MC`].
     gmode: u8,
     /// $D011 as seen in the previous cycle's φ1.
     g_ctrl: u8,
@@ -1156,11 +1205,19 @@ impl Vic {
     }
 
     fn g_access(&mut self, mem: &VicMem, display: bool) -> u8 {
-        let ctrl1 = self.ctrl1();
+        // $D011 for the address and its value one cycle earlier. The 8565 sees a mode
+        // write one cycle later than the 6569 and switches the address cleanly, without
+        // the intermediate addresses of a falling ECM/BMM (modesplit/videomode `-8565`,
+        // C64C references).
+        let (ctrl1, prev) = if self.model.is_hmos() {
+            (self.g_ctrl, self.g_ctrl)
+        } else {
+            (self.ctrl1(), self.g_ctrl)
+        };
         let ecm = ctrl1 & 0x40 != 0;
         let bmm = ctrl1 & 0x20 != 0;
         // BMM cleared by the previous cycle's write.
-        let bmm_fell = self.g_ctrl & !ctrl1 & 0x20 != 0;
+        let bmm_fell = prev & !ctrl1 & 0x20 != 0;
         let (data, c) = if display {
             let c = self.vmatrix[self.vmli as usize];
             let bm_addr =
@@ -1181,10 +1238,10 @@ impl Vic {
                     (ch_addr & 0x3307) | (bm_addr & 0x0CF8)
                 };
             }
-            let ecm_fell = self.g_ctrl & !ctrl1 & 0x40 != 0;
+            let ecm_fell = prev & !ctrl1 & 0x40 != 0;
             if ecm {
                 addr &= 0x39FF;
-            } else if ecm_fell && self.g_ctrl & 0x20 == 0 {
+            } else if ecm_fell && prev & 0x20 == 0 {
                 // ECM cleared by the previous cycle's write while the address was a
                 // character address: the character pointer stays masked one more
                 // g-access (modesplit, real-6569 breadbin reference; the "unsafe"
@@ -1594,9 +1651,8 @@ impl Vic {
         let mut out = 0u64;
         let fg: u8;
         if mode != self.gmode {
-            let old = self.gmode;
-            self.gmode = mode;
-            let (out, fg) = self.draw_gfx_split(old, mode, load_at, &bg);
+            let g = self.gmode;
+            let (out, fg, old) = self.draw_gfx_split(g, mode, load_at, &bg);
             return self.blank(left_at, c_before, old, &bg, out, fg);
         }
         let (pal0, mc0) = Self::colors(mode, self.shift_c, &bg);
@@ -1662,59 +1718,88 @@ impl Vic {
     }
 
     /// Window in which the mode bits changed, pixel by pixel (videomode, modesplit, real
-    /// 6569 references). Rising bits act faster than falling ones: ECM/BMM set act from
-    /// pixel 4, cleared from pixel 6 (BMM cleared with ECM staying set: pixel 5). MCM
-    /// switches the sequencer at pixel 4: when set, pixels 4-6 show the high bit alone
-    /// as a pair and pixel 6 starts the pair phase; when cleared, the second pixel of
-    /// each pair up to pixel 6 repeats the bit before it (out of an invalid mode pixel 7
-    /// too). For the black output of the invalid modes MCM counts from pixel 4 when set
-    /// and from pixel 5 when cleared, BMM from pixel 5 when cleared.
+    /// 6569 references; [`ModeTiming`] per chip family). Rising bits act faster than
+    /// falling ones: on the 6569 ECM/BMM set act from pixel 4, cleared from pixel 6 (BMM
+    /// cleared with ECM staying set: pixel 5). MCM switches the sequencer at pixel 4: when
+    /// set, pixels 4-6 show the high bit alone as a pair and pixel 6 starts the pair
+    /// phase; when cleared, the second pixel of each pair up to pixel 6 repeats the bit
+    /// before it (out of an invalid mode up to `hold_invalid`). For the black output of
+    /// the invalid modes MCM counts from pixel 4 when set and from pixel 5 when cleared,
+    /// BMM from pixel 5 when cleared. On the HMOS chips ECM/BMM reach into the next
+    /// window: `gmode` carries the switch ([`GMODE_CARRY`]) and the next window comes
+    /// here again with pixel numbers 8-15. Returns the output, its foreground bits and
+    /// the mode before the switch.
     #[cold]
-    fn draw_gfx_split(&mut self, old: u8, new: u8, load_at: usize, bg: &[u8; 4]) -> (u64, u8) {
+    fn draw_gfx_split(&mut self, g: u8, new: u8, load_at: usize, bg: &[u8; 4]) -> (u64, u8, u8) {
+        let (old, base, mut was_mc) = if g & GMODE_CARRY == 0 {
+            (g, 0, false)
+        } else if (g >> 3) & 7 == new {
+            (g & 7, 8, g & GMODE_WAS_MC != 0)
+        } else {
+            // A new write while the last switch was still in progress: it starts from
+            // the mode the last one switched to.
+            ((g >> 3) & 7, 0, false)
+        };
+        let hmos = self.model.is_hmos();
+        let t = if hmos { &MODE_HMOS } else { &MODE_NMOS };
         let set = new & !old;
         let clr = old & !new;
+        // Value of mode bit `bit` at pixel `j` of the write window.
+        let at = |j: usize, bit: u8, on: usize, off: usize| {
+            let p = if set & bit != 0 {
+                on
+            } else if clr & bit != 0 {
+                off
+            } else {
+                0
+            };
+            if j < p { old & bit } else { new & bit }
+        };
+        let bmm_off = if old & new & 0b100 != 0 {
+            t.bmm.2
+        } else {
+            t.bmm.1
+        };
         let mut out = 0u64;
         let mut fg = 0u8;
         let mut hold = 0u8;
-        let mut was_mc = false;
         for i in 0..8 {
+            let j = base + i;
             if i == load_at {
                 self.load_shifter();
             }
-            let at = |bit: u8, on: usize, off: usize| {
-                let p = if set & bit != 0 {
-                    on
-                } else if clr & bit != 0 {
-                    off
-                } else {
-                    0
-                };
-                if i < p { old & bit } else { new & bit }
+            let em = at(j, 0b100, t.ecm.0, t.ecm.1) | at(j, 0b010, t.bmm.0, bmm_off);
+            let mcm = at(j, 0b001, 4, 4);
+            let black_at = |j: usize| {
+                at(j, 0b100, t.ecm.0, t.ecm.1) != 0
+                    && (at(j, 0b010, t.bmm.0, t.bmm_black_off) != 0
+                        || at(j, 0b001, t.mcm_black.0, t.mcm_black.1) != 0)
             };
-            // BMM cleared while ECM stays set (invalid bitmap → ECM text): from pixel 5
-            // (modesplit), otherwise from pixel 6.
-            let bmm_off = if old & new & 0b100 != 0 { 5 } else { 6 };
-            let em = at(0b100, 4, 6) | at(0b010, 4, bmm_off);
-            let mcm = at(0b001, 4, 4);
-            let black = em & 0b100 != 0 && (at(0b010, 4, 5) != 0 || at(0b001, 4, 5) != 0);
+            let black = black_at(j);
+            // Last black pixel of a switch reaching into the next window (HMOS), when
+            // the shifter loads there.
+            let black_end = t.fg_early && j == 8 && load_at == 0 && black && !black_at(9);
             let (pal, mc) = Self::colors(em | mcm, self.shift_c, bg);
-            if i == 4 {
+            if j == 4 {
                 was_mc = clr & 1 != 0 && Self::multicolor(old, self.shift_c);
             }
             let b = if mc {
-                if set & 1 != 0 && (4..=6).contains(&i) {
+                if set & 1 != 0 && (4..=6).contains(&j) {
                     // MCM just set: pixels 4-6 show the high bit alone as a pair (low
                     // bit still 0), pixel 6 starts the pair phase, so 7 holds it
                     // (modesplit, real-6569 breadbin reference).
                     self.mc_pair = (self.shifter >> 7) << 1;
-                    if i == 6 {
+                    if j == 6 {
                         self.mc_phase = false;
                     }
                 } else if !self.mc_phase {
                     self.mc_pair = self.shifter >> 6;
                 }
                 self.mc_pair
-            } else if was_mc && self.mc_phase && (i <= 6 || (i == 7 && old & 0b100 != 0)) {
+            } else if was_mc
+                && self.mc_phase
+                && (j <= 6 || (j <= t.hold_invalid && old & 0b100 != 0))
+            {
                 // Pixel pairs after a multicolor character: the second pixel of each
                 // pair up to pixel 6 repeats the bit before it (videomode-v/-y/1/-z;
                 // odd XSCROLL: pixels 4 and 6, modesplit).
@@ -1725,11 +1810,25 @@ impl Vic {
             hold = self.shifter >> 7;
             self.shifter <<= 1;
             self.mc_phase = !self.mc_phase;
-            let px = if black { 0 } else { pal[b as usize] };
+            let f = b >> (mc as u8);
+            let px = if !black {
+                pal[b as usize]
+            } else if black_end && f != 0 {
+                Self::colors(new, self.shift_c, bg).0[b as usize]
+            } else {
+                0
+            };
             out |= (px as u64) << (8 * i);
-            fg |= (b >> (mc as u8)) << i;
+            fg |= f << i;
         }
-        (out, fg)
+        self.gmode = if hmos && base == 0 {
+            // The switch reaches into the next window, which must not be deferred.
+            self.dirty = true;
+            GMODE_CARRY | if was_mc { GMODE_WAS_MC } else { 0 } | new << 3 | old
+        } else {
+            new
+        };
+        (out, fg, old)
     }
 
     /// Sequencer state after a window without output (whole window in the border).
@@ -2999,6 +3098,13 @@ mod tests {
     /// under random register writes at random cycles and random memory.
     #[test]
     fn deferred_windows_match_direct_drawing() {
+        // The 8565's mode switches reach into the next window (`GMODE_CARRY`).
+        for model in [VicModel::Mos6569, VicModel::Mos8565] {
+            deferred_windows_match_direct_drawing_on(model);
+        }
+    }
+
+    fn deferred_windows_match_direct_drawing_on(model: VicModel) {
         let mut m = Mem::new();
         let mut seed = 0x2545_F491_4F6C_DD1Du64;
         let mut rnd = move || {
@@ -3020,6 +3126,7 @@ mod tests {
         let mut b = Vic::new();
         b.no_defer = true;
         for v in [&mut a, &mut b] {
+            v.model = model;
             v.write(0x11, 0x1B);
             v.write(0x16, 0x08);
             v.write(0x18, 0x14);
@@ -3053,7 +3160,7 @@ mod tests {
                     a.flush();
                     assert!(
                         a.fb[..] == b.fb[..],
-                        "frame {frame} line {} cycle {}",
+                        "{model:?} frame {frame} line {} cycle {}",
                         a.line,
                         a.cycle
                     );
@@ -3274,6 +3381,48 @@ mod tests {
         assert!(row[..228].iter().all(|&p| p == 2));
         assert_eq!((row[228], row[308]), (0x0F, 0x0F));
         assert!(row[229..308].iter().chain(&row[309..]).all(|&p| p == 7));
+    }
+
+    #[test]
+    fn ecm_switch_acts_later_on_the_8565() {
+        // Multicolor text; ECM set in cycle 30 makes it an invalid mode (black): from
+        // pixel 4 of the write window on the 6569, from the next window on the 8565;
+        // clearing it again in cycle 40 ends the black at pixel 6 / pixel 9, where the
+        // 8565 shows a foreground pixel one pixel early when the shifter loads there
+        // (modesplit, videomode `-8565` references).
+        let cases = [
+            // (model, char byte, its color, ECM on, ECM off)
+            (VicModel::Mos6569, 0xFF, 7, 4, 6),
+            (VicModel::Mos6569, 0x55, 2, 4, 6),
+            (VicModel::Mos8565, 0xFF, 7, 8, 8),
+            (VicModel::Mos8565, 0x55, 2, 8, 9),
+        ];
+        for (model, byte, color, on, off) in cases {
+            let mut m = Mem::new();
+            m.ram.fill(byte);
+            m.chargen.fill(byte);
+            m.color.fill(0x0F);
+            let mut v = Vic::new();
+            v.model = model;
+            v.write(0x11, 0x1B);
+            v.write(0x16, 0x18);
+            v.write(0x18, 0x14);
+            v.write(0x21, 6);
+            v.write(0x22, 2);
+            run(&mut v, &m, 63 * 312 * 2);
+            to(&mut v, &m, 100, 30);
+            cycle_with_write(&mut v, &m, 0x11, 0x5B);
+            to(&mut v, &m, 100, 40);
+            cycle_with_write(&mut v, &m, 0x11, 0x1B);
+            to(&mut v, &m, 0, 2);
+            let row = &v.last_frame[100 * FB_WIDTH..101 * FB_WIDTH];
+            // Windows of cycles 30 and 40 start at columns 228 and 308.
+            let (a, b) = (228 + on, 308 + off);
+            let case = format!("{model:?} {byte:02x}");
+            assert!(row[200..a].iter().all(|&p| p == color), "{case}");
+            assert!(row[a..b].iter().all(|&p| p == 0), "{case}");
+            assert!(row[b..340].iter().all(|&p| p == color), "{case}");
+        }
     }
 
     #[test]
