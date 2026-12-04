@@ -123,6 +123,7 @@ fn vic_models_round_trip() {
         (VicModel::Mos8565, 0x8565),
         (VicModel::Mos6567R56A, 0x0656_756A),
         (VicModel::Mos8562, 0x8562),
+        (VicModel::Mos8565Early, 0x8565_EA21),
     ] {
         let mut m = C64::new(roms.clone());
         m.set_vic_model(model);

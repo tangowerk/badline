@@ -407,6 +407,9 @@ pub enum VicModel {
     Mos6567R56A,
     /// 8562 (HMOS-II): NTSC C64C – 6567R8 timing with the 8565's grey dot and light pen.
     Mos8562,
+    /// Early 8565 (VICE `8565early` references): no grey dot – the first pixel of a
+    /// color write window already shows the new color (6569: the old one).
+    Mos8565Early,
 }
 
 impl VicModel {
@@ -417,21 +420,29 @@ impl VicModel {
             VicModel::Mos6567R8 => "6567R8",
             VicModel::Mos6567R56A => "6567R56A",
             VicModel::Mos8562 => "8562",
+            VicModel::Mos8565Early => "8565early",
         }
     }
 
     /// Line geometry of this revision.
     pub fn timing(self) -> &'static Timing {
         match self {
-            VicModel::Mos6569 | VicModel::Mos8565 => &PAL,
+            VicModel::Mos6569 | VicModel::Mos8565 | VicModel::Mos8565Early => &PAL,
             VicModel::Mos6567R8 | VicModel::Mos8562 => &NTSC,
             VicModel::Mos6567R56A => &NTSC_OLD,
         }
     }
 
-    /// HMOS-II chip (8565, 8562): grey dot on color writes, light pen one X/2 unit
-    /// earlier.
+    /// HMOS-II chip (8565, 8562, early 8565): light pen one X/2 unit earlier.
     pub fn is_hmos(self) -> bool {
+        matches!(
+            self,
+            VicModel::Mos8565 | VicModel::Mos8562 | VicModel::Mos8565Early
+        )
+    }
+
+    /// Light grey on the first pixel of every color register write (8565, 8562).
+    pub fn grey_dot(self) -> bool {
         matches!(self, VicModel::Mos8565 | VicModel::Mos8562)
     }
 
@@ -451,17 +462,19 @@ impl VicModel {
                 Some(VicModel::Mos6567R56A)
             }
             "8562" | "ntscnew" | "c64c-ntsc" => Some(VicModel::Mos8562),
+            "8565early" | "c64c-early" => Some(VicModel::Mos8565Early),
             _ => None,
         }
     }
 
-    /// All revisions in preset order (PAL first).
-    pub const ALL: [VicModel; 5] = [
+    /// All revisions in declaration order (= savestate tag; later additions last).
+    pub const ALL: [VicModel; 6] = [
         VicModel::Mos6569,
         VicModel::Mos8565,
         VicModel::Mos6567R8,
         VicModel::Mos6567R56A,
         VicModel::Mos8562,
+        VicModel::Mos8565Early,
     ];
 
     /// Machine preset built around this chip (#141: a preset sets the VIC, the system
@@ -473,6 +486,7 @@ impl VicModel {
             VicModel::Mos6567R8 => "ntsc",
             VicModel::Mos6567R56A => "ntsc-old",
             VicModel::Mos8562 => "c64c-ntsc",
+            VicModel::Mos8565Early => "c64c-early",
         }
     }
 
@@ -484,7 +498,55 @@ impl VicModel {
             VicModel::Mos6567R8 => "C64 NTSC (6567R8)",
             VicModel::Mos6567R56A => "C64 NTSC old (6567R56A)",
             VicModel::Mos8562 => "C64C NTSC (8562)",
+            VicModel::Mos8565Early => "C64C PAL early (8565, no grey dot)",
         }
+    }
+}
+
+/// Loop state of one sprite's window in [`Vic::draw_sprites`].
+#[derive(Clone, Copy)]
+struct SpRun {
+    b: u8,
+    xff: bool,
+    shifting: bool,
+    armed: bool,
+    vals: u64,
+}
+
+/// Sprite multicolor pair state where it differs from the canonical one (pair phase
+/// aligned to the sprite start, latch = aligned pair of the current bit). Only a
+/// mid-sprite MxMC switch leaves it: spritesplit `ss-hires-mc*`/`ss-mc-hires*`
+/// references of the 6569 and the 8565 (SPEC "Sprite multicolor split"). Sprites in
+/// `odd` take the per-pixel path in [`Vic::draw_sprites`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpPairs {
+    /// Sprites whose pair state is not canonical.
+    odd: u8,
+    /// Pair flip-flop (bit n set: sprite n shows the second half of a pair).
+    ff: u8,
+    /// MC→hires switch waiting for the next shift clock (still shown as multicolor).
+    hpend: u8,
+    /// Latched pair per sprite.
+    latch: [u8; 8],
+}
+
+impl crate::state::Field for SpPairs {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        // Formats before 5 have no pair state: canonical.
+        if s.loading() && s.format() < 5 {
+            *self = SpPairs::default();
+            return;
+        }
+        let SpPairs {
+            odd,
+            ff,
+            hpend,
+            latch,
+        } = self;
+        odd.field(s);
+        ff.field(s);
+        hpend.field(s);
+        latch.field(s);
     }
 }
 
@@ -575,6 +637,8 @@ pub struct Vic {
     sp_shift: [u32; 8],
     sp_pos: [u8; 8],
     sp_xff: u8,
+    /// Multicolor pair state after a mid-sprite MxMC switch (see [`SpPairs`]).
+    sp_pairs: SpPairs,
     /// Collision registers $D01E (sprite-sprite) and $D01F (sprite-background).
     pub coll_ss: u8,
     pub coll_sb: u8,
@@ -711,6 +775,7 @@ impl Vic {
             sp_shift: [0; 8],
             sp_pos: [0; 8],
             sp_xff: 0,
+            sp_pairs: SpPairs::default(),
             coll_ss: 0,
             coll_sb: 0,
             coll_clr: [(NO_STAMP, NO_STAMP); 2],
@@ -877,7 +942,7 @@ impl Vic {
             0x20..=0x2E => {
                 self.regs[r] = value;
                 self.col_b[r - 0x20] = value & 0x0F;
-                if self.model.is_hmos() {
+                if self.model.grey_dot() {
                     // Every write shows the grey dot, also one that keeps the value.
                     self.col_written.0 |= 1 << (r - 0x20);
                     self.col_split = true;
@@ -1765,7 +1830,7 @@ impl Vic {
         for (i, p) in px.iter_mut().enumerate() {
             if *p >= 16 {
                 let k = (*p - 16) as usize;
-                *p = if i >= 1 {
+                *p = if i >= 1 || self.model == VicModel::Mos8565Early {
                     self.col_b[k]
                 } else if self.col_written.0 & (1 << k) != 0 {
                     // The 8565's grey dot: the first pixel of a written color register
@@ -1906,7 +1971,8 @@ impl Vic {
             let mut b = self.sp_pos[n];
             let mut armed = self.sp_armed & bit != 0;
             let mut vals = 0u64;
-            let quiet = !pend && (load_s | load_p) & bit == 0 && start == 8 && shifting;
+            let quiet =
+                !pend && (load_s | load_p | self.sp_pairs.odd) & bit == 0 && start == 8 && shifting;
             // Pixel k shows bit b + k, or b + (k + xff) / 2 with MxXE.
             let shifts = if xexp { 4 } else { 8 };
             if quiet && (b + shifts < 24 || (b + shifts == 24 && !(xexp && xff))) {
@@ -1933,6 +1999,16 @@ impl Vic {
                 shifting = b < 24;
                 // Eight toggles with MxXE; without it the flip-flop stays clear.
                 xff &= xexp;
+            } else if self.sp_pairs.odd & bit != 0 || (pend && (mcm_new ^ self.sp_mcm) & bit != 0) {
+                let mut r = SpRun {
+                    b,
+                    xff,
+                    shifting,
+                    armed,
+                    vals: 0,
+                };
+                self.sprite_pairs(n, start, load_s, load_p, pend, mcm, xexp, &mut r);
+                (b, xff, shifting, armed, vals) = (r.b, r.xff, r.shifting, r.armed, r.vals);
             } else {
                 for i in 0..8usize {
                     if i == SP_MODE_PIXEL as usize && pend {
@@ -2019,6 +2095,155 @@ impl Vic {
             self.collide(fold(ss), fold(sb));
         }
         out
+    }
+
+    /// Per-pixel sprite sequencer with the multicolor pair state ([`SpPairs`]): only for
+    /// a sprite whose MxMC bit changes in this window or whose pair state is not
+    /// canonical (the plain loop in [`Self::draw_sprites`] covers everything else).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn sprite_pairs(
+        &mut self,
+        n: usize,
+        start: usize,
+        load_s: u8,
+        load_p: u8,
+        pend: bool,
+        mut mcm: bool,
+        mut xexp: bool,
+        r: &mut SpRun,
+    ) {
+        let bit = 1u8 << n;
+        let (mcm_new, xexp_new) = (self.regs[0x1C], self.regs[0x1D]);
+        let SpRun {
+            mut b,
+            mut xff,
+            mut shifting,
+            mut armed,
+            mut vals,
+        } = *r;
+        // Bit i of the shift register (zeros after the last one).
+        let sbit = |sh: u32, i: u8| -> u8 {
+            if i < 24 {
+                ((sh >> (23 - i as u32)) & 1) as u8
+            } else {
+                0
+            }
+        };
+        // Multicolor pair sequencer: the flip-flop `ff` toggles on every shift
+        // clock in multicolor mode, the latch loads a pair at each pair start.
+        let p = &self.sp_pairs;
+        let mut hp = p.hpend & bit != 0;
+        let (mut ff, mut latch) = if p.odd & bit != 0 {
+            (p.ff & bit != 0, p.latch[n])
+        } else if mcm {
+            let a = b & !1;
+            let sh = self.sp_shift[n];
+            (b & 1 != 0, sbit(sh, a) << 1 | sbit(sh, a + 1))
+        } else {
+            (false, 0)
+        };
+        let hmos = self.model.is_hmos();
+        for i in 0..8usize {
+            let mut up = false;
+            if i == SP_MODE_PIXEL as usize && pend {
+                let m = mcm_new & bit != 0;
+                if m && !(mcm || hp) {
+                    up = true;
+                } else if !m && mcm {
+                    hp = true;
+                } else if m {
+                    hp = false;
+                }
+                mcm = m;
+                xexp = xexp_new & bit != 0;
+            }
+            let hold = (if i < 2 { load_s } else { load_p }) & bit != 0;
+            if i == 2 && load_s & bit != 0 {
+                shifting = false;
+            }
+            if i == start {
+                self.sp_shift[n] = self.sp_data[n];
+                b = 0;
+                xff = false;
+                shifting = true;
+                armed = false;
+                ff = false;
+                hp = false;
+            }
+            if !shifting {
+                hp = false;
+                ff = false;
+                continue;
+            }
+            let sh = self.sp_shift[n];
+            // Second pixel of an X-expanded bit.
+            let h1 = xexp && xff;
+            // MC → hires: the 8565 switches at a pair start, otherwise (and
+            // always on the 6569) only after the next shift clock.
+            if hp && hmos && !ff && !h1 {
+                hp = false;
+            }
+            let mc = mcm || hp;
+            if up {
+                // Hires → MC: a pair starts at the switch pixel. Its low bit is
+                // lost on the 6569, on the 8565 on an expanded bit's 2nd pixel.
+                ff = false;
+                let lo = if hmos && !h1 { sbit(sh, b + 1) } else { 0 };
+                latch = sbit(sh, b) << 1 | lo;
+            } else if mc && !ff && !h1 {
+                latch = sbit(sh, b) << 1 | sbit(sh, b + 1);
+            }
+            let v = if mc {
+                // A held multicolor pair loses its second bit (spritefetchbug
+                // test-136-2a, 6569: %01 -> %00, %11 -> %10).
+                if hold { latch & 2 } else { latch }
+            } else {
+                sbit(sh, b) << 1
+            };
+            // With MxXE the expansion flip-flop lets every second pixel shift.
+            xff = xexp && !xff;
+            // No shift while the shift register is being loaded.
+            if !xff && !hold {
+                if mc {
+                    ff = !ff;
+                }
+                if hp {
+                    hp = false;
+                    ff = false;
+                }
+                b += 1;
+                // A multicolor pair started on an odd bit still shows its
+                // second half.
+                if b >= 24 && !(mc && ff) {
+                    shifting = false;
+                }
+            }
+            vals |= (v as u64) << (8 * i);
+        }
+        // Canonical again (pair phase aligned, latch = aligned pair)?
+        let canon = !shifting
+            || (!hp
+                && if mcm {
+                    let a = b & !1;
+                    ff == (b & 1 != 0)
+                        && latch == sbit(self.sp_shift[n], a) << 1 | sbit(self.sp_shift[n], a + 1)
+                } else {
+                    !ff
+                });
+        let p = &mut self.sp_pairs;
+        p.odd = (p.odd & !bit) | ((!canon) as u8) << n;
+        p.ff = (p.ff & !bit) | (ff as u8) << n;
+        p.hpend = (p.hpend & !bit) | (hp as u8) << n;
+        p.latch[n] = latch;
+        *r = SpRun {
+            b,
+            xff,
+            shifting,
+            armed,
+            vals,
+        };
     }
 
     /// Latch collisions (seen by the next cycle's CPU access); IRQs only for the first
@@ -2163,6 +2388,7 @@ impl crate::state::Field for Vic {
             sp_shift,
             sp_pos,
             sp_xff,
+            sp_pairs,
             coll_ss,
             coll_sb,
             coll_clr,
@@ -2253,6 +2479,7 @@ impl crate::state::Field for Vic {
         sp_shift.field(s);
         sp_pos.field(s);
         sp_xff.field(s);
+        sp_pairs.field(s);
         coll_ss.field(s);
         coll_sb.field(s);
         coll_clr.field(s);
@@ -3047,6 +3274,24 @@ mod tests {
         assert!(row[..228].iter().all(|&p| p == 2));
         assert_eq!((row[228], row[308]), (0x0F, 0x0F));
         assert!(row[229..308].iter().chain(&row[309..]).all(|&p| p == 7));
+    }
+
+    #[test]
+    fn early_8565_shows_the_new_color_from_pixel_0() {
+        for (model, first) in [(VicModel::Mos6569, 2), (VicModel::Mos8565Early, 7)] {
+            let m = Mem::new();
+            let mut v = Vic::new();
+            v.model = model;
+            v.write(0x20, 2);
+            to(&mut v, &m, 20, 30);
+            cycle_with_write(&mut v, &m, 0x20, 7);
+            to(&mut v, &m, 0, 2);
+            let row = &v.last_frame[20 * FB_WIDTH..21 * FB_WIDTH];
+            // Cycle 30's window starts at column 228: no grey dot on either chip.
+            assert!(row[..228].iter().all(|&p| p == 2));
+            assert_eq!(row[228], first, "{model:?}");
+            assert!(row[229..].iter().all(|&p| p == 7));
+        }
     }
 
     #[test]

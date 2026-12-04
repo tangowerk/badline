@@ -43,8 +43,8 @@ struct GuiArgs {
     /// default from the config (visible).
     #[arg(long)]
     crop: Option<String>,
-    /// Machine preset for this session: c64 (PAL), c64c, ntsc, ntsc-old or
-    /// c64c-ntsc; default from the config (Machine page).
+    /// Machine preset for this session: c64 (PAL), c64c, c64c-early, ntsc, ntsc-old
+    /// or c64c-ntsc; default from the config (Machine page).
     #[arg(long = "machine", visible_alias = "vic")]
     machine: Option<String>,
     /// Switch Anti-Micro-Stuttering off: show each frame as is instead of blending
@@ -112,9 +112,10 @@ enum Cmd {
         /// SID chip: 6581 (default) or 8580.
         #[arg(long, default_value = "6581", value_parser = parse_sid)]
         sid: SidModel,
-        /// Machine preset: c64 (PAL 6569, default), c64c (PAL 8565), ntsc (6567R8),
-        /// ntsc-old (6567R56A) or c64c-ntsc (8562) – sets VIC-II, clock and mains
-        /// frequency. `--vic` takes the same names or a chip number.
+        /// Machine preset: c64 (PAL 6569, default), c64c (PAL 8565), c64c-early (8565
+        /// without grey dot), ntsc (6567R8), ntsc-old (6567R56A) or c64c-ntsc (8562) –
+        /// sets VIC-II, clock and mains frequency. `--vic` takes the same names or a
+        /// chip number.
         #[arg(long = "machine", visible_alias = "vic", default_value = "c64", value_parser = parse_vic)]
         vic: VicModel,
         /// Board audio output stage: auto (6581 → 250407, 8580 → 250469), 250407,
@@ -311,6 +312,10 @@ enum Cmd {
         /// DOS ROM of the true drive in drive tests: ii (1541-II, default) or original.
         #[arg(long, default_value = "ii")]
         dos: String,
+        /// Run PAL entries that don't ask for the 6569 on this VIC-II (e.g. 8565,
+        /// 8565early) and judge them against its references.
+        #[arg(long)]
+        vic: Option<String>,
         /// Print the screen of failing tests.
         #[arg(short, long)]
         verbose: bool,
@@ -582,6 +587,7 @@ fn main() -> ExitCode {
             unsupported,
             dump_ram,
             dos,
+            vic,
             verbose,
             jobs,
             roms,
@@ -594,6 +600,7 @@ fn main() -> ExitCode {
             unsupported,
             dump_ram,
             dos,
+            vic,
             verbose,
             jobs,
             roms,
@@ -1219,6 +1226,7 @@ struct TestprogsArgs {
     unsupported: bool,
     dump_ram: bool,
     dos: String,
+    vic: Option<String>,
     verbose: bool,
     jobs: Option<usize>,
     roms: Option<PathBuf>,
@@ -1231,7 +1239,15 @@ fn testprogs_cmd(a: &TestprogsArgs) -> Result<(), String> {
     if a.update_baseline && !a.filter.is_empty() {
         return Err("--update-baseline needs the full suite (no filter)".into());
     }
-    let entries = tp::load_list(&a.root)?;
+    let mut entries = tp::load_list(&a.root)?;
+    if let Some(name) = &a.vic {
+        if a.update_baseline {
+            return Err("--update-baseline only with the testlist's own chips (no --vic)".into());
+        }
+        let model = badline_core::c64::vic::VicModel::by_name(name)
+            .ok_or_else(|| format!("unknown VIC-II: {name}"))?;
+        tp::set_vic_override(&mut entries, &a.root, model);
+    }
     let selected: Vec<_> = entries
         .iter()
         .filter(|e| a.filter.is_empty() || a.filter.iter().any(|f| e.id.contains(f.as_str())))
@@ -1444,7 +1460,7 @@ fn parse_board(s: &str) -> Result<Board, String> {
 fn parse_vic(s: &str) -> Result<VicModel, String> {
     VicModel::by_name(s).ok_or_else(|| {
         format!(
-            "unknown machine {s} (presets c64, c64c, ntsc, ntsc-old, c64c-ntsc or VIC-II chips 6569, 8565, 6567R8, 6567R56A, 8562)"
+            "unknown machine {s} (presets c64, c64c, c64c-early, ntsc, ntsc-old, c64c-ntsc or VIC-II chips 6569, 8565, 8565early, 6567R8, 6567R56A, 8562)"
         )
     })
 }

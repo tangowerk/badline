@@ -125,6 +125,9 @@ pub struct Entry {
     /// For such an entry: an x64sc screenshot (`cargo xtask vice-suite --make-refs`)
     /// stands in as the reference (`<prg>.png.x64sc`, local).
     pub x64sc_reference: bool,
+    /// Chip for PAL entries that don't ask for the 6569 (`vicii-old`): set by
+    /// [`set_vic_override`] (`testprogs --vic`, like the testbench's video subtype).
+    pub vic_override: Option<VicModel>,
 }
 
 impl Entry {
@@ -230,6 +233,9 @@ impl Entry {
     /// `vicii-new`: the 8562), `vicii-ntscold` with the 6567R56A, everything else with
     /// the 6569.
     pub fn vic_model(&self) -> VicModel {
+        if let Some(m) = self.vic_override {
+            return m;
+        }
         if self.has("vicii-ntscold") {
             VicModel::Mos6567R56A
         } else if self.has("vicii-ntsc") && self.has("vicii-new") {
@@ -256,21 +262,48 @@ impl Entry {
         root.join(&self.dir).join(&self.prg)
     }
 
-    /// Reference screenshot: named after the program, or after the cartridge image
-    /// for entries that boot from it.
-    pub fn reference_path(&self, root: &Path) -> PathBuf {
-        let name = match self.cart_image() {
-            Some(crt) if self.prg.is_empty() => crt,
-            _ => &self.prg,
-        };
+    /// Generic reference screenshot: named after the program, or after the cartridge
+    /// image for entries that boot from it.
+    pub fn generic_reference_path(&self, root: &Path) -> PathBuf {
         root.join(&self.dir)
             .join("references")
-            .join(format!("{name}.png"))
+            .join(format!("{}.png", self.shot_name()))
+    }
+
+    fn shot_name(&self) -> &str {
+        match self.cart_image() {
+            Some(crt) if self.prg.is_empty() => crt,
+            _ => &self.prg,
+        }
+    }
+
+    /// Reference screenshot for the chip this entry runs on: `<name>-<chip>.png` if
+    /// upstream has one (as the VICE testbench picks it), else the generic one.
+    pub fn reference_path(&self, root: &Path) -> PathBuf {
+        let refs = root.join(&self.dir).join("references");
+        let name = self.shot_name();
+        reference_suffixes(self.vic_model())
+            .iter()
+            .map(|sfx| refs.join(format!("{name}-{sfx}.png")))
+            .find(|p| p.exists())
+            .unwrap_or_else(|| self.generic_reference_path(root))
+    }
+
+    /// Set `no_reference`/`x64sc_reference` for the chip the entry runs on.
+    fn find_reference(&mut self, root: &Path) {
+        if self.kind != Kind::Screenshot {
+            return;
+        }
+        let generic = self.generic_reference_path(root);
+        let mut marker = generic.clone().into_os_string();
+        marker.push(".missing");
+        self.no_reference = Path::new(&marker).exists() && self.reference_path(root) == generic;
+        self.x64sc_reference = self.no_reference && self.x64sc_reference_path(root).exists();
     }
 
     /// Stand-in reference made by x64sc for entries without an upstream one.
     pub fn x64sc_reference_path(&self, root: &Path) -> PathBuf {
-        let mut p = self.reference_path(root).into_os_string();
+        let mut p = self.generic_reference_path(root).into_os_string();
         p.push(".x64sc");
         PathBuf::from(p)
     }
@@ -281,6 +314,30 @@ impl Entry {
             self.x64sc_reference_path(root)
         } else {
             self.reference_path(root)
+        }
+    }
+}
+
+/// Chip-specific reference suffixes in lookup order (VICE testbench
+/// `getscreenshotname`: exact subtype, early → plain 8565, NTSC → `-ntsc`/`-ntscold`).
+pub fn reference_suffixes(m: VicModel) -> &'static [&'static str] {
+    match m {
+        VicModel::Mos6569 => &["6569"],
+        VicModel::Mos8565 => &["8565"],
+        VicModel::Mos8565Early => &["8565early", "8565"],
+        VicModel::Mos8562 => &["8562", "ntsc"],
+        VicModel::Mos6567R8 => &["6567", "ntsc"],
+        VicModel::Mos6567R56A => &["ntscold"],
+    }
+}
+
+/// Run PAL entries that don't ask for the 6569 (`vicii-old`) on `model` instead
+/// (`testprogs --vic 8565early`): the testbench's video subtype on the command line.
+pub fn set_vic_override(list: &mut [Entry], root: &Path, model: VicModel) {
+    for e in list {
+        if !e.has("vicii-old") && !e.vic_model().is_ntsc() {
+            e.vic_override = Some(model);
+            e.find_reference(root);
         }
     }
 }
@@ -356,6 +413,7 @@ pub fn parse_list(text: &str) -> Vec<Entry> {
             id,
             no_reference: false,
             x64sc_reference: false,
+            vic_override: None,
         });
     }
     out
@@ -368,12 +426,7 @@ pub fn load_list(root: &Path) -> Result<Vec<Entry>, String> {
         .map_err(|e| format!("{}: {e} (run `cargo xtask fetch`)", path.display()))?;
     let mut list = parse_list(&text);
     for e in &mut list {
-        if e.kind == Kind::Screenshot {
-            let mut marker = e.reference_path(root).into_os_string();
-            marker.push(".missing");
-            e.no_reference = Path::new(&marker).exists();
-            e.x64sc_reference = e.no_reference && e.x64sc_reference_path(root).exists();
-        }
+        e.find_reference(root);
     }
     Ok(list)
 }

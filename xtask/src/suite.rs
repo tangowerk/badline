@@ -30,7 +30,10 @@ fn run_vice(root: &Path, e: &tp::Entry, shot: &Path, make_ref: bool) -> Result<b
         VicModel::Mos6567R8 => args.push("-ntsc".into()),
         VicModel::Mos6567R56A => args.push("-ntscold".into()),
         VicModel::Mos8562 => args.extend(["-ntsc".into(), "-VICIImodel".into(), "8562".into()]),
-        VicModel::Mos8565 => args.extend(["-VICIImodel".into(), "8565".into()]),
+        // x64sc has no early 8565 (no grey dot) – the closest is the 8565.
+        VicModel::Mos8565 | VicModel::Mos8565Early => {
+            args.extend(["-VICIImodel".into(), "8565".into()])
+        }
         VicModel::Mos6569 => {}
     }
     if e.dir.starts_with("SID/") {

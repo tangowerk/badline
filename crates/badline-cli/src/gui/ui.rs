@@ -1344,6 +1344,7 @@ impl Ui {
                 VicModel::Mos6567R8 => "USA/Japan, 1.0227 MHz, 60 Hz",
                 VicModel::Mos6567R56A => "early NTSC breadbin, 64 cycles per line",
                 VicModel::Mos8562 => "NTSC C64C – grey dots",
+                VicModel::Mos8565Early => "first C64C chips",
             };
             let text = format!("{} – {note}", m.preset_label());
             changed |= ui.radio_value(&mut vic, m, text).changed();

@@ -22,7 +22,8 @@ pub const MAGIC: [u8; 8] = *b"BLSTATE\x1a";
 /// 3: VIC-II model (`Vic::model`).
 /// 4: NTSC machines (VIC models 6567R8/R56A/8562; the clock is derived from the
 /// model after loading).
-pub const FORMAT_VERSION: u32 = 4;
+/// 5: sprite multicolor pair state after mid-sprite MxMC switches (`vic::SpPairs`).
+pub const FORMAT_VERSION: u32 = 5;
 /// Oldest format that still loads; fields added since read as their default
 /// (see [`Snap::format`]).
 pub const MIN_FORMAT_VERSION: u32 = 2;
