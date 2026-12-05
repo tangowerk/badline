@@ -291,6 +291,8 @@ pub enum Cmd {
     DiscardCart,
     /// Autostart entry `n` of a T64 archive.
     OpenT64(PathBuf, usize),
+    /// Autostart the badline terminal (#78) with this phone book.
+    Terminal(Vec<crate::modem_net::Entry>),
     /// Put a TAP image into the datasette (no reset).
     InsertTape(PathBuf),
     /// Insert an empty tape that will be saved as this file.
@@ -1234,7 +1236,12 @@ impl Emu {
         // Starting something new or resetting ends a pause.
         if matches!(
             cmd,
-            Cmd::Open(_) | Cmd::OpenT64(..) | Cmd::LoadState(_) | Cmd::Reset | Cmd::HardReset
+            Cmd::Open(_)
+                | Cmd::OpenT64(..)
+                | Cmd::Terminal(_)
+                | Cmd::LoadState(_)
+                | Cmd::Reset
+                | Cmd::HardReset
         ) && self.shared.paused.load(Ordering::Relaxed)
         {
             self.rebase();
@@ -1304,6 +1311,23 @@ impl Emu {
             Cmd::Open(path) => self
                 .open(&path)
                 .map_err(|e| format!("{}: {e}", path.display())),
+            Cmd::Terminal(book) => {
+                self.program = Some("badline terminal".into());
+                self.model_override = None;
+                self.shared.message.lock().unwrap().take();
+                self.autostart = Some(Autostart {
+                    file: Some(AutoFile::Prg(crate::terminal::prg(&book))),
+                    load_cmd: None,
+                    typing: Vec::new(),
+                    deadline: AUTOSTART_MAX_CYCLES,
+                    tape: TapeStage::None,
+                });
+                self.power_cycle();
+                self.c64.bus.input.release_all();
+                self.c64.bus.input.restore = false;
+                self.update_warp();
+                Ok(())
+            }
             Cmd::Insert(dev, path) => self
                 .insert(dev, &path)
                 .map_err(|e| format!("{}: {e}", path.display())),

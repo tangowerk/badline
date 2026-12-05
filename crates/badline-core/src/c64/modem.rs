@@ -740,11 +740,16 @@ impl Modem {
                 self.acia_irq(false);
             }
             2 => {
+                let dtr_was = self.a_cmd & 1 != 0;
                 self.a_cmd = value;
                 if value & 1 == 0 {
                     // DTR off: no interrupts, no receiver.
                     self.a_status &= !ST_IRQ;
                     self.nmi = false;
+                    // &D2 (the usual default): dropping DTR hangs up.
+                    if dtr_was && (self.carrier || self.line == Line::Dialing) {
+                        self.hang_up();
+                    }
                 }
             }
             _ => {
@@ -764,7 +769,12 @@ impl Modem {
             let irq = self.a_cmd & 0x0C == 0x04;
             self.acia_irq(irq);
         }
-        if !self.rx.is_empty() && now >= self.a_rx_at && self.a_cmd & 1 != 0 {
+        // RTS/CTS flow control (&K3): RTS off (command bits 2-3 = 00) holds the data.
+        if !self.rx.is_empty()
+            && now >= self.a_rx_at
+            && self.a_cmd & 1 != 0
+            && self.a_cmd & 0x0C != 0
+        {
             let b = self.rx.pop_front().unwrap();
             if self.a_status & ST_RDRF != 0 {
                 self.a_status |= ST_OVERRUN;
@@ -816,7 +826,7 @@ impl Modem {
             if self.a_tdr.is_some() {
                 n = n.min(self.a_tx_end);
             }
-            if !self.rx.is_empty() && self.a_cmd & 1 != 0 {
+            if !self.rx.is_empty() && self.a_cmd & 1 != 0 && self.a_cmd & 0x0C != 0 {
                 n = n.min(self.a_rx_at.max(now));
             }
         } else if self.rx_bits > 0 || !self.rx.is_empty() {

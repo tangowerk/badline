@@ -217,6 +217,8 @@ All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
   ACIA at $DE00/$DF00, up to 38400 baud). Hayes commands; `ATDT host:port` calls a
   telnet BBS (phone book on the Machine page: `ATDT 1` dials entry 1), with dial
   and handshake sounds. `badline c64 --modem userport …`, MCP tool `modem`.
+  Machine page → "Start terminal" runs badline's own PETSCII terminal (phone book
+  of popular PETSCII BBSes, RETURN dials, F1 hangs up) on the SwiftLink.
 - Savestates (`.bls`): the whole machine incl. ROMs, drives with their disks,
   cartridge flash and tape in one lz4-compressed file; saving never changes the run
   and a resumed state continues bit-identically.
