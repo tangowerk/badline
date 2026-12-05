@@ -332,6 +332,22 @@ impl Renderer {
         [c.x as f32, c.y as f32, c.w as f32, c.h as f32]
     }
 
+    /// Where the picture is drawn in the window, `(x, y, w, h)` in physical pixels.
+    pub fn picture_rect(&self) -> (f32, f32, f32, f32) {
+        let crop = self.crop_f32();
+        let (cw, ch) = (crop[2] as f64, crop[3] as f64);
+        fit_picture(
+            self.config.width,
+            self.config
+                .height
+                .saturating_sub(self.reserve_bottom)
+                .max(self.config.height / 3),
+            (cw, ch),
+            self.aspect_for(cw, ch),
+            self.integer,
+        )
+    }
+
     /// Pixel aspect for a crop of `w × h` pixels: the model's, or the one that makes
     /// the crop 4:3.
     pub fn aspect_for(&self, w: f64, h: f64) -> f64 {
@@ -400,17 +416,7 @@ impl Renderer {
             self.smart.update(newer.model, &newer.pixels);
         }
         let crop = self.crop_f32();
-        let (cw, ch) = (crop[2] as f64, crop[3] as f64);
-        let (x, y, vw, vh) = fit_picture(
-            self.config.width,
-            self.config
-                .height
-                .saturating_sub(self.reserve_bottom)
-                .max(self.config.height / 3),
-            (cw, ch),
-            self.aspect_for(cw, ch),
-            self.integer,
-        );
+        let (x, y, vw, vh) = self.picture_rect();
         let u = Uniforms {
             crop,
             view: [x, y, vw, vh],

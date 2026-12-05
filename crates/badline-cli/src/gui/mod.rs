@@ -2087,6 +2087,11 @@ impl App {
             fullscreen: r.window.fullscreen().is_some(),
             setup: self.setup.is_some(),
             telemetry: &self.telemetry_lines,
+            picture: {
+                let (x, y, w, h) = r.picture_rect();
+                let ppp = self.egui_ctx.pixels_per_point();
+                egui::Rect::from_min_size(egui::pos2(x, y) / ppp, egui::vec2(w, h) / ppp)
+            },
         };
         let raw = state.take_egui_input(&r.window);
         let mut actions = Vec::new();
