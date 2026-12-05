@@ -242,6 +242,10 @@ pub struct ModeGuard {
     pub monitor: String,
     /// Rate switched to (Hz).
     pub refresh: f64,
+    /// Rate before the switch (Hz), if known.
+    pub from: Option<f64>,
+    /// When the switch was made.
+    pub at: std::time::Instant,
     #[allow(dead_code)]
     inner: os::Restore,
 }
@@ -254,12 +258,24 @@ pub fn switch_mode(
     refresh: f64,
     sys: &super::system::SystemRef,
 ) -> Result<ModeGuard, String> {
+    let from = live_mode(Some(monitor))
+        .map(|(mhz, _)| mhz as f64 / 1000.0)
+        .or_else(|| monitor.refresh_rate_millihertz().map(|m| m as f64 / 1000.0));
     let inner = os::switch(monitor, refresh, sys)?;
     Ok(ModeGuard {
         monitor: monitor.name().unwrap_or_default(),
         refresh,
+        from,
+        at: std::time::Instant::now(),
         inner,
     })
+}
+
+impl ModeGuard {
+    /// The user set another mode since: keep it, drop the undo (M20).
+    pub fn forget(self) {
+        self.inner.forget();
+    }
 }
 
 /// Linux: through the desktop, journaled (`super::system`).
@@ -270,6 +286,15 @@ mod os {
 
     /// Undoes the journaled switch on drop.
     pub struct Restore(SystemRef, u64);
+
+    impl Restore {
+        /// Out of the journal: the drop then finds nothing to undo.
+        pub fn forget(self) {
+            if let Ok(mut s) = self.0.lock() {
+                let _ = s.forget(self.1);
+            }
+        }
+    }
 
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -590,6 +615,13 @@ mod win {
     /// Restores the registry mode of the device on drop.
     pub struct Restore(Vec<u16>);
 
+    impl Restore {
+        /// Keep the current mode (the user set it): no restore on drop.
+        pub fn forget(self) {
+            std::mem::forget(self);
+        }
+    }
+
     impl Drop for Restore {
         fn drop(&mut self) {
             // SAFETY: NULL mode = back to the registry settings.
@@ -827,6 +859,13 @@ mod mac {
 
     /// The mode before the switch; set again on drop.
     pub struct Restore(u32, CFRetained<CGDisplayMode>);
+
+    impl Restore {
+        /// Keep the current mode (the user set it): no restore on drop.
+        pub fn forget(self) {
+            std::mem::forget(self);
+        }
+    }
 
     impl Drop for Restore {
         fn drop(&mut self) {
