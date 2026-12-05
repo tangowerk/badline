@@ -156,6 +156,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         dirty: true,
         pads: pads::Pads::new(),
         pad_names: Vec::new(),
+        menu_repeat: ui::menu::PadRepeat::default(),
         joy: [0; 2],
         warp: false,
         presents: 0,
@@ -274,6 +275,8 @@ struct App {
     dirty: bool,
     pads: pads::Pads,
     pad_names: Vec<String>,
+    /// Held pad direction in the menu (auto-repeat).
+    menu_repeat: ui::menu::PadRepeat,
     joy: [u8; 2],
     warp: bool,
     presents: u32,
@@ -614,8 +617,11 @@ impl App {
     /// Joystick bits from the pads and the keyboard (numpad / Keyrah ports).
     fn send_joy(&mut self, force: bool) {
         let mut joy = self.keyboard.state().joy;
+        // While the menu is open the pads drive the menu, not the C64.
         for n in 0..self.pad_names.len().min(2) {
-            joy[pads::port_of_pad(n, self.cfg.input.swap_ports)] |= self.pads.bits(n);
+            if !self.ui.open {
+                joy[pads::port_of_pad(n, self.cfg.input.swap_ports)] |= self.pads.bits(n);
+            }
         }
         if force || joy != self.joy {
             self.joy = joy;
@@ -1180,7 +1186,8 @@ impl App {
         }
     }
 
-    /// Gamepad buttons: binding capture or hotkeys.
+    /// Gamepad buttons: binding capture, menu navigation (menu open: only the
+    /// menu's own hotkey stays a hotkey) or hotkeys.
     fn pad_buttons(&mut self) {
         for b in self.pads.take_pressed() {
             self.confirm_mode();
@@ -1192,9 +1199,45 @@ impl App {
                 }
                 continue;
             }
-            if let Some(h) = self.cfg.hotkeys.action_for_pad(b) {
+            let hot = self.cfg.hotkeys.action_for_pad(b);
+            if self.ui.open && hot != Some(Hot::Menu) {
+                if let Some(n) = menu_button(b) {
+                    self.ui.nav(n);
+                    self.dirty = true;
+                }
+                continue;
+            }
+            if let Some(h) = hot {
                 self.run_hot(h);
             }
+        }
+        self.menu_pad_dirs();
+    }
+
+    /// D-pad / left stick in the menu, with auto-repeat while held.
+    fn menu_pad_dirs(&mut self) {
+        if !self.ui.open {
+            self.menu_repeat.update(None, Instant::now());
+            return;
+        }
+        use badline_core::c64::input::{JOY_DOWN, JOY_LEFT, JOY_RIGHT, JOY_UP};
+        use ui::menu::Nav;
+        let bits = (0..self.pad_names.len()).fold(0, |b, n| b | self.pads.bits(n));
+        let dir = [
+            (JOY_UP, Nav::Up),
+            (JOY_DOWN, Nav::Down),
+            (JOY_LEFT, Nav::Left),
+            (JOY_RIGHT, Nav::Right),
+        ]
+        .into_iter()
+        .find(|(m, _)| bits & m != 0)
+        .map(|d| d.1);
+        if let Some(n) = self.menu_repeat.update(dir, Instant::now()) {
+            self.ui.nav(n);
+            self.dirty = true;
+        }
+        if self.menu_repeat.active() {
+            self.dirty = true;
         }
     }
 
@@ -1549,9 +1592,7 @@ impl App {
             return;
         }
         if ui_keys {
-            if down && code == KeyCode::Escape && self.ui.open && !self.ui.prompting() {
-                self.toggle_overlay();
-            }
+            // The menu reads its keys (ESC included) through egui.
             return;
         }
         // The C64 KERNAL repeats keys itself: ignore host auto-repeat.
@@ -2512,4 +2553,20 @@ mod quit_signal {
 fn palette_rgb(name: &str, ntsc: bool) -> [[u8; 3]; 16] {
     use badline_core::c64::palette::for_machine;
     for_machine(name, ntsc).unwrap_or_else(|| for_machine("colodore", ntsc).unwrap())
+}
+
+/// Menu step of a pad button (directions come from [`App::menu_pad_dirs`]).
+fn menu_button(b: gilrs::Button) -> Option<ui::menu::Nav> {
+    use gilrs::Button as B;
+    use ui::menu::Nav;
+    Some(match b {
+        B::South | B::Start => Nav::Accept,
+        B::East | B::Select => Nav::Back,
+        B::West | B::North => Nav::More,
+        B::LeftTrigger => Nav::PrevTab,
+        B::RightTrigger => Nav::NextTab,
+        B::LeftTrigger2 => Nav::PageUp,
+        B::RightTrigger2 => Nav::PageDown,
+        _ => return None,
+    })
 }
