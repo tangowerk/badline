@@ -8,6 +8,7 @@ pub mod datasette;
 pub mod flash;
 pub mod input;
 pub mod kernal;
+pub mod lag;
 pub mod palette;
 pub mod pla;
 pub mod port;

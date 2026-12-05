@@ -90,3 +90,64 @@ fn run_ahead_leaves_the_machine_alone() {
     assert_eq!(b.bus.vic.last_frame, a.bus.vic.last_frame);
     assert_eq!(b.bus.ram, a.bus.ram);
 }
+
+/// Frames until the laggy program reacts to fire pressed at cycle `at` of a frame,
+/// measured like the GUI's automatic run-ahead (#148).
+fn measured(at: u64) -> badline_core::c64::lag::Lag {
+    use badline_core::c64::lag::{Lag, LagProbe};
+    let mut m = laggy();
+    for _ in 0..3 {
+        next_frame(&mut m);
+    }
+    let start = m.clone();
+    m.run_cycles(at);
+    m.bus.input.joy2 = JOY_FIRE;
+    let mut probe = LagProbe::new(&start, |c| c.bus.input.joy2 = JOY_FIRE);
+    loop {
+        next_frame(&mut m);
+        match probe.frame(&m) {
+            Lag::Pending => {}
+            done => return done,
+        }
+    }
+}
+
+#[test]
+fn lag_probe_measures_the_reaction_frame() {
+    use badline_core::c64::lag::{Lag, run_ahead_for};
+    // Fire read at line $FA, shown from line $40 of the next frame: the second frame
+    // reacts – wherever in the frame the press came (before or after the read).
+    assert_eq!(measured(1000), Lag::Reacted(2));
+    assert_eq!(measured(17_000), Lag::Reacted(2));
+    assert_eq!(run_ahead_for(2), 1);
+    // With the measured run-ahead an early press shows on the first published frame.
+    let mut m = laggy();
+    for _ in 0..3 {
+        next_frame(&mut m);
+    }
+    m.run_cycles(1000);
+    m.bus.input.joy2 = JOY_FIRE;
+    next_frame(&mut m);
+    let width = m.bus.vic.timing().fb_width;
+    assert!(
+        !shows_red(&m.bus.vic.last_frame, width),
+        "without run-ahead: late"
+    );
+    assert!(shows_red(&m.run_ahead(1).bus.vic.last_frame, width));
+}
+
+#[test]
+fn lag_probe_sees_no_reaction_to_ignored_input() {
+    use badline_core::c64::lag::{Lag, LagProbe};
+    let mut m = laggy();
+    next_frame(&mut m);
+    // The program only reads fire.
+    let mut probe = LagProbe::new(&m, |c| c.bus.input.joy2 = 0x01);
+    m.bus.input.joy2 = 0x01;
+    let mut r = Lag::Pending;
+    while r == Lag::Pending {
+        next_frame(&mut m);
+        r = probe.frame(&m);
+    }
+    assert_eq!(r, Lag::NoReaction);
+}
