@@ -47,10 +47,12 @@ pub enum Hot {
     Rip,
     /// Rewind while held (#49; on a pad: press to start, press again to stop).
     Rewind,
+    /// Run-ahead frames: 0 → 1 → … → 4 → 0 (#35).
+    CycleRunAhead,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 32] = [
+    pub const ALL: [Hot; 33] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -83,6 +85,7 @@ impl Hot {
         Hot::MouseCapture,
         Hot::Rip,
         Hot::Rewind,
+        Hot::CycleRunAhead,
     ];
 
     /// Config key.
@@ -111,6 +114,7 @@ impl Hot {
             Hot::MouseCapture => "mouse_capture",
             Hot::Rip => "rip",
             Hot::Rewind => "rewind",
+            Hot::CycleRunAhead => "cycle_run_ahead",
             Hot::LoadState(n) => {
                 const IDS: [&str; 9] = [
                     "load_state",
@@ -153,6 +157,7 @@ impl Hot {
             Hot::MouseCapture => "capture / release the mouse (1351, paddles)",
             Hot::Rip => "rip graphics and music (next 10 s)",
             Hot::Rewind => "rewind (hold)",
+            Hot::CycleRunAhead => "run-ahead frames (0-4)",
             Hot::LoadState(n) => {
                 const LABELS: [&str; 9] = [
                     "load newest state",
@@ -196,6 +201,7 @@ impl Hot {
             Hot::MouseCapture => (&["Alt+G"], ""),
             Hot::Rip => (&["Alt+R"], ""),
             Hot::Rewind => (&["Alt+Left"], ""),
+            Hot::CycleRunAhead => (&["Alt+A"], ""),
             Hot::LoadState(n) => {
                 const KEYS: [&[&str]; 9] = [
                     &["Alt+L", "Alt+1"],

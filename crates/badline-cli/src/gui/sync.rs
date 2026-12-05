@@ -36,6 +36,9 @@ const RETRY_MAX: f64 = 480.0;
 /// The OS rate is taken as the measured one when they agree this well (the OS
 /// number comes from the exact mode timing; the measurement scatters ~0.01 %).
 const OS_RATE_MATCH: f64 = 0.001;
+/// A rate change detected from acquire intervals snaps to the OS rate within
+/// this relative distance (twice the health's rate-change threshold).
+const OS_RATE_SNAP: f64 = 0.01;
 /// A measured refresh rate is learned after this long without a verdict (s).
 const LEARN_AFTER: f64 = 5.0;
 /// A new measured rate must hold this long (within [`LEARN_TOL`]) before it
@@ -469,6 +472,13 @@ impl DisplaySync {
     }
 
     fn apply(&mut self, v: Verdict, now: f64) {
+        // A rate change measured from acquire intervals scatters (median of a
+        // jittery start: 99.05 and 100.16 Hz were stored for a 99.98 Hz mode) –
+        // near the OS rate, the OS rate is the exact one.
+        let v = match v {
+            Verdict::RefreshChanged(hz) => Verdict::RefreshChanged(self.snap_os(hz)),
+            v => v,
+        };
         v.apply(&mut self.facts);
         let why = match v {
             Verdict::RefreshChanged(hz) => {
@@ -501,6 +511,15 @@ impl DisplaySync {
         };
         self.learned_dirty = true;
         self.restart(now, &why);
+    }
+
+    /// `hz`, or the OS-reported rate when the measurement is within
+    /// [`OS_RATE_SNAP`] of it.
+    fn snap_os(&self, hz: f64) -> f64 {
+        match self.display.as_ref().and_then(|d| d.output.refresh) {
+            Some(os) if ((os - hz) / os).abs() < OS_RATE_SNAP => os,
+            _ => hz,
+        }
     }
 
     /// Keep the measured refresh rate of a steady fixed-rate display.
@@ -766,6 +785,29 @@ mod tests {
         // The measured rate equals the OS rate → the exact OS number is kept.
         let (_, l, _) = s.take_learned().unwrap();
         assert_eq!(l.refresh, Some(99.982));
+    }
+
+    #[test]
+    fn a_rate_change_near_the_os_rate_takes_the_os_rate() {
+        // A profile with a mislearned rate (99.05 Hz, from a jittery start) on a
+        // 99.982 Hz mode: the measured change snaps to the exact OS number.
+        let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
+        let l = Learned {
+            refresh: Some(99.05),
+            ..Learned::default()
+        };
+        s.set_environment(display(99.982), false, Some(l), false, 0.0);
+        let _ = s.take_learned();
+        // Acquires scatter by up to 0.2 ms around the VSyncs (render thread wake-ups).
+        let jitter = [0.0, 0.00018, -0.00005, 0.0002, 0.00012, -0.0001, 0.00015];
+        for i in 0..2000 {
+            s.on_acquire(i as f64 / 99.982 + jitter[i % jitter.len()]);
+        }
+        let notes = s.take_notices();
+        assert!(notes.iter().any(|n| n.contains("99.982")), "{notes:?}");
+        let (_, l, d) = s.take_learned().unwrap();
+        assert_eq!(l.refresh, Some(99.982));
+        assert_eq!(d.to_string(), "lock2");
     }
 
     #[test]

@@ -40,8 +40,8 @@ const MAX_LAG: f64 = 0.1;
 const WARP_FRAME_INTERVAL: Duration = Duration::from_millis(15);
 /// Frames kept for the render thread (blending needs two around the display time).
 const KEEP_FRAMES: usize = 4;
-/// Wall time per rewind step: copies are 10 frames apart, so rewinding runs at 5×.
-const REWIND_STEP: Duration = Duration::from_millis(40);
+/// Wall time per rewind step: copies are 10 frames apart, so rewinding runs at 2.5×.
+const REWIND_STEP: Duration = Duration::from_millis(80);
 /// Status snapshot interval (drive LED brightness is averaged over it).
 const STATUS_INTERVAL: Duration = Duration::from_millis(40);
 /// Give up a power-on autostart after this many cycles (~10 min PAL).
@@ -862,10 +862,6 @@ impl Emu {
             if !self.warp && self.parked.is_none() {
                 self.rewind.frame(&self.c64);
             }
-            if !self.warp {
-                let t = self.shared.now();
-                self.shared.sync.lock().unwrap().completed(n, t);
-            }
             // In warp the display can't show more than its refresh rate anyway.
             let since = self
                 .shared
@@ -874,6 +870,13 @@ impl Emu {
                 .saturating_sub(self.published_at);
             if !self.warp || since >= WARP_FRAME_INTERVAL {
                 self.publish();
+            }
+            // Report the frame done once it is published: the run-ahead copy (#35)
+            // takes up to a few ms, and the pacing must see that time, or the
+            // picture misses its VSync (lock lost, audio underruns).
+            if !self.warp {
+                let t = self.shared.now();
+                self.shared.sync.lock().unwrap().completed(n, t);
             }
         }
     }
