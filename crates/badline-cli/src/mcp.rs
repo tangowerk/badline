@@ -719,6 +719,30 @@ impl State {
                     "wrote {path}: {seconds:.2} s mono {rate} Hz, peak {peak:.3}, rms {rms:.3}"
                 ));
             }
+            "rip" => {
+                let m = self.m.c64()?;
+                let frames = a.get("frames").map(num).transpose()?.unwrap_or(500) as u32;
+                let dir = match a.get("dir").and_then(Value::as_str) {
+                    Some(d) => std::path::PathBuf::from(d),
+                    None => crate::rip::next_dir(&std::env::temp_dir().join("badline-rip"), "c64"),
+                };
+                let opts = badline_core::c64::rip::RipOptions {
+                    frames: frames.clamp(1, 50_000),
+                    sid: a.get("sid").and_then(Value::as_bool).unwrap_or(true),
+                    name: a
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                };
+                let (r, files) = crate::rip::rip_to_dir(m, &opts, &dir)?;
+                let mut out = r.summary();
+                out.push_str(&format!("{} files in {}:\n", files.len(), dir.display()));
+                for f in files {
+                    out.push_str(&format!("  {}\n", f.display()));
+                }
+                return Ok(out);
+            }
             "sid_state" => {
                 let sid = &self.m.c64()?.bus.sid;
                 let mut out = String::new();
@@ -1703,6 +1727,8 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"press":{"type":"string","enum":["play","record","stop","ffwd","rewind"]},"blank":{"type":"boolean"},"eject":{"type":"boolean"},"rewind_start":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"},"ideal":{"type":"boolean"}}}},
         {"name":"audio","description":"C64: run `seconds` (default 5) and record the SID output as a mono 16-bit WAV at `rate` Hz (default 48000) to `path` (default /tmp/badline-audio.wav); returns peak/RMS level.",
          "inputSchema":{"type":"object","properties":{"seconds":{"type":"number"},"rate":{"type":"integer"},"path":{"type":"string"}}}},
+        {"name":"rip","description":"C64 asset ripper: watches the running program for `frames` frames (default 500 = 10 s PAL; the machine itself is not advanced – it works on a copy) and writes what the VIC-II shows and the SID plays into `dir` (default a fresh $TMP/badline-rip/rip-c64-NNNN): character sets (PNG sheet + PRG), bitmaps (PNG + Koala .koa or hires PRG), sprite shapes (sheet PNG + raw 64-byte blocks), and the music as a PSID (`music.sid`; play routine found from the SID writes, init = generated stub restoring zero page, SID registers and timer). sid=false skips the music; name sets the PSID title. Returns a summary and the file list.",
+         "inputSchema":{"type":"object","properties":{"frames":{"type":"integer"},"dir":{"type":"string"},"sid":{"type":"boolean"},"name":{"type":"string"}}}},
         {"name":"sid_state","description":"C64: SID registers and internals per voice (accumulator, noise LFSR, waveform output, envelope value/state) plus filter registers.",
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"screenshot","description":"C64: PNG of the VIC-II output (Colodore palette). Default: last complete frame, crop 'visible' (PAL 384x272, NTSC 384x247 incl. border), scale 2. crop 'full' = raw frame incl. blanking (PAL 504x312, NTSC 520x263), 'window' = 320x200. frames=N runs N more frames first; live=true shows the frame being drawn; path also writes the PNG to disk.",

@@ -319,6 +319,9 @@ pub enum Cmd {
     Setup(SetupCmd),
     /// Save the machine as a new entry of the state list.
     SaveState,
+    /// Rip graphics and music (#92) into a new folder below this one (on a copy of
+    /// the machine, in a background thread).
+    Rip(PathBuf),
     /// Replace the machine with a saved state.
     LoadState(Which),
     /// Save on quit / continue at the next start (setting).
@@ -1209,6 +1212,35 @@ impl Emu {
             }
             Cmd::Setup(SetupCmd::Leave) => {
                 self.leave_setup();
+                Ok(())
+            }
+            Cmd::Rip(base) => {
+                let m = (*self.c64).clone();
+                let name = self.program.clone().unwrap_or_default();
+                let shared = self.shared.clone();
+                let frames = 10 * m.bus.vic.timing().mains_hz;
+                std::thread::spawn(move || {
+                    let dir = crate::rip::next_dir(&base, &name);
+                    let opts = badline_core::c64::rip::RipOptions {
+                        frames,
+                        name,
+                        ..Default::default()
+                    };
+                    shared.notice(match crate::rip::rip_to_dir(&m, &opts, &dir) {
+                        Ok((r, files)) => format!(
+                            "rip: {} charsets, {} bitmaps, {} sprites{} – {} files in {}",
+                            r.charsets.iter().filter(|c| !c.rom).count(),
+                            r.bitmaps.len(),
+                            r.sprites.len(),
+                            if r.sid.is_some() { ", music" } else { "" },
+                            files.len(),
+                            dir.display()
+                        ),
+                        Err(e) => format!("rip failed: {e}"),
+                    });
+                });
+                self.shared
+                    .notice("ripping: watching the next 10 s of the program…".to_string());
                 Ok(())
             }
             Cmd::SaveState => self.save_state(false).map(|p| {

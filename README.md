@@ -88,6 +88,7 @@ instead. Alt+T shows the display telemetry (strategy, rates, jitter, speed, audi
 | Alt+S / Alt+L | save a state (a new entry each time) / load the newest |
 | Alt+1 … Alt+9 | load the newest … ninth newest state |
 | Alt+PageUp / Alt+PageDown / Alt+M | volume up / down / sound on-off |
+| Alt+R | rip graphics and music of the running program (see below) |
 
 Saved states keep the whole machine with its disks, cartridge and tape; loading one
 never writes to your image files by itself (changed disks go through the usual
@@ -96,6 +97,17 @@ start without a file – a power cycle starts fresh; switch it off on the Machin
 The States page (F12) shows all saved states as pictures with program, date, play
 time and a note; click one to load it, tick several to delete or export them.
 States live in `~/.local/share/badline/states` (Windows/macOS: next to the config).
+
+**Asset ripper** (Alt+R or the Video page): badline watches the next 10 seconds of
+the running program on a copy of the machine – the emulation keeps going – and
+saves what it shows and plays into a `rip-<program>-NNNN` folder next to the
+screenshots: character sets (PNG sheet + PRG), bitmaps (PNG + Koala `.koa` or a
+hires PRG), sprite shapes (sheet PNG + raw 64-byte blocks) and the music as a PSID
+tune (`music.sid`). The music is found by following the program's calls into the
+routine that writes the SID each frame; the tune starts where the program was, with
+the player's zero page, SID registers and timer put back. Digi players and players
+that run inside the interrupt handler without a subroutine can't be ripped this way
+(`summary.txt` says why).
 
 All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
 (the guide button opens the menu by default).
@@ -212,6 +224,7 @@ badline c64 --disk ./folder --type 'LOAD"$",8\n'             # virtual drive on 
 badline c64 --cart game.crt --cycles 50000000 --save-state s.bls  # run a cartridge, save a state
 badline c64 --load-state s.bls --cycles 1000000 --screenshot out.png  # resume it
 badline sid tune.sid --song 2 --seconds 60 --wav out.wav     # play a SID tune headless
+badline c64 --disk demo.d64 --autoload --cycles 30000000 --rip out/  # rip graphics + music
 badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
 badline bench [--c64|--heavy]                               # speed vs PAL realtime
 badline mcp                                                  # MCP server on 127.0.0.1:6464/mcp
@@ -224,8 +237,8 @@ badline --mcp [ADDR]                                         # window + MCP on i
 over streamable HTTP (localhost only). It runs a C64 when ROMs are available,
 otherwise the bare 6510 machine. Tools: `machine_reset`, `load_file` (PRG, disk
 images, CRT, T64, TAP, SID tunes), `screen_text`, `screenshot`, `vic_state`,
-`sid_state`, `audio`, `disk`, `cart`, `tape`, `state` (savestates to files or named
-in-memory slots), `type_text`, `keys`, `joystick`, `port_device`, `lightpen`,
+`sid_state`, `audio`, `rip` (asset ripper), `disk`, `cart`, `tape`, `state`
+(savestates to files or named in-memory slots), `type_text`, `keys`, `joystick`, `port_device`, `lightpen`,
 `write_memory`, `read_memory` (also drive RAM), `get_registers`, `set_registers`,
 `step`, `run`, `breakpoints`, `disassemble`.
 

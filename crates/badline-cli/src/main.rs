@@ -202,6 +202,14 @@ enum Cmd {
         /// machine as a savestate (.bls); resume it with --load-state.
         #[arg(long)]
         save_state: Option<PathBuf>,
+        /// After the run, watch the machine for --rip-frames more frames and rip what
+        /// it shows and plays into this directory: character sets, bitmaps (Koala /
+        /// hires), sprites (PNG + raw blocks) and the music as a PSID (`music.sid`).
+        #[arg(long)]
+        rip: Option<PathBuf>,
+        /// Frames to watch for --rip (500 = 10 s PAL).
+        #[arg(long, default_value_t = 500)]
+        rip_frames: u32,
     },
     /// Convert a PNG into a Koala Painter picture: `out.koa` (Koala file) or
     /// `out.prg` (self-starting viewer). A .koa/.kla input only builds the viewer.
@@ -447,6 +455,8 @@ fn main() -> ExitCode {
             save_tap,
             load_state,
             save_state,
+            rip,
+            rip_frames,
         } => (|| {
             // Media may sit inside zip/7z archives (`game.zip` or `game.zip/disk2.d64`).
             let arc = |p: Option<PathBuf>, exts: &[&str]| {
@@ -458,6 +468,17 @@ fn main() -> ExitCode {
             let cart = arc(cart, &["crt"])?;
             let disk = arc(disk, &["d64", "g64", "scp", "p64", "nib", "nbz"])?;
             let tap = arc(tap, &["tap"])?;
+            let rip_name = [
+                prg.as_deref().map(PathBuf::from),
+                disk.clone(),
+                cart.clone(),
+                tap.clone(),
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_default();
             c64(
                 (prg.as_deref().map(|p| (p, t64_entry)), cart.as_deref()),
                 text.as_deref(),
@@ -497,6 +518,20 @@ fn main() -> ExitCode {
                     )?;
                     std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
                     eprintln!("screenshot: {}", path.display());
+                    Ok(m)
+                }
+                None => Ok(m),
+            })
+            .and_then(|m| match rip {
+                Some(dir) => {
+                    let opts = badline_core::c64::rip::RipOptions {
+                        frames: rip_frames,
+                        name: rip_name.clone(),
+                        ..Default::default()
+                    };
+                    let (r, files) = badline_cli::rip::rip_to_dir(&m, &opts, &dir)?;
+                    print!("{}", r.summary());
+                    eprintln!("rip: {} files in {}", files.len(), dir.display());
                     Ok(())
                 }
                 None => Ok(()),

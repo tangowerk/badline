@@ -12,6 +12,7 @@ pub mod palette;
 pub mod pla;
 pub mod port;
 pub mod psid;
+pub mod rip;
 pub mod roms;
 pub mod sid;
 pub mod sid_filter;
