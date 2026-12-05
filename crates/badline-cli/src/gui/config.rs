@@ -396,6 +396,9 @@ pub struct DisplayProfile {
     /// Proposed system changes the user declined here ("mode", "vrr").
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub decline: Vec<String>,
+    /// Refresh rates that did not work on this display (M20).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bad_modes: Vec<f64>,
 }
 
 impl DisplayProfile {
@@ -414,6 +417,7 @@ impl DisplayProfile {
                 .iter()
                 .filter_map(|k| crate::timing::Kind::by_name(k))
                 .collect(),
+            bad_modes: self.bad_modes.clone(),
         }
     }
 
@@ -425,6 +429,7 @@ impl DisplayProfile {
             force: l.force.map(|k| k.name().to_string()),
             margin_ms: l.margin.map(|m| (m * 1e4).round() / 10.0),
             excluded: l.excluded.iter().map(|k| k.name().to_string()).collect(),
+            bad_modes: l.bad_modes.clone(),
             ..DisplayProfile::default()
         }
     }

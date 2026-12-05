@@ -438,16 +438,17 @@ fn plan_mode(
         Backend::Sway => {
             let o = sway_output(output)?;
             let old = o.refresh.ok_or("current mode unknown")?;
+            let custom = |r: f64| !o.rates_here().iter().any(|l| (l - r).abs() < 0.01);
             let apply = Action::Sway {
-                command: rules::sway_mode_cmd(output, o.w, o.h, refresh),
+                command: rules::sway_mode_cmd(output, o.w, o.h, refresh, custom(refresh)),
             };
             let undo = Action::Sway {
-                command: rules::sway_mode_cmd(output, o.w, o.h, old),
+                command: rules::sway_mode_cmd(output, o.w, o.h, old, custom(old)),
             };
             let line = permanent.then(|| {
                 (
                     format!("mode:{output}"),
-                    rules::sway_mode_cmd(output, o.w, o.h, refresh),
+                    rules::sway_mode_cmd(output, o.w, o.h, refresh, custom(refresh)),
                 )
             });
             Ok((apply, undo, line))

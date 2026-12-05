@@ -49,6 +49,12 @@ impl Backend {
         )
     }
 
+    /// The desktop can set a refresh rate the display does not list (M20; X11
+    /// needs a generated modeline – not yet).
+    pub fn own_modes(self) -> bool {
+        matches!(self, Backend::Hyprland { .. } | Backend::Sway)
+    }
+
     /// badline can turn VRR on here (macOS: system setting without an API).
     pub fn can_vrr(self) -> bool {
         !matches!(self, Backend::MacOs)
@@ -426,8 +432,13 @@ fn sway_quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-pub fn sway_mode_cmd(output: &str, w: u32, h: u32, refresh: f64) -> String {
-    format!("output {} mode {w}x{h}@{refresh:.3}Hz", sway_quote(output))
+/// `custom`: a rate the output does not list (`--custom` builds the timing).
+pub fn sway_mode_cmd(output: &str, w: u32, h: u32, refresh: f64, custom: bool) -> String {
+    let flag = if custom { "--custom " } else { "" };
+    format!(
+        "output {} mode {flag}{w}x{h}@{refresh:.3}Hz",
+        sway_quote(output)
+    )
 }
 
 pub fn sway_vrr_cmd(output: &str, on: bool) -> String {
@@ -1211,8 +1222,12 @@ mod tests {
     #[test]
     fn sway_commands() {
         assert_eq!(
-            sway_mode_cmd("DP-1", 2560, 1440, 100.0),
+            sway_mode_cmd("DP-1", 2560, 1440, 100.0, false),
             "output \"DP-1\" mode 2560x1440@100.000Hz"
+        );
+        assert_eq!(
+            sway_mode_cmd("eDP-1", 1920, 1200, 50.125, true),
+            "output \"eDP-1\" mode --custom 1920x1200@50.125Hz"
         );
         assert_eq!(
             sway_vrr_cmd("DP-1", true),
@@ -1358,6 +1373,7 @@ mod tests {
                 ..Edid::default()
             }),
             os_vrr: None,
+            own_modes: false,
         }
     }
 

@@ -22,6 +22,9 @@ pub struct Edid {
     pub range: Option<(f64, f64)>,
     /// FreeSync range from the AMD vendor-specific data block, Hz.
     pub freesync: Option<(f64, f64)>,
+    /// EDID 1.4 "continuous frequency": the display takes any timing inside the
+    /// range descriptor, not only the listed modes.
+    pub continuous: bool,
     /// Detailed timings of the base block and the CTA extensions.
     pub timings: Vec<Timing>,
 }
@@ -34,6 +37,16 @@ impl Edid {
         self.freesync?;
         self.range.or(self.freesync)
     }
+
+    /// Refresh range in which a mode the display does not list may be set (M20):
+    /// the range descriptor of a continuous-frequency display, or a VRR range.
+    pub fn own_mode_range(&self) -> Option<(f64, f64)> {
+        if self.continuous {
+            self.range
+        } else {
+            self.vrr_range()
+        }
+    }
 }
 
 const HEADER: [u8; 8] = [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
@@ -44,7 +57,10 @@ pub fn parse(data: &[u8]) -> Option<Edid> {
     if data.len() < 128 || data[..8] != HEADER {
         return None;
     }
-    let mut e = Edid::default();
+    let mut e = Edid {
+        continuous: data[18] == 1 && data[19] >= 4 && data[24] & 0x01 != 0,
+        ..Edid::default()
+    };
     for d in data[54..126].as_chunks::<18>().0 {
         descriptor(d, &mut e);
     }
@@ -180,6 +196,8 @@ mod tests {
         assert_eq!(e.range, Some((40.0, 60.0)));
         assert_eq!(e.freesync, None);
         assert_eq!(e.vrr_range(), None);
+        assert!(e.continuous);
+        assert_eq!(e.own_mode_range(), Some((40.0, 60.0)));
         assert_eq!(e.timings.len(), 1);
         assert_eq!((e.timings[0].w, e.timings[0].h), (1920, 1200));
         assert!((e.timings[0].hz - 60.0).abs() < 0.01);

@@ -224,6 +224,9 @@ pub struct Display {
     pub edid: Option<Edid>,
     /// VRR range the OS reports directly (macOS `NSScreen`), preferred over EDID.
     pub os_vrr: Option<(f64, f64)>,
+    /// The desktop can set refresh rates the display does not list (M20: Hyprland,
+    /// Sway, X11).
+    pub own_modes: bool,
 }
 
 impl Display {
@@ -285,6 +288,9 @@ pub struct Learned {
     /// Strategy kinds the user judged as judder/tearing in the test assistant (kept
     /// out of the automatic choice here).
     pub excluded: Vec<Kind>,
+    /// Refresh rates that did not work on this display (not confirmed, or the
+    /// display did not run at them – M20).
+    pub bad_modes: Vec<f64>,
 }
 
 /// Facts for `decide`: OS/EDID hints, overridden by what was measured before.
@@ -303,6 +309,13 @@ pub fn facts(
     f.vrr = d.vrr(fullscreen);
     if mode_switch_ok {
         f.modes = d.output.rates_here();
+        if d.own_modes {
+            f.modes.extend(own_rates(d, target));
+        }
+        if let Some(l) = learned {
+            f.modes
+                .retain(|m| !l.bad_modes.iter().any(|b| (m - b).abs() < 0.05));
+        }
     }
     if let Some(l) = learned {
         if l.refresh.is_some() {
@@ -316,6 +329,27 @@ pub fn facts(
         }
     }
     f
+}
+
+/// Rates the display does not list but takes (M20): every multiple of the
+/// machine's frame rate inside its continuous or VRR range that no listed mode
+/// already locks (within the lock tolerance – a listed 60 Hz mode serves NTSC).
+pub fn own_rates(d: &Display, target: Target) -> Vec<f64> {
+    let Some((min, max)) = d.edid.as_ref().and_then(Edid::own_mode_range) else {
+        return Vec::new();
+    };
+    let listed = d.output.rates_here();
+    (1..=8)
+        .map(|k| k as f64 * target.hz)
+        // A range limit of 60 means the 60.00 Hz mode: allow rounding.
+        .filter(|&r| r >= min - 0.5 && r <= max + 0.5)
+        .filter(|r| {
+            !listed
+                .iter()
+                .any(|l| (l / r - 1.0).abs() <= super::MAX_SPEED_DEV)
+        })
+        .map(|r| (r * 1000.0).round() / 1000.0)
+        .collect()
 }
 
 #[cfg(test)]
@@ -340,6 +374,7 @@ mod tests {
                 ..Edid::default()
             }),
             os_vrr: None,
+            own_modes: false,
         }
     }
 
@@ -423,6 +458,73 @@ mod tests {
         assert_eq!(d.vrr(true), None);
     }
 
+    /// KC's laptop panel: 60 Hz listed, continuous 40-60 Hz, no FreeSync block,
+    /// Hyprland VRR fullscreen only.
+    fn panel() -> Display {
+        let mut d = ultrawide(VrrSetting::Fullscreen);
+        d.output.refresh = Some(60.003);
+        d.output.modes = vec![(d.output.w, d.output.h, 60.0)];
+        let e = d.edid.as_mut().unwrap();
+        (e.freesync, e.range, e.continuous) = (None, Some((40.0, 60.0)), true);
+        d.own_modes = true;
+        d
+    }
+
+    #[test]
+    fn own_modes_inside_a_continuous_range() {
+        let d = panel();
+        assert_eq!(own_rates(&d, Target::PAL), vec![50.125]);
+        assert_eq!(
+            own_rates(&d, Target::NTSC),
+            Vec::<f64>::new(),
+            "60 Hz is listed"
+        );
+        let window = Prefs {
+            window_modes: true,
+            ..Prefs::default()
+        };
+        // Window: the panel switches to 50.125 Hz and locks every frame once.
+        let f = facts(Target::PAL, &d, false, None, true);
+        assert_eq!(decide(&f, &window).to_string(), "mode50/1");
+        assert_eq!(
+            decide(&f, &Prefs::default()).to_string(),
+            "blend",
+            "window switching off"
+        );
+        // Without the continuous flag or a backend for own modes: listed modes only.
+        let mut no = panel();
+        no.edid.as_mut().unwrap().continuous = false;
+        assert_eq!(
+            decide(&facts(Target::PAL, &no, false, None, true), &window).to_string(),
+            "blend"
+        );
+        let mut no = panel();
+        no.own_modes = false;
+        assert_eq!(
+            decide(&facts(Target::PAL, &no, false, None, true), &window).to_string(),
+            "blend"
+        );
+        // A rate that failed before is not tried again.
+        let l = Learned {
+            bad_modes: vec![50.125],
+            ..Learned::default()
+        };
+        let f = facts(Target::PAL, &d, false, Some(&l), true);
+        assert_eq!(decide(&f, &window).to_string(), "blend");
+    }
+
+    #[test]
+    fn a_wide_continuous_range_offers_every_multiple() {
+        // 48-144 Hz desktop monitor listing 60/120/144: PAL gets 50.125, 100.25.
+        let mut d = panel();
+        d.output.refresh = Some(144.0);
+        d.output.modes = [60.0, 120.0, 144.0]
+            .map(|r| (d.output.w, d.output.h, r))
+            .to_vec();
+        d.edid.as_mut().unwrap().range = Some((48.0, 144.0));
+        assert_eq!(own_rates(&d, Target::PAL), vec![50.125, 100.249]);
+    }
+
     #[test]
     fn active_vrr_takes_the_range_descriptor() {
         // Laptop panel: range 40-60 Hz, no FreeSync block, VRR in fullscreen only.
@@ -504,6 +606,7 @@ mod tests {
             },
             edid: None,
             os_vrr: Some((48.0, 120.0)),
+            own_modes: false,
         };
         assert_eq!(
             d.vrr(false),
