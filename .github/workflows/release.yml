@@ -71,6 +71,12 @@ jobs:
           [[ "${{ runner.os }}" == "Windows" ]] && bin=badline.exe
           cp "target/${{ matrix.target }}/dist/$bin" "dist/$name/"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            # For packagers and manual installs (badline also adds an app menu
+            # entry by itself when run from an unpacked archive).
+            cp packaging/linux/badline.desktop crates/badline-cli/assets/icon/badline.svg "dist/$name/"
+            cp crates/badline-cli/assets/icon/badline-256.png "dist/$name/badline.png"
+          fi
           cd dist
           if [[ "${{ matrix.archive }}" == "zip" ]]; then
             if command -v 7z > /dev/null; then
@@ -81,19 +87,34 @@ jobs:
           else
             tar czf "$name.tar.gz" "$name"
           fi
+      - name: Debian package
+        if: runner.os == 'Linux'
+        run: packaging/linux/deb.sh "${TAG#v}" "${{ matrix.target }}" "target/${{ matrix.target }}/dist/badline" dist
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: dist/*.${{ matrix.archive }}
+          path: |
+            dist/*.${{ matrix.archive }}
+            dist/*.deb
 
   release:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+      - name: AUR package files (badline-bin)
+        run: |
+          ver="${TAG#v}"
+          sum() { sha256sum "dist/badline-${TAG}-$1-unknown-linux-gnu.tar.gz" | cut -d' ' -f1; }
+          packaging/aur/gen.sh "$ver" "$(sum x86_64)" "$(sum aarch64)" aur
+          cp aur/PKGBUILD dist/PKGBUILD
+          cp aur/.SRCINFO dist/badline-bin.SRCINFO
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Publish

@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 pub const ICON_SVG: &str = include_str!("../../assets/icon/badline.svg");
 pub const ICON_PNG: &[u8] = include_bytes!("../../assets/icon/badline-256.png");
 
+/// Marks entries badline wrote itself (a package's entry must win over them).
+const GENERATED: &str = "X-badline-Generated";
+
 /// Application id: the desktop file's name and the window's Wayland app id /
 /// X11 class, so the compositor matches the window to the entry.
 pub const APP_ID: &str = "badline";
@@ -63,7 +66,8 @@ pub fn entry_text(exe: &Path) -> String {
          Terminal=false\n\
          Categories=Game;Emulator;\n\
          Keywords=C64;Commodore;emulator;6502;SID;\n\
-         StartupWMClass={APP_ID}\n",
+         StartupWMClass={APP_ID}\n\
+         {GENERATED}=true\n",
         exec_arg(&exe.to_string_lossy())
     )
 }
@@ -99,10 +103,21 @@ pub fn ensure() -> Result<Outcome, String> {
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let exe = exe.canonicalize().unwrap_or(exe);
-    if crate::update::foreign_install(&exe).is_some() {
-        return Ok(Outcome::Skipped);
-    }
     let [desktop, svg, png] = paths().ok_or("no home folder")?;
+    match crate::update::foreign_install(&exe) {
+        None => {}
+        // A cargo build: leave an installed copy's entry alone.
+        Some(crate::update::DEV_BUILD) => return Ok(Outcome::Skipped),
+        // A package: its own entry (/usr/share/applications) must not be hidden
+        // by one badline wrote for an unpacked archive earlier.
+        Some(_) => {
+            let ours = std::fs::read_to_string(&desktop).is_ok_and(|t| t.contains(GENERATED));
+            if ours {
+                remove()?;
+            }
+            return Ok(Outcome::Skipped);
+        }
+    }
     let text = entry_text(&exe);
     let old = std::fs::read_to_string(&desktop).ok();
     let icons_ok = std::fs::read_to_string(&svg).is_ok_and(|s| s == ICON_SVG) && png.is_file();

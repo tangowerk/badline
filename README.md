@@ -18,7 +18,15 @@ not signed:
   – or allow the app under *System Settings → Privacy & Security*.
 - **Windows**: SmartScreen may warn ("More info" → "Run anyway"); a console window
   opens next to the emulator window.
-- **Linux**: needs ALSA (`libasound2`) and udev; Vulkan or OpenGL drivers.
+- **Linux**: install the package for your distribution – it puts badline into
+  the app menu:
+  - **Arch Linux**: `badline-bin` from the AUR (`yay -S badline-bin`), or build
+    the `PKGBUILD` attached to each release with `makepkg -si`.
+  - **Debian / Ubuntu**: `sudo apt install ./badline_<version>_amd64.deb` (`arm64`
+    for ARM).
+  - **Other distributions**: unpack the `.tar.gz` and start `badline` – it adds
+    itself to the app menu on the first start (Machine page to remove). Needs ALSA
+    (`libasound2`), udev, and Vulkan or OpenGL drivers.
 
 On first start badline asks for the Commodore ROMs – it can download them for you
 (see [ROMs](#roms)).

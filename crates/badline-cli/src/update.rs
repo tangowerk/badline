@@ -261,6 +261,9 @@ fn tar_file(tar: &[u8], matches: impl Fn(&str) -> bool) -> Option<&[u8]> {
     None
 }
 
+/// [`foreign_install`]'s answer for cargo build output.
+pub const DEV_BUILD: &str = "a development build";
+
 /// Why badline must not replace itself at `exe` (a package manager's or a system
 /// place, a development build), or `None` when the path is fine – writability is
 /// checked separately.
@@ -303,7 +306,7 @@ pub fn foreign_install(exe: &Path) -> Option<&'static str> {
     let dev = (n >= 3 && parts[n - 3] == "target" && profile(parts[n - 2]))
         || (n >= 4 && parts[n - 4] == "target" && profile(parts[n - 2]));
     if dev {
-        return Some("a development build");
+        return Some(DEV_BUILD);
     }
     None
 }

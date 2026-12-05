@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=badline
+GenericName=C64 Emulator
+Comment=Cycle-exact Commodore 64 emulator
+Exec=badline %f
+Icon=badline
+Terminal=false
+Categories=Game;Emulator;
+Keywords=C64;Commodore;emulator;6502;SID;
+StartupWMClass=badline
