@@ -46,6 +46,8 @@ pub fn detect(monitor: Option<&MonitorHandle>) -> Display {
         output,
         edid,
         os_vrr,
+        // Set by the GUI from the desktop backend (`system::Backend::own_modes`).
+        own_modes: false,
     }
 }
 

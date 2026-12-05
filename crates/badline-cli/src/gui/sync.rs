@@ -655,6 +655,7 @@ mod tests {
             },
             edid: None,
             os_vrr: None,
+            own_modes: false,
         }
     }
 

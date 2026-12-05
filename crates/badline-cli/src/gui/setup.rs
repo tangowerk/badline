@@ -1242,6 +1242,7 @@ mod tests {
             },
             edid: None,
             os_vrr: None,
+            own_modes: false,
         };
         s.set_environment(d, false, None, false, 0.0);
         s

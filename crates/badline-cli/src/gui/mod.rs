@@ -540,6 +540,8 @@ impl App {
             bfi: self.cfg.display.bfi,
             scan: self.cfg.display.rolling_scan,
             force: self.cfg.display.force(),
+            // M20 S2 switches the output for a window too.
+            window_modes: false,
         };
         let now = self.shared.now();
         self.shared.sync.lock().unwrap().set_prefs(prefs, now);

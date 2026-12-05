@@ -116,6 +116,9 @@ pub struct Prefs {
     pub scan: bool,
     /// Use this strategy kind whenever it is possible.
     pub force: Option<Kind>,
+    /// Mode switches also for a window (M20: the whole output switches while the
+    /// window is on it).
+    pub window_modes: bool,
 }
 
 impl Default for Prefs {
@@ -125,6 +128,7 @@ impl Default for Prefs {
             bfi: false,
             scan: true,
             force: None,
+            window_modes: false,
         }
     }
 }
@@ -302,7 +306,7 @@ pub fn candidates(f: &Facts, p: &Prefs) -> Vec<Decision> {
         .filter(|_| ok(Kind::Vrr))
         .and_then(|range| vrr_repeat(range, f.target))
         .map(|repeat| Decision::new(Strategy::Vrr { repeat }, 1.0));
-    let mode = if f.fullscreen && p.mode_switch && ok(Kind::ModeSwitch) {
+    let mode = if (f.fullscreen || p.window_modes) && p.mode_switch && ok(Kind::ModeSwitch) {
         // Most exact speed first, then BFI-capable (k ≥ 2) if wanted, then the
         // higher refresh (lower latency).
         f.modes
