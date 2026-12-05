@@ -25,7 +25,7 @@ not signed:
   - **Debian / Ubuntu**: `sudo apt install ./badline_<version>_amd64.deb` (`arm64`
     for ARM).
   - **Other distributions**: unpack the `.tar.gz` and start `badline` – it adds
-    itself to the app menu on the first start (Machine page to remove). Needs ALSA
+    itself to the app menu on the first start (SYSTEM tab to remove). Needs ALSA
     (`libasound2`), udev, and Vulkan or OpenGL drivers.
 
 On first start badline asks for the Commodore ROMs – it can download them for you
@@ -60,7 +60,7 @@ Painter picture shown on the C64 (`badline koala pic.png pic.koa|pic.prg` conver
 on the command line). The picture is
 scaled sharply at the PAL pixel aspect or stretched to 4:3 (`--integer-scale`,
 `--crop visible|full|window|smart`; *smart* zooms onto the screen plus whatever the
-program draws into the border and follows it smoothly). CRT looks (Video page or
+program draws into the border and follows it smoothly). CRT looks (VIDEO tab or
 Alt+C): Commodore 1084S, CRT television, studio monitor (PVM) and soft – scanlines
 that widen with brightness, phosphor mask, glow and a slightly curved tube; sharp
 pixels stay the default. badline measures the display and picks the smoothest
@@ -77,21 +77,30 @@ only changes display settings you agreed to and puts session changes back when i
 quits, also after a crash (on the next start).
 
 On a fixed 100 Hz+ display locked to the emulation, **black frame insertion**
-(Alt+B, Video page) shows each frame for one refresh and black for the rest –
+(Alt+B, VIDEO tab) shows each frame for one refresh and black for the rest –
 sharper motion like a CRT, at the cost of brightness (compensated, adjustable) and
 visible flicker; from 200 Hz it runs as a **rolling scan** that sweeps the picture
 down like a CRT beam (experimental). By default the pitch follows a lock's small
-speed change (99.98 Hz: −0.27 %); *Keep the pitch* on the Audio page time-stretches
+speed change (99.98 Hz: −0.27 %); *Keep the pitch* on the AUDIO tab time-stretches
 instead. Alt+T shows the display telemetry (strategy, rates, jitter, speed, audio).
+
+**The menu** (F12, the gamepad's guide button, or the MENU tab at the top edge)
+looks like a C64 screen with seven tabs: MEDIA (drives, datasette, cartridge, file
+browser), MACHINE (model, SID, loading, rewind, modem), VIDEO, AUDIO, INPUT
+(joysticks, keyboard, hotkeys), STATES and SYSTEM (system check, updates). One row
+per setting, a help line explains the chosen row. Keyboard: arrows, RETURN, ESC
+(back), TAB (next tab), DEL (more); gamepad: stick/D-pad, A, B, X, LB/RB for tabs;
+mouse: click a row or its `< >`, right click for more, click the border to go
+back. Picture settings fade the menu out for a moment so you see the change.
 
 | Key | Action |
 |---|---|
-| F12 | menu overlay: media, drives, machine, input, video, audio, keys |
+| F12 | menu: MEDIA, MACHINE, VIDEO, AUDIO, INPUT, STATES, SYSTEM (gamepad: guide button) |
 | F11 | fullscreen |
 | F10 | warp (also used automatically while autostarting) |
 | F9 | swap joystick ports |
 | Ctrl+F12 / Ctrl+Shift+F12 | reset / power cycle |
-| Ctrl+F11 | screenshot (PNG into `Pictures/badline`, folder set on the Video page) |
+| Ctrl+F11 | screenshot (PNG into `Pictures/badline`, folder set on the VIDEO tab) |
 | Pause / Alt+P | pause / resume (a paused emulator uses next to no CPU) |
 | Shift+Insert | type the clipboard text (letter case follows the C64's character set) |
 | Alt+F11 / Alt+F12 | picture area (zoom the border away) / colour palette (Colodore, Pepto) |
@@ -105,12 +114,13 @@ instead. Alt+T shows the display telemetry (strategy, rates, jitter, speed, audi
 Saved states keep the whole machine with its disks, cartridge and tape; loading one
 never writes to your image files by itself (changed disks go through the usual
 save prompt). On quit badline saves the machine and continues there at the next
-start without a file – a power cycle starts fresh; switch it off on the Machine page.
-The States page (F12) shows all saved states as pictures with program, date, play
-time and a note; click one to load it, tick several to delete or export them.
+start without a file – a power cycle starts fresh; switch it off on the MACHINE tab.
+The STATES tab (F12) lists all saved states with a picture, program, date, play
+time and note; RETURN (or a click) loads one, DEL (right click, pad X) offers note,
+export and delete.
 States live in `~/.local/share/badline/states` (Windows/macOS: next to the config).
 
-**Rewind and run-ahead** (Machine page): badline keeps a copy of the machine five
+**Rewind and run-ahead** (MACHINE tab): badline keeps a copy of the machine five
 times a second for the last 30 seconds (5-300 s, about 40 MB for 30 s); hold Alt+←
 to go back – the picture steps back at five times play speed – and let go to play on
 from there. Run-ahead (off by default, 1-4 frames) shows the picture that many
@@ -119,7 +129,7 @@ joystick feel immediate; it costs one extra emulated frame per run-ahead frame a
 pauses itself in warp and while a program loads. Too many frames make the picture
 jump on input – one or two are usually right.
 
-**Asset ripper** (Alt+R or the Video page): badline watches the next 10 seconds of
+**Asset ripper** (Alt+R or the VIDEO tab): badline watches the next 10 seconds of
 the running program on a copy of the machine – the emulation keeps going – and
 saves what it shows and plays into a `rip-<program>-NNNN` folder next to the
 screenshots: character sets (PNG sheet + PRG), bitmaps (PNG + Koala `.koa` or a
@@ -130,20 +140,20 @@ the player's zero page, SID registers and timer put back. Digi players and playe
 that run inside the interrupt handler without a subroutine can't be ripped this way
 (`summary.txt` says why).
 
-All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
+All hotkeys can be rebound in INPUT → Hotkeys, to other keys or to gamepad buttons
 (the guide button opens the menu by default).
 
 - **Keyboard**: *symbolic* (default) – types what your host layout prints, so `"`
   is `"` on German and US keyboards alike; *positional* – keys by position;
   *Keyrah* – for real C64 keyboards on a Keyrah V2 adapter. Any PC key can be
-  put on another C64 key per mode on the Keys page (click the C64 key on the
+  put on another C64 key per mode in INPUT → Keyboard mapping (click the C64 key on the
   keyboard picture, press the PC key).
 - **Joysticks**: gamepads (gilrs) and the numpad.
-- **Mouse and paddles**: with a 1351 mouse or paddles in a control port (Input
-  page), a click into the picture captures the host mouse; middle click or Alt+G
+- **Mouse and paddles**: with a 1351 mouse or paddles in a control port (INPUT
+  tab), a click into the picture captures the host mouse; middle click or Alt+G
   releases it.
 - **Drives #8/#9**: true 1541, virtual drive (image or host folder) or off; insert,
-  eject, write protect, directory listing with LOAD+RUN by double-click. Changes to
+  eject, write protect, directory listing with LOAD+RUN by RETURN or a click. Changes to
   a disk are never written behind your back – on eject or quit badline asks
   whether to save them to the image (D64, or a G64 beside it).
 - **Status line**: drive LEDs and track, joystick ports, keyboard mode, speed, FPS.
@@ -171,7 +181,7 @@ All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
 - VIC-II 6569: cycle-stepped φ1/φ2 accesses, bad lines and BA/RDY stalls, all
   graphics modes incl. invalid ones, border flip-flops, sprites with priorities,
   expansion, crunch and collisions; raw 504×312 framebuffer, PNG screenshots.
-- VIC-II 8565 (C64C, `--vic 8565`, GUI Machine page, MCP `machine_reset vic`): grey
+- VIC-II 8565 (C64C, `--vic 8565`, GUI MACHINE tab, MCP `machine_reset vic`): grey
   dot on every color register write, light pen latch one X unit earlier; the early
   8565 without grey dot (`--vic 8565early`, preset `c64c-early`). Sprite multicolor
   switches in the middle of a sprite follow the real chips (6569 and 8565 differ).
@@ -218,9 +228,9 @@ All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
 - Modem: on the user port (RS-232, 300-2400 baud, KERNAL `OPEN 2,2` and terminal
   programs; the rate follows the program's `AT`) or as a SwiftLink cartridge (6551
   ACIA at $DE00/$DF00, up to 38400 baud). Hayes commands; `ATDT host:port` calls a
-  telnet BBS (phone book on the Machine page: `ATDT 1` dials entry 1), with dial
+  telnet BBS (phone book on the MACHINE tab: `ATDT 1` dials entry 1), with dial
   and handshake sounds. `badline c64 --modem userport …`, MCP tool `modem`.
-  Machine page → "Start terminal" runs badline's own PETSCII terminal (phone book
+  MACHINE tab → "Start terminal" runs badline's own PETSCII terminal (phone book
   of popular PETSCII BBSes, RETURN dials, F1 hangs up) on the SwiftLink.
 - Savestates (`.bls`): the whole machine incl. ROMs, drives with their disks,
   cartridge flash and tape in one lz4-compressed file; saving never changes the run

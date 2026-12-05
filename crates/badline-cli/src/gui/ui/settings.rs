@@ -1,0 +1,1091 @@
+//! Settings tabs of the menu (M24): MACHINE, VIDEO, AUDIO, INPUT, SYSTEM.
+//! One row per setting; explanations live in the help line of the focused row.
+
+use badline_core::c64::sid::{Board, SidModel};
+use badline_core::c64::vic::VicModel;
+use std::path::PathBuf;
+
+use super::menu::{Act, Menu, Rows, Sub, TEXT, WARN};
+use super::{Action, Pending, Ui, UpdateView, View, volume};
+use crate::gui::config::{Config, KeyboardMode};
+use crate::gui::emu::Cmd;
+use crate::gui::hotkeys::Hot;
+
+/// Rewind buffer choices (seconds; 0 = off).
+const REWIND: [(u32, &str); 6] = [
+    (0, "Off"),
+    (10, "10 s"),
+    (30, "30 s"),
+    (60, "1 min"),
+    (120, "2 min"),
+    (300, "5 min"),
+];
+
+impl Ui {
+    pub(super) fn tab_machine(
+        &mut self,
+        r: &mut Rows,
+        menu: &mut Menu,
+        cfg: &mut Config,
+        v: &View,
+    ) {
+        match menu.sub() {
+            Sub::PhoneBook => return self.phone_book(r, menu, cfg, v),
+            Sub::Phone(i) => return self.phone_entry(r, menu, cfg, v, i),
+            _ => {}
+        }
+        let running = v.status.model;
+        r.section("MACHINE");
+        if r.action(
+            "Reset",
+            "Like the reset button: the program restarts, disks stay in the drives.",
+            "",
+        ) {
+            self.emu(Cmd::Reset);
+            self.open = false;
+        }
+        if r.action(
+            "Power cycle",
+            "Switch the C64 off and on again (needed after a model change). Disks stay \
+             in the drives.",
+            "",
+        ) {
+            self.emu(Cmd::HardReset);
+            self.open = false;
+        }
+        if let Some(on) = r.toggle(
+            "Warp",
+            "Runs as fast as the computer can, sound muted.",
+            v.warp,
+        ) {
+            self.emu(Cmd::Warp(on));
+        }
+        if let Some(on) = r.toggle(
+            "Pause",
+            "Stops the C64 until you switch it on again.",
+            v.paused,
+        ) {
+            self.emu(Cmd::Pause(on));
+        }
+        let models: Vec<&str> = VicModel::ALL.iter().map(|m| m.preset_label()).collect();
+        let vic = cfg.machine.vic_model();
+        let cur = VicModel::ALL.iter().position(|&m| m == vic).unwrap_or(0);
+        let note = match vic {
+            VicModel::Mos6569 => "The original C64 (breadbin), PAL, 50 Hz.",
+            VicModel::Mos8565 => "C64C, PAL: shows the grey dots of colour writes.",
+            VicModel::Mos6567R8 => "USA/Japan C64, NTSC, 1.0227 MHz, 60 Hz.",
+            VicModel::Mos6567R56A => "Early NTSC breadbin with 64 cycles per line.",
+            VicModel::Mos8562 => "NTSC C64C with grey dots.",
+            VicModel::Mos8565Early => "The first C64C chips, PAL, without grey dots.",
+        };
+        let help = if running == vic {
+            format!("{note} Takes effect at the next power cycle.")
+        } else {
+            format!(
+                "{note} Running now: {} – power cycle to switch.",
+                running.preset_label()
+            )
+        };
+        if let Some(i) = r.choice("Model", &help, &models, cur) {
+            let m = VicModel::ALL[i];
+            cfg.machine.vic = m.name().into();
+            self.emu(Cmd::Vic(m));
+            self.config();
+        }
+        let sid = cfg.machine.sid_model();
+        if let Some(i) = r.choice(
+            "Sound chip (SID)",
+            "6581: the original C64's SID. 8580: C64C / C64 II. Waveforms, filter and \
+             output stage are measured on real chips. Takes effect at the next power cycle.",
+            &["6581 – original C64", "8580 – C64C"],
+            (sid == SidModel::Mos8580) as usize,
+        ) {
+            let m = [SidModel::Mos6581, SidModel::Mos8580][i];
+            cfg.machine.sid = m.name().into();
+            self.emu(Cmd::Sid(m));
+            self.config();
+        }
+
+        r.section("LOADING AND TIME");
+        if let Some(on) = r.toggle(
+            "Fast loading",
+            "Warps while a disk or tape loads and the picture hardly changes. Back to \
+             normal speed when the load ends, the picture comes alive, BASIC waits for \
+             input or you press a key or the joystick.",
+            cfg.machine.auto_warp,
+        ) {
+            cfg.machine.auto_warp = on;
+            self.emu(Cmd::AutoWarp(on));
+            self.config();
+        }
+        let auto = if cfg.machine.run_ahead_auto {
+            format!("Auto ({})", v.status.run_ahead)
+        } else {
+            "Auto".to_string()
+        };
+        let opts = [
+            "Off",
+            auto.as_str(),
+            "1 frame",
+            "2 frames",
+            "3 frames",
+            "4 frames",
+        ];
+        let cur = if cfg.machine.run_ahead_auto {
+            1
+        } else {
+            match cfg.machine.run_ahead.min(4) {
+                0 => 0,
+                n => n as usize + 1,
+            }
+        };
+        if let Some(i) = r.choice(
+            "Run-ahead",
+            "Shows the picture frames ahead so games that react late feel immediate. \
+             Auto measures how late the running program reacts at its first inputs and \
+             remembers it per program. Off in warp and while loading.",
+            &opts,
+            cur,
+        ) {
+            cfg.machine.run_ahead_auto = i == 1;
+            if i != 1 {
+                cfg.machine.run_ahead = i.saturating_sub(1) as u32;
+            }
+            self.emu(Cmd::RunAhead(cfg.machine.run_ahead_mode()));
+            self.config();
+        }
+        let secs = cfg.machine.rewind_seconds();
+        let cur = REWIND
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (s, _))| s.abs_diff(secs))
+            .map_or(0, |(i, _)| i);
+        let labels: Vec<&str> = REWIND.iter().map(|w| w.1).collect();
+        let key = self.chord(cfg, Hot::Rewind);
+        if let Some(i) = r.choice(
+            "Rewind",
+            &format!(
+                "How far you can go back: hold {key} to step back, release it to play \
+                 on from there."
+            ),
+            &labels,
+            cur,
+        ) {
+            let s = REWIND[i].0;
+            cfg.machine.rewind = s > 0;
+            if s > 0 {
+                cfg.machine.rewind_secs = s;
+            }
+            self.emu(Cmd::RewindBuffer(cfg.machine.rewind_seconds()));
+            self.config();
+        }
+
+        r.section("MODEM");
+        let ifaces = [
+            ("off", "Off"),
+            ("userport", "User port (RS-232)"),
+            ("swiftlink", "SwiftLink $DE00"),
+            ("swiftlink-df", "SwiftLink $DF00"),
+        ];
+        let cur = ifaces
+            .iter()
+            .position(|i| i.0 == cfg.modem.interface)
+            .unwrap_or(0);
+        let labels: Vec<&str> = ifaces.iter().map(|i| i.1).collect();
+        if let Some(i) = r.choice(
+            "Modem",
+            "Call today's Commodore BBSes over the internet: terminal programs dial \
+             ATDT host:port or an entry of the phone book. User port: 300-2400 baud \
+             (KERNAL OPEN 2,2, most terminal programs). SwiftLink: up to 38400 baud \
+             (CCGMS, Novaterm, Striketerm).",
+            &labels,
+            cur,
+        ) {
+            cfg.modem.interface = ifaces[i].0.into();
+            self.modem_changed(cfg);
+        }
+        if let Some(m) = &v.status.modem {
+            let link = match &m.link {
+                crate::modem_net::Link::Idle => "on hook".to_string(),
+                crate::modem_net::Link::Dialing(n) => format!("dialing {n}"),
+                crate::modem_net::Link::Connected(n) => {
+                    format!("{n} · {} baud", m.baud)
+                }
+            };
+            r.info("Line", &link);
+        }
+        if let Some(on) = r.toggle(
+            "Modem sounds",
+            "Dial tone, dialing and the handshake of a real modem.",
+            cfg.modem.sound,
+        ) {
+            cfg.modem.sound = on;
+            self.modem_changed(cfg);
+        }
+        if r.action(
+            "Start terminal",
+            "badline's own PETSCII terminal with the phone book: switches the modem to \
+             SwiftLink $DE00 and restarts the C64. RETURN dials, F1 hangs up.",
+            "",
+        ) {
+            if cfg.modem.interface != "swiftlink" {
+                cfg.modem.interface = "swiftlink".into();
+                self.modem_changed(cfg);
+            }
+            let book = cfg.modem.phonebook.clone();
+            self.guarded(
+                v.status,
+                &[],
+                false,
+                false,
+                Pending::Emu(Cmd::Terminal(book)),
+            );
+            if self.prompt.is_none() {
+                self.open = false;
+            }
+        }
+        if r.go(
+            "Phone book",
+            "BBSes the terminal programs can dial by number (ATDT 1 = first entry).",
+            &format!("{} entries", cfg.modem.phonebook.len()),
+        ) {
+            menu.open(Sub::PhoneBook);
+        }
+    }
+
+    fn modem_changed(&mut self, cfg: &Config) {
+        self.emu(Cmd::Modem(
+            cfg.modem.interface(),
+            cfg.modem.phonebook.clone(),
+            cfg.modem.sound,
+        ));
+        self.config();
+    }
+
+    fn phone_book(&mut self, r: &mut Rows, menu: &mut Menu, cfg: &mut Config, _v: &View) {
+        r.section("PHONE BOOK");
+        let mut open = None;
+        for (i, e) in cfg.modem.phonebook.iter().enumerate() {
+            let name = if e.name.is_empty() {
+                "(no name)"
+            } else {
+                &e.name
+            };
+            if r.item(
+                &format!("{:>2}  {name}", i + 1),
+                &e.host,
+                "RETURN edits the entry. Terminal programs dial it with ATDT and its \
+                 number.",
+                false,
+            ) == Act::Accept
+            {
+                open = Some(i);
+            }
+        }
+        if let Some(i) = open {
+            menu.open(Sub::Phone(i));
+        }
+        r.space();
+        if r.action("Add an entry", "A new BBS at the end of the list.", "") {
+            cfg.modem.phonebook.push(crate::modem_net::Entry {
+                name: String::new(),
+                host: String::new(),
+                number: String::new(),
+            });
+            let i = cfg.modem.phonebook.len() - 1;
+            menu.open(Sub::Phone(i));
+        }
+    }
+
+    fn phone_entry(
+        &mut self,
+        r: &mut Rows,
+        menu: &mut Menu,
+        cfg: &mut Config,
+        _v: &View,
+        i: usize,
+    ) {
+        let Some(e) = cfg.modem.phonebook.get_mut(i) else {
+            menu.close_sub();
+            return;
+        };
+        r.section(&format!("ENTRY {}", i + 1));
+        let mut changed = r.text(
+            "Name",
+            "Shown in the terminal's list.",
+            &mut e.name,
+            "(none)",
+        );
+        changed |= r.text(
+            "Address",
+            "host or host:port of the telnet BBS (port 23 when missing).",
+            &mut e.host,
+            "(none)",
+        );
+        changed |= r.text(
+            "Number",
+            "Optional: a phone number that dials this entry (ATDT 5551234).",
+            &mut e.number,
+            "(none)",
+        );
+        r.space();
+        if r.action(
+            "Remove this entry",
+            "Takes the entry out of the phone book.",
+            "",
+        ) {
+            cfg.modem.phonebook.remove(i);
+            menu.close_sub();
+            changed = true;
+        }
+        if changed {
+            self.modem_changed(cfg);
+        }
+    }
+
+    pub(super) fn tab_video(&mut self, r: &mut Rows, _menu: &mut Menu, cfg: &mut Config, v: &View) {
+        r.section("PICTURE");
+        let looks: Vec<&str> = crate::gui::crt::PRESETS.iter().map(|p| p.1).collect();
+        let cur = crate::gui::crt::PRESETS
+            .iter()
+            .position(|p| p.0 == cfg.video.crt)
+            .unwrap_or(0);
+        let help = match crate::gui::crt::PRESETS[cur].0 {
+            "off" => "Sharp pixels, as the VIC-II draws them.",
+            "1084s" => {
+                "Commodore 1084S monitor on S-Video: fine scanlines, slot mask, a little glow."
+            }
+            "tv" => "CRT television on composite: softer, colour fringes, curved.",
+            "pvm" => "Studio monitor: very sharp, strong scanlines, aperture grille.",
+            _ => "Light scanlines, no mask – for small displays.",
+        };
+        let key = self.chord(cfg, Hot::CycleCrt);
+        if let Some(i) = r.choice("Look", &format!("{help}  Hotkey {key}"), &looks, cur) {
+            cfg.video.crt = crate::gui::crt::PRESETS[i].0.into();
+            r.peek = true;
+            self.config();
+        }
+        let crops = [
+            ("visible", "Visible 384×272"),
+            ("full", "Full 504×312"),
+            ("window", "Screen 320×200"),
+            ("smart", "Smart"),
+        ];
+        let cur = crops
+            .iter()
+            .position(|c| c.0 == cfg.video.crop)
+            .unwrap_or(0);
+        let labels: Vec<&str> = crops.iter().map(|c| c.1).collect();
+        if let Some(i) = r.choice(
+            "Picture area",
+            "Visible: what a monitor shows. Full: the whole signal. Screen: only the \
+             text area. Smart: the screen plus whatever the program draws into the \
+             border, adjusted smoothly.",
+            &labels,
+            cur,
+        ) {
+            cfg.video.crop = crops[i].0.into();
+            r.peek = true;
+            self.config();
+        }
+        let aspect = crate::gui::geometry::aspect(v.status.model);
+        if let Some(i) = r.choice(
+            "Shape",
+            &format!(
+                "True pixels: the C64's own pixel aspect ({aspect:.3}), round circles. \
+                 4:3: stretched like most TVs showed it."
+            ),
+            &["True pixels", "4:3"],
+            cfg.video.force_43 as usize,
+        ) {
+            cfg.video.force_43 = i == 1;
+            r.peek = true;
+            self.config();
+        }
+        if let Some(i) = r.choice(
+            "Size",
+            "Fill: as large as the window allows. Whole multiples: every C64 pixel \
+             the same size (black bars around).",
+            &["Fill the window", "Whole multiples"],
+            cfg.video.integer_scale as usize,
+        ) {
+            cfg.video.integer_scale = i == 1;
+            r.peek = true;
+            self.config();
+        }
+        let names = badline_core::c64::palette::NAMES;
+        let cur = names
+            .iter()
+            .position(|&n| n == cfg.video.palette)
+            .unwrap_or(0);
+        if let Some(i) = r.choice(
+            "Colours",
+            "Colodore: measured colours of a real C64 (PAL or NTSC, as the machine). \
+             Colodore NTSC: always the NTSC colours. Pepto: the classic palette.",
+            &["Colodore", "Colodore NTSC", "Pepto"],
+            cur,
+        ) {
+            cfg.video.palette = names[i].into();
+            r.peek = true;
+            self.config();
+        }
+        let key = self.chord(cfg, Hot::Fullscreen);
+        if let Some(_on) = r.toggle("Fullscreen", &format!("Hotkey {key}"), v.fullscreen) {
+            self.actions.push(Action::Fullscreen);
+        }
+
+        r.section("SMOOTH MOTION");
+        if let Some(on) = r.toggle(
+            "Anti-Micro-Stuttering",
+            "When the display's refresh rate does not fit 50 Hz, neighbouring frames are \
+             blended so motion stays even.",
+            cfg.video.anti_stutter,
+        ) {
+            cfg.video.anti_stutter = on;
+            self.config();
+        }
+        if let Some(on) = r.toggle(
+            "Switch display mode",
+            "While badline's window is on a display, that display runs the mode that \
+             shows every C64 frame evenly (50 Hz, 100 Hz …), also one it does not \
+             list when its range allows it. Back to the old mode on another display, \
+             minimised, paused or when badline quits.",
+            cfg.display.auto_mode,
+        ) {
+            cfg.display.auto_mode = on;
+            self.config();
+        }
+        let key = self.chord(cfg, Hot::Bfi);
+        if let Some(on) = r.toggle(
+            "Black frame insertion",
+            &format!(
+                "Sharper motion like a CRT, but darker – and it flickers at 50 Hz: stop if \
+                 it strains your eyes. Needs a fixed 100 Hz+ display. Hotkey {key}"
+            ),
+            cfg.display.bfi,
+        ) {
+            cfg.display.bfi = on;
+            self.actions.push(Action::Bfi);
+            self.config();
+        }
+        if cfg.display.bfi {
+            let c = cfg.display.bfi_compensation;
+            if let Some(n) = r.slider(
+                "  Brightness",
+                "100 % gives back what the black refreshes take. Slow (VA) panels lose \
+                 more – up to 200 % helps there; bright colours then clip.",
+                c,
+                (0.0, 2.0, 0.1),
+                &format!("{:.0} %", c * 100.0),
+            ) {
+                cfg.display.bfi_compensation = n;
+                self.config();
+            }
+            if let Some(on) = r.toggle(
+                "  Rolling scan",
+                "From 200 Hz: lights the picture in bands like a CRT beam (experimental).",
+                cfg.display.rolling_scan,
+            ) {
+                cfg.display.rolling_scan = on;
+                self.config();
+            }
+        }
+        let key = self.chord(cfg, Hot::DisplaySetup);
+        if r.action(
+            "Display setup",
+            &format!(
+                "Test picture: compare the ways to show 50 Hz on this display and tune \
+                 the latency. Hotkey {key}"
+            ),
+            v.sync,
+        ) {
+            self.actions.push(Action::DisplaySetup);
+        }
+        if let Some(on) = r.toggle(
+            "Suggest the setup",
+            "Offer the display setup when the picture is not smooth.",
+            cfg.display.setup_prompt,
+        ) {
+            cfg.display.setup_prompt = on;
+            self.config();
+        }
+
+        r.section("ON SCREEN");
+        if let Some(on) = r.toggle(
+            "Status line",
+            "Drives, tape, ports, speed and fps in the border at the bottom.",
+            cfg.video.status_line,
+        ) {
+            cfg.video.status_line = on;
+            self.config();
+        }
+        if let Some(on) = r.toggle(
+            "Messages",
+            "Short messages, warp and pause at the top left of the picture.",
+            cfg.video.osd,
+        ) {
+            cfg.video.osd = on;
+            self.config();
+        }
+        let key = self.chord(cfg, Hot::Telemetry);
+        if let Some(on) = r.toggle(
+            "Display telemetry",
+            &format!("Strategy, rates, jitter, speed and audio at the top right. Hotkey {key}"),
+            cfg.video.telemetry,
+        ) {
+            cfg.video.telemetry = on;
+            self.config();
+        }
+
+        r.section("SAVE PICTURES");
+        let key = self.chord(cfg, Hot::Screenshot);
+        if r.action(
+            "Screenshot",
+            &format!("A PNG of the picture area chosen above. Hotkey {key}"),
+            "",
+        ) {
+            self.actions.push(Action::Screenshot);
+        }
+        let key = self.chord(cfg, Hot::Rip);
+        if r.action(
+            "Rip graphics and music",
+            &format!(
+                "Watches the program for 10 s and saves its character sets, bitmaps, \
+                 sprites and music (PSID) into a rip-… folder. Hotkey {key}"
+            ),
+            "",
+        ) {
+            self.actions.push(Action::Rip);
+        }
+        let mut dir = cfg.video.screenshot_dir().display().to_string();
+        if r.text(
+            "Folder",
+            "Where screenshots and rips go. Empty = the default folder.",
+            &mut dir,
+            "",
+        ) {
+            let d = dir.trim();
+            cfg.video.screenshot_dir = (!d.is_empty()).then(|| PathBuf::from(d));
+            self.config();
+        }
+    }
+
+    pub(super) fn tab_audio(&mut self, r: &mut Rows, _menu: &mut Menu, cfg: &mut Config, v: &View) {
+        r.section("SOUND");
+        if !v.status.has_audio {
+            r.info_color("Audio device", "none – running silent", WARN);
+        }
+        let vol = cfg.audio.volume.min(100) as f32;
+        if let Some(n) = r.slider(
+            "Volume",
+            "Volume of the C64's sound.",
+            vol,
+            (0.0, 100.0, 5.0),
+            &format!("{vol:.0} %"),
+        ) {
+            cfg.audio.volume = n as u8;
+            self.emu(Cmd::Volume(volume(cfg)));
+            self.config();
+        }
+        let key = self.chord(cfg, Hot::Mute);
+        if let Some(on) = r.toggle("Mute", &format!("Hotkey {key}"), cfg.audio.mute) {
+            cfg.audio.mute = on;
+            self.emu(Cmd::Volume(volume(cfg)));
+            self.config();
+        }
+        let boards = [
+            (Board::Auto, "Auto"),
+            (Board::B250407, "250407 – breadbin"),
+            (Board::B250469, "250469 – C64C"),
+            (Board::Off, "Off – raw chip"),
+        ];
+        let b = cfg.audio.board();
+        let cur = boards.iter().position(|x| x.0 == b).unwrap_or(0);
+        let labels: Vec<&str> = boards.iter().map(|x| x.1).collect();
+        if let Some(i) = r.choice(
+            "Output stage",
+            "The C64 board between the SID and the A/V jack shapes the sound. Auto: \
+             the board that came with the SID chip.",
+            &labels,
+            cur,
+        ) {
+            let b = boards[i].0;
+            cfg.audio.board = b.name().into();
+            self.emu(Cmd::Board(b));
+            self.config();
+        }
+        if let Some(on) = r.toggle(
+            "Digi boost",
+            "8580 mod that makes samples played through the volume register audible.",
+            cfg.audio.digiboost,
+        ) {
+            cfg.audio.digiboost = on;
+            self.emu(Cmd::Digiboost(on));
+            self.config();
+        }
+        if let Some(on) = r.toggle(
+            "Keep the pitch",
+            "A display lock can run the C64 up to 1 % slow or fast. Off: the music plays \
+             that much lower/higher. On: a time stretch keeps the pitch (~20 ms more \
+             latency).",
+            cfg.audio.keep_pitch,
+        ) {
+            cfg.audio.keep_pitch = on;
+            self.emu(Cmd::KeepPitch(on));
+            self.config();
+        }
+        r.section("NOW");
+        let st = v.status;
+        let ms = st.fill as f32 * 1000.0 / st.audio_rate.max(1) as f32;
+        let dev = (st.rate as f64 / st.audio_rate.max(1) as f64 - 1.0) * 100.0;
+        r.info("Rate", &format!("{} Hz {dev:+.2} %", st.audio_rate));
+        r.info("Buffer", &format!("{ms:.1} ms"));
+        r.info("Underruns", &st.underruns.to_string());
+    }
+
+    pub(super) fn tab_input(&mut self, r: &mut Rows, menu: &mut Menu, cfg: &mut Config, v: &View) {
+        match menu.sub() {
+            Sub::Hotkeys => return self.hotkeys(r, menu, cfg),
+            Sub::Keymap => return self.keymap_page(r, cfg),
+            _ => {}
+        }
+        r.section("JOYSTICKS");
+        for port in 0..2 {
+            let pad = (0..v.pads.len().min(2))
+                .find(|&n| crate::gui::pads::port_of_pad(n, cfg.input.swap_ports) == port);
+            let mut s = pad.map_or("—".to_string(), |n| format!("Pad {}", n + 1));
+            if cfg.input.numpad_joystick
+                && cfg.input.keyboard != KeyboardMode::Keyrah
+                && crate::gui::pads::port_of_pad(0, cfg.input.swap_ports) == port
+            {
+                s.push_str(" + numpad");
+            }
+            r.info(&format!("Port {}", port + 1), &s);
+        }
+        let key = self.chord(cfg, Hot::SwapPorts);
+        if let Some(on) = r.toggle(
+            "Swap ports",
+            &format!(
+                "Normally pad 1 plays in port 2 (most games) and pad 2 in port 1. \
+                 Hotkey {key}"
+            ),
+            cfg.input.swap_ports,
+        ) {
+            cfg.input.swap_ports = on;
+            self.config();
+        }
+        let keyrah = cfg.input.keyboard == KeyboardMode::Keyrah;
+        if let Some(on) = r.toggle_on(
+            "Numpad joystick",
+            "Numpad 8/2/4/6 and the diagonals move, 5, 0 or right Ctrl fire – in the \
+             port of pad 1.",
+            cfg.input.numpad_joystick,
+            !keyrah,
+        ) {
+            cfg.input.numpad_joystick = on;
+            self.config();
+        }
+        let names = badline_core::c64::input::PotDevice::NAMES;
+        let labels = ["Joystick only", "Paddles", "Mouse 1351", "Koala Pad"];
+        for port in 0..2 {
+            let cur = names
+                .iter()
+                .position(|&n| n == cfg.input.port_devices[port])
+                .unwrap_or(0);
+            if let Some(i) = r.choice(
+                &format!("Port {} device", port + 1),
+                "Plugged in next to the joystick. A mouse, paddles or the Koala Pad \
+                 follow the PC mouse once you click into the picture.",
+                &labels[..names.len().min(labels.len())],
+                cur,
+            ) {
+                cfg.input.port_devices[port] = names[i].to_string();
+                self.emu(Cmd::PortDevice(port, cfg.input.port_device(port)));
+                self.config();
+            }
+        }
+        if (0..2).any(|p| crate::gui::mouse::drives(&cfg.input.port_device(p))) {
+            let s = cfg.input.mouse_speed as f32;
+            let key = self.chord(cfg, Hot::MouseCapture);
+            if let Some(n) = r.slider(
+                "Mouse speed",
+                &format!(
+                    "Click into the picture to capture the mouse (1351: buttons = fire / \
+                     up; paddles: x = A, y = B). Middle click or {key} releases it."
+                ),
+                s,
+                (25.0, 400.0, 25.0),
+                &format!("{s:.0} %"),
+            ) {
+                cfg.input.mouse_speed = n as u16;
+                self.config();
+            }
+        }
+        if v.pads.is_empty() {
+            r.info("Gamepads", "none connected");
+        }
+        for (n, name) in v.pads.iter().enumerate() {
+            r.info(&format!("Pad {}", n + 1), name);
+        }
+
+        r.section("KEYBOARD");
+        let modes: Vec<&str> = KeyboardMode::ALL.iter().map(|m| m.label()).collect();
+        let cur = KeyboardMode::ALL
+            .iter()
+            .position(|&m| m == cfg.input.keyboard)
+            .unwrap_or(0);
+        if let Some(i) = r.choice(
+            "Keyboard",
+            "Symbolic: types what the PC key says (any layout). Positional: C64 keys in \
+             the places of a US PC keyboard. Keyrah V2: an original C64 keyboard.",
+            &modes,
+            cur,
+        ) {
+            cfg.input.keyboard = KeyboardMode::ALL[i];
+            self.config();
+        }
+        let n = cfg.keymap.get(cfg.input.keyboard).len();
+        if r.go(
+            "Keyboard mapping",
+            "Put C64 keys on other PC keys (mouse and keyboard).",
+            &if n == 0 {
+                "standard".to_string()
+            } else {
+                format!("{n} changed")
+            },
+        ) {
+            menu.open(Sub::Keymap);
+        }
+        if r.go(
+            "Hotkeys",
+            "Keys and pad buttons for warp, fullscreen, states, rewind …",
+            &format!("{} actions", Hot::ALL.len()),
+        ) {
+            menu.open(Sub::Hotkeys);
+        }
+    }
+
+    fn hotkeys(&mut self, r: &mut Rows, menu: &mut Menu, cfg: &mut Config) {
+        r.section("HOTKEYS");
+        if let Some(i) = menu.chosen("hotkey")
+            && let Some(h) = self.hot_menu
+        {
+            match i {
+                0 => self.capture = Some((h, false)),
+                1 => self.capture = Some((h, true)),
+                _ => {
+                    cfg.hotkeys.set_chords(h, Vec::new());
+                    cfg.hotkeys.set_pad(h, String::new());
+                    self.config();
+                }
+            }
+        }
+        for h in Hot::ALL {
+            let waiting = |pad| self.capture == Some((h, pad));
+            let keys = if waiting(false) {
+                "press a key … (ESC cancels)".to_string()
+            } else {
+                let k = cfg.hotkeys.chords(h).join(" / ");
+                if k.is_empty() { "–".into() } else { k }
+            };
+            let pad = if waiting(true) {
+                "press a pad button …".to_string()
+            } else {
+                match cfg.hotkeys.pad_button(h) {
+                    p if p.is_empty() => String::new(),
+                    p => format!("   pad {p}"),
+                }
+            };
+            match r.item(
+                h.label(),
+                &format!("{keys}{pad}"),
+                "RETURN: press the new key. More: pad button or remove.",
+                true,
+            ) {
+                Act::Accept => {
+                    self.capture = Some((h, false));
+                    self.map_capture = None;
+                }
+                Act::More => {
+                    self.hot_menu = Some(h);
+                    menu.popup(
+                        "hotkey",
+                        h.label(),
+                        vec![
+                            "Set the key".into(),
+                            "Set the pad button".into(),
+                            "Remove both".into(),
+                        ],
+                    );
+                }
+                _ => {}
+            }
+        }
+        r.space();
+        if r.action(
+            "Show the hotkeys at start",
+            "",
+            if cfg.ui.start_hints { "On" } else { "Off" },
+        ) {
+            cfg.ui.start_hints = !cfg.ui.start_hints;
+            self.config();
+        }
+        if r.action(
+            "Back to the defaults",
+            "All keys and pad buttons as shipped.",
+            "",
+        ) {
+            cfg.hotkeys.reset();
+            self.capture = None;
+            self.config();
+        }
+    }
+
+    /// Keymap overrides of the current keyboard mode (#16): click a C64 key in
+    /// the picture, then press the PC key that should type it.
+    fn keymap_page(&mut self, r: &mut Rows, cfg: &mut Config) {
+        use crate::gui::keymap::{C64_LAYOUT, parse_target};
+        use egui::{Align2, FontId, Rect, Sense, pos2, vec2};
+        let mode = cfg.input.keyboard;
+        r.section(&format!("{} KEYBOARD", mode.label().to_uppercase()));
+        let map = cfg.keymap.get(mode).clone();
+        // C64 keys an override points at (highlighted).
+        let used: Vec<String> = map
+            .values()
+            .map(|v| {
+                v.to_ascii_uppercase()
+                    .trim_start_matches("SHIFT+")
+                    .to_string()
+            })
+            .collect();
+        let m = r.m;
+        let avail = r.ui.available_width() - m.ch;
+        let unit = (avail / 16.5).min(m.row * 1.3).floor();
+        let key_h = (unit * 0.85).floor();
+        let font = FontId::new((m.body * 0.8).min(unit * 0.45), super::menu::body_family());
+        let (area, _) = r.ui.allocate_exact_size(
+            vec2(avail, C64_LAYOUT.len() as f32 * unit + m.body * 0.5),
+            Sense::hover(),
+        );
+        let p = r.ui.painter().clone();
+        let mut clicked = None;
+        for (row, keys) in C64_LAYOUT.iter().enumerate() {
+            let mut x = area.left() + m.ch * 0.5 + if keys.len() == 1 { unit * 3.0 } else { 0.0 };
+            let y = area.top() + row as f32 * unit;
+            for &(name, label, w) in *keys {
+                let kr = Rect::from_min_size(pos2(x, y), vec2(unit * w - 3.0, key_h));
+                x += unit * w;
+                let target = if self.map_shift && name != "RESTORE" {
+                    format!("SHIFT+{name}")
+                } else {
+                    name.to_string()
+                };
+                let resp =
+                    r.ui.interact(kr, r.ui.scope_id().with(("key", name)), Sense::click());
+                let waiting = self.map_capture.as_deref() == Some(target.as_str());
+                let (fill, fg) = if waiting {
+                    (super::menu::LABEL, super::menu::SCREEN)
+                } else if resp.hovered() {
+                    (super::menu::LINE, TEXT)
+                } else if used.iter().any(|u| u == name) {
+                    (super::menu::SCREEN, WARN)
+                } else {
+                    (super::menu::SCREEN, TEXT)
+                };
+                p.rect_filled(kr, 0.0, fill);
+                p.rect_stroke(kr, 0.0, (1.0, super::menu::LABEL), egui::StrokeKind::Inside);
+                p.text(kr.center(), Align2::CENTER_CENTER, label, font.clone(), fg);
+                if resp.clicked() {
+                    clicked = Some(target);
+                }
+            }
+        }
+        if let Some(t) = clicked {
+            self.capture = None;
+            self.map_capture = Some(t);
+        }
+        if let Some(t) = &self.map_capture {
+            let what = if t == "NONE" {
+                "switch off".to_string()
+            } else {
+                t.clone()
+            };
+            r.info_color(
+                "Waiting",
+                &format!("press the PC key for {what} … (ESC cancels)"),
+                WARN,
+            );
+        } else {
+            r.note(
+                "  Click a C64 key, then press the PC key that should type it.",
+                super::menu::SECTION,
+            );
+        }
+        if let Some(on) = r.toggle(
+            "With SHIFT",
+            "The clicked C64 key is typed together with SHIFT.",
+            self.map_shift,
+        ) {
+            self.map_shift = on;
+        }
+        if r.action(
+            "Switch a PC key off",
+            "The next PC key you press types nothing on the C64.",
+            "",
+        ) {
+            self.map_capture = Some("NONE".into());
+        }
+        let mut changed = false;
+        if !map.is_empty() {
+            r.section("CHANGED KEYS");
+            for (pc, target) in &map {
+                let ok = parse_target(target).is_some()
+                    && crate::gui::keymap::pc_key_by_name(pc).is_some();
+                let shown = if target.eq_ignore_ascii_case("none") {
+                    "(nothing)".to_string()
+                } else if ok {
+                    format!("→ {target}")
+                } else {
+                    format!("→ {target} (not understood, ignored)")
+                };
+                if r.item(pc, &shown, "RETURN removes this change.", false) == Act::Accept {
+                    cfg.keymap.get_mut(mode).remove(pc);
+                    changed = true;
+                }
+            }
+            if r.action(
+                "Back to the standard map",
+                "Removes all changes of this keyboard mode.",
+                "",
+            ) {
+                cfg.keymap.get_mut(mode).clear();
+                changed = true;
+            }
+        }
+        if changed {
+            self.config();
+        }
+    }
+
+    pub(super) fn tab_system(
+        &mut self,
+        r: &mut Rows,
+        _menu: &mut Menu,
+        cfg: &mut Config,
+        v: &View,
+    ) {
+        use crate::gui::syscheck::Level;
+        r.section("SYSTEM CHECK");
+        for c in v.checks {
+            let color = if c.level == Level::Ok { TEXT } else { WARN };
+            r.info_color(c.what, &c.detail, color);
+            if let Some(a) = c.advice {
+                r.note(&format!("  → {a}"), WARN);
+            }
+            if c.fetch_roms
+                && r.action(
+                    "  Download ROMs",
+                    "Fetches the stock KERNAL, BASIC, character and 1541 DOS ROMs \
+                     (checksum-verified).",
+                    "",
+                )
+            {
+                self.actions.push(Action::FetchRoms);
+            }
+        }
+
+        r.section("PERFORMANCE");
+        r.info("Display", &format!("{:.0} fps", v.fps));
+        r.info("Sync", v.sync);
+
+        r.section("BADLINE");
+        r.info("Version", crate::update::CURRENT);
+        let busy = matches!(
+            self.update,
+            UpdateView::Checking | UpdateView::Installing(_)
+        );
+        let status = match &self.update {
+            UpdateView::Idle => String::new(),
+            UpdateView::Checking => "checking …".into(),
+            UpdateView::Newest => "this is the newest version".into(),
+            UpdateView::Available { tag, .. } => format!("{tag} is available"),
+            UpdateView::Installing(tag) => format!("downloading {tag} …"),
+            UpdateView::Installed(tag) => format!("{tag} installed"),
+            UpdateView::Failed(e) => e.clone(),
+        };
+        if r.action_on(
+            "Check for updates",
+            "Asks github.com for the newest release – only when you choose this.",
+            &status,
+            !busy,
+        ) {
+            self.actions.push(Action::CheckUpdate);
+        }
+        match self.update.clone() {
+            UpdateView::Available { tag, page, can } => match can {
+                Ok(()) => {
+                    if r.action(
+                        &format!("Update to {tag}"),
+                        "Downloads, verifies and installs it; used from the next start.",
+                        "",
+                    ) {
+                        self.actions.push(Action::InstallUpdate);
+                    }
+                }
+                Err(why) => r.note(
+                    &format!(
+                        "Not updating itself: {why}. Update it the way it was installed, \
+                         or download it from {page}"
+                    ),
+                    WARN,
+                ),
+            },
+            UpdateView::Installed(_)
+                if r.action("Restart now", "Quits and starts the new version.", "") =>
+            {
+                self.actions.push(Action::RestartUpdated);
+            }
+            _ => {}
+        }
+        if cfg!(target_os = "linux")
+            && let Some(on) = r.toggle(
+                "In the app menu",
+                "~/.local/share/applications/badline.desktop and the icon.",
+                cfg.ui.app_menu,
+            )
+        {
+            cfg.ui.app_menu = on;
+            self.actions.push(Action::AppMenu);
+            self.config();
+        }
+        if let Some(on) = r.toggle(
+            "Hotkeys at start",
+            "A card with the most important hotkeys for a few seconds after the start.",
+            cfg.ui.start_hints,
+        ) {
+            cfg.ui.start_hints = on;
+            self.config();
+        }
+        r.space();
+        if r.action(
+            "Quit badline",
+            "Asks first when disks, tape or flash have unsaved changes.",
+            "",
+        ) {
+            self.request_quit(v.status);
+        }
+    }
+
+    /// The first chord of a hotkey, for help texts ("its hotkey" when unbound).
+    pub(super) fn chord(&self, cfg: &Config, h: Hot) -> String {
+        cfg.hotkeys
+            .chords(h)
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "(none)".into())
+    }
+
+    pub(super) fn config(&mut self) {
+        self.actions.push(Action::Config);
+    }
+}
