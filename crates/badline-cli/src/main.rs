@@ -188,6 +188,10 @@ enum Cmd {
         /// After the run, save the tape (with everything recorded) as TAP v1.
         #[arg(long)]
         save_tap: Option<PathBuf>,
+        /// Modem (#77): userport, swiftlink ($DE00) or swiftlink-df; ATDT host:port
+        /// opens a TCP (telnet) connection while the run lasts.
+        #[arg(long, value_parser = ["userport", "swiftlink", "swiftlink-df"])]
+        modem: Option<String>,
         /// Resume from a savestate (.bls) instead of booting: the state holds the whole
         /// machine incl. ROMs, disks, cartridge and tape, so the machine setup options
         /// are refused. --prg/--type/--cycles and the --save-* options work as usual
@@ -468,6 +472,7 @@ fn main() -> ExitCode {
             tap,
             ideal_tape,
             save_tap,
+            modem,
             load_state,
             save_state,
             rip,
@@ -517,6 +522,9 @@ fn main() -> ExitCode {
                     tap,
                     ideal_tape,
                     save_tap,
+                    modem: modem
+                        .as_deref()
+                        .and_then(badline_core::c64::modem::Interface::from_name),
                     load_state,
                     save_state,
                     vic,
@@ -745,6 +753,7 @@ struct DiskOpts {
     tap: Option<PathBuf>,
     ideal_tape: bool,
     save_tap: Option<PathBuf>,
+    modem: Option<badline_core::c64::modem::Interface>,
     load_state: Option<PathBuf>,
     save_state: Option<PathBuf>,
     vic: VicModel,
@@ -776,6 +785,9 @@ fn c64(
         }
         None => boot_c64(cart, roms_dir, sid_ports, disk)?,
     };
+    if disk.modem.is_some() {
+        m.set_modem(disk.modem);
+    }
     let mut typed = text.map(|t| t.replace("\\n", "\n")).unwrap_or_default();
     if let Some((path, entry)) = prg {
         let data = if path.to_ascii_lowercase().ends_with(".t64") {
@@ -794,8 +806,23 @@ fn c64(
     if !typed.is_empty() && !m.type_text(&typed, 50_000_000) {
         return Err("keyboard buffer not consumed (is BASIC waiting for input?)".into());
     }
+    let mut net = m
+        .modem()
+        .is_some()
+        .then(|| badline_cli::modem_net::NetModem::new(Vec::new()));
     match wav {
-        None => m.run_cycles(cycles),
+        None if net.is_none() => m.run_cycles(cycles),
+        None => {
+            let mut left = cycles;
+            while left > 0 {
+                let n = left.min(19_656);
+                m.run_cycles(n);
+                for note in net.as_mut().unwrap().pump(&mut m) {
+                    eprintln!("{note}");
+                }
+                left -= n;
+            }
+        }
         Some((path, rate)) => {
             m.set_audio_rate(rate);
             let mut samples = Vec::new();
@@ -804,6 +831,11 @@ fn c64(
                 let n = left.min(19_656);
                 m.run_cycles(n);
                 samples.extend(m.take_audio());
+                if let Some(net) = &mut net {
+                    for note in net.pump(&mut m) {
+                        eprintln!("{note}");
+                    }
+                }
                 left -= n;
             }
             std::fs::write(path, badline_cli::audio::wav_f32(&samples, rate))

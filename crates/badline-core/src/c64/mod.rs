@@ -9,6 +9,7 @@ pub mod flash;
 pub mod input;
 pub mod kernal;
 pub mod lag;
+pub mod modem;
 pub mod palette;
 pub mod pla;
 pub mod port;
@@ -82,7 +83,12 @@ pub struct C64Bus {
     /// Datasette on the cassette port and the next cycle it needs service
     /// (`u64::MAX` while nothing moves).
     pub tape: Box<datasette::Datasette>,
+    /// Next cycle the datasette or the modem needs service (`u64::MAX` = none).
     tape_next: u64,
+    /// Modem on the user port or as a SwiftLink cartridge (#77).
+    pub modem: Option<Box<modem::Modem>>,
+    /// The modem's ACIA pulls NMI.
+    modem_nmi: bool,
     /// One C64 cycle in drive time base units (PAL/NTSC, follows the VIC model; not
     /// saved, see [`C64::apply_clock`]).
     cycle_units: u64,
@@ -140,6 +146,8 @@ impl C64Bus {
             map: pla::decode(Lines::from_mode(31)),
             tape: Box::default(),
             tape_next: u64::MAX,
+            modem: None,
+            modem_nmi: false,
             cycle_units: drive::C64_CYCLE_UNITS,
             iec_toggles: 0,
         };
@@ -149,8 +157,10 @@ impl C64Bus {
 
     /// Recompute the datasette's next event and sense line after a change.
     pub(crate) fn tape_sync(&mut self) {
-        self.tape_next = self.tape.next_event();
+        let modem = self.modem.as_ref().map_or(u64::MAX, |m| m.next);
+        self.tape_next = self.tape.next_event().min(modem);
         self.port.cassette_sense = self.tape.sense();
+        self.modem_nmi = self.modem.as_ref().is_some_and(|m| m.nmi);
     }
 
     /// Datasette event due in cycle `now` (before the CPU access): read pulses go
@@ -159,11 +169,28 @@ impl C64Bus {
     #[inline(never)]
     fn tape_service(&mut self) {
         let now = self.now;
-        if self.tape.service(now) > 0 {
+        if now >= self.tape.next_event() && self.tape.service(now) > 0 {
             self.cia1.sync(now);
             self.cia1.flag();
         }
+        if let Some(m) = &mut self.modem
+            && now >= m.next
+            && m.service(now)
+        {
+            // RXD start bit on the user port: FLAG of CIA2.
+            self.cia2.sync(now);
+            self.cia2.flag();
+        }
         self.tape_sync();
+    }
+
+    /// The modem's ACIA, if it answers at `addr` (I/O1/I/O2, mirrored every 4 bytes).
+    #[inline]
+    fn acia_at(&self, addr: u16) -> bool {
+        self.modem
+            .as_ref()
+            .and_then(|m| m.iface.acia_page())
+            .is_some_and(|p| addr & 0xFF00 == p)
     }
 
     pub fn lines(&self) -> Lines {
@@ -345,6 +372,11 @@ impl C64Bus {
             (1, 0) => Some(self.cia1_pins().0),
             (1, 1) => Some(self.cia1_pins().1),
             (2, 0) => Some(self.cia2_pa_pins()),
+            (2, 1) => self
+                .modem
+                .as_ref()
+                .filter(|m| m.iface == modem::Interface::Userport)
+                .map(|m| self.cia2.peek_at(1, self.now) & m.pb_pins()),
             _ => None,
         }
     }
@@ -379,6 +411,7 @@ impl C64Bus {
                 .cia_port(2, reg)
                 .unwrap_or_else(|| self.cia2.peek_at(reg, self.now)),
             // I/O1, I/O2: cartridge area, open bus where the cartridge drives nothing.
+            _ if self.acia_at(addr) => self.modem.as_ref().unwrap().acia_peek(addr as u8),
             _ => self.cart_peek(Target::Io, addr),
         }
     }
@@ -408,12 +441,29 @@ impl C64Bus {
                     self.sync_drives_write();
                     let old = self.cia2.pa_out();
                     self.cia2.write(reg, value);
-                    if (old ^ self.cia2.pa_out()) & 0x38 != 0 {
+                    let new = self.cia2.pa_out();
+                    if (old ^ new) & 0x38 != 0 {
                         self.iec_toggles = self.iec_toggles.wrapping_add(1);
+                    }
+                    if (old ^ new) & 0x04 != 0
+                        && let Some(m) = &mut self.modem
+                        && m.iface == modem::Interface::Userport
+                    {
+                        // PA2 = TXD; the new level counts from the next cycle.
+                        m.txd(new & 0x04 != 0, self.now + 1);
+                        self.tape_sync();
                     }
                 } else {
                     self.cia2.write(reg, value)
                 }
+            }
+            _ if self.acia_at(addr) => {
+                let now = self.now;
+                self.modem
+                    .as_mut()
+                    .unwrap()
+                    .acia_write(addr as u8, value, now);
+                self.tape_sync();
             }
             _ => self.cart_write(Target::Io, addr, value),
         }
@@ -536,6 +586,12 @@ impl C64Bus {
                 self.cia2.sync(self.now);
                 self.cia2.read(reg)
             };
+        }
+        if addr >= 0xDE00 && self.acia_at(addr) && self.map.read[0xD] == Target::Io {
+            let now = self.now;
+            let v = self.modem.as_mut().unwrap().acia_read(addr as u8, now);
+            self.tape_sync();
+            return v;
         }
         if addr >= 0xDE00 && self.cart.is_some() && self.map.read[0xD] == Target::Io {
             return self.cart_read_io(addr);
@@ -701,6 +757,72 @@ impl C64 {
             self.bus.sid.set_clock(t.clock_hz as u64);
         }
         self.bus.tape.set_clock(t.clock_hz as u64, switch);
+        if let Some(m) = &mut self.bus.modem {
+            m.set_clock(t.clock_hz);
+        }
+        self.bus.tape_sync();
+    }
+
+    /// Attach a modem (#77) or remove it (`None`; the host drops its connection).
+    pub fn set_modem(&mut self, iface: Option<modem::Interface>) {
+        self.bus.modem =
+            iface.map(|i| Box::new(modem::Modem::new(i, self.bus.vic.timing().clock_hz)));
+        self.bus.tape_sync();
+    }
+
+    /// Take the modem out (it survives a power cycle with its connection).
+    pub fn take_modem(&mut self) -> Option<Box<modem::Modem>> {
+        let m = self.bus.modem.take();
+        self.bus.tape_sync();
+        m
+    }
+
+    /// Plug a modem taken from another machine back in.
+    pub fn put_modem(&mut self, m: Option<Box<modem::Modem>>) {
+        self.bus.modem = m;
+        let hz = self.bus.vic.timing().clock_hz;
+        if let Some(m) = &mut self.bus.modem {
+            m.set_clock(hz);
+        }
+        self.bus.tape_sync();
+    }
+
+    pub fn modem(&self) -> Option<&modem::Modem> {
+        self.bus.modem.as_deref()
+    }
+
+    /// What the modem wants from the host (dial, data, hang-up) since the last call.
+    pub fn modem_events(&mut self) -> Vec<modem::ModemEvent> {
+        self.bus
+            .modem
+            .as_mut()
+            .map_or_else(Vec::new, |m| m.take_events())
+    }
+
+    /// Host side of the modem: the dial result.
+    pub fn modem_connected(&mut self, result: Result<(), modem::DialFail>) {
+        let now = self.cpu.cycles;
+        if let Some(m) = &mut self.bus.modem {
+            m.connected(result, now);
+        }
+        self.bus.tape_sync();
+    }
+
+    /// Host side of the modem: data from the remote side.
+    pub fn modem_receive(&mut self, data: &[u8]) {
+        let now = self.cpu.cycles;
+        if let Some(m) = &mut self.bus.modem {
+            m.receive(data, now);
+        }
+        self.bus.tape_sync();
+    }
+
+    /// Host side of the modem: the remote side closed the connection.
+    pub fn modem_carrier_lost(&mut self) {
+        let now = self.cpu.cycles;
+        if let Some(m) = &mut self.bus.modem {
+            m.carrier_lost(now);
+        }
         self.bus.tape_sync();
     }
 
@@ -971,7 +1093,7 @@ impl C64 {
         }
         self.cpu.rdy = !self.bus.vic.ba_low;
         self.cpu.irq = self.bus.vic.irq() || self.bus.cia1.irq;
-        self.cpu.nmi = self.bus.cia2.irq || self.bus.input.restore;
+        self.cpu.nmi = self.bus.cia2.irq || self.bus.input.restore || self.bus.modem_nmi;
         self.cpu.tick(&mut self.bus);
         let lp = self
             .bus
@@ -1125,6 +1247,8 @@ impl C64 {
             map,
             tape,
             tape_next,
+            modem,
+            modem_nmi,
             cycle_units: _,
             iec_toggles: _,
         } = bus;
@@ -1165,6 +1289,12 @@ impl C64 {
         s.chunk(*b"IEC ", |s| iec.field(s));
         s.chunk(*b"CART", |s| cart.field(s));
         s.chunk(*b"TAPE", |s| tape.field(s));
+        if s.format() >= 6 {
+            s.chunk(*b"MODM", |s| {
+                modem.field(s);
+                modem_nmi.field(s);
+            });
+        }
     }
 }
 

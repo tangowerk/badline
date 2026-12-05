@@ -466,6 +466,57 @@ impl DisplayProfile {
     }
 }
 
+/// Modem (#77/#78): where it sits and the phone book for short numbers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModemConfig {
+    /// "off", "userport", "swiftlink" ($DE00) or "swiftlink-df" ($DF00).
+    pub interface: String,
+    /// Dial and handshake sounds when a call starts.
+    pub sound: bool,
+    pub phonebook: Vec<crate::modem_net::Entry>,
+}
+
+impl Default for ModemConfig {
+    fn default() -> Self {
+        ModemConfig {
+            interface: "off".into(),
+            sound: true,
+            phonebook: default_phonebook(),
+        }
+    }
+}
+
+/// Commodore telnet BBSes that answered on 2026-12-05 (Telnet BBS Guide listings;
+/// boards come and go – the phone book is the user's to edit).
+fn default_phonebook() -> Vec<crate::modem_net::Entry> {
+    [
+        ("Syd Bolton's PHII (C64 original)", "bbs.sydbolton.ca:6502"),
+        ("Cottonwood BBS (Color 64)", "cottonwoodbbs.dyndns.org:6502"),
+        ("Citadel 64 (Color 64)", "citadel64.thejlab.com:6400"),
+        ("The Cabin BBS (Color 64)", "thecabinbbs.com:6400"),
+        ("C64U Club (Color 64)", "c64u.club:6400"),
+        ("Word BBS", "wordbbs.hopto.org:64128"),
+        ("Tacopronto (40 columns)", "tacopronto.bbs.io:2064"),
+        ("Retro Campus", "bbs.retrocampus.com:23"),
+        ("Itchybutt (C128)", "itchybutt.org:6502"),
+        ("P2I Lab", "bbs.p2i-lab.com:6400"),
+    ]
+    .into_iter()
+    .map(|(name, host)| crate::modem_net::Entry {
+        name: name.into(),
+        host: host.into(),
+        number: String::new(),
+    })
+    .collect()
+}
+
+impl ModemConfig {
+    pub fn interface(&self) -> Option<badline_core::c64::modem::Interface> {
+        badline_core::c64::modem::Interface::from_name(&self.interface)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -479,6 +530,7 @@ pub struct Config {
     pub display: DisplayConfig,
     pub audio: AudioConfig,
     pub drives: DrivesConfig,
+    pub modem: ModemConfig,
     /// ROM directory chosen in the ROM dialog (else the usual lookup).
     pub roms: Option<PathBuf>,
     /// Most recent first.

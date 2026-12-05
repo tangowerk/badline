@@ -147,6 +147,8 @@ pub struct State {
     /// Embedded in the GUI: the machine is lent for each call ([`State::lend`]),
     /// it stays a C64, and the `display` tool reports the display telemetry.
     telemetry: Option<TelemetryFn>,
+    /// Network side of the modem (headless only; the GUI pumps its own).
+    net: crate::modem_net::NetModem,
 }
 
 /// An in-memory savestate with the host directories its virtual drives write back to.
@@ -169,6 +171,7 @@ impl State {
             host_dirs: [None, None],
             slots: std::collections::BTreeMap::new(),
             telemetry: None,
+            net: crate::modem_net::NetModem::new(Vec::new()),
         }
     }
 
@@ -248,12 +251,14 @@ impl State {
             "tools/call" => {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                self.pump_modem();
                 let r = if name == "screenshot" {
                     self.screenshot(&args)
                 } else {
                     self.call_tool(name, &args)
                         .map(|text| json!([{"type":"text","text":text}]))
                 };
+                self.pump_modem();
                 let r = match (r, self.sync_host_dirs()) {
                     (Ok(c), Ok(note)) if !note.is_empty() => {
                         let mut c = c;
@@ -563,6 +568,20 @@ impl State {
         self.attach_drive(device, dos)?;
         self.m.c64()?.insert_disk(device, Some(disk));
         Ok(format!("{path} inserted into drive {device}\n"))
+    }
+
+    /// Headless: exchange modem data with the network around each call.
+    fn pump_modem(&mut self) {
+        if self.telemetry.is_some() {
+            return;
+        }
+        if let Mach::C64(m) = &mut self.m
+            && m.modem().is_some()
+        {
+            for n in self.net.pump(m) {
+                eprintln!("{n}");
+            }
+        }
     }
 
     fn call_tool(&mut self, name: &str, a: &Value) -> Result<String, String> {
@@ -1019,6 +1038,43 @@ impl State {
                 return Ok(out);
             }
             "state" => return self.state_tool(a),
+            "modem" => {
+                use badline_core::c64::modem::Interface;
+                let m = self.m.c64()?;
+                if let Some(i) = a.get("interface").and_then(Value::as_str) {
+                    let iface = match i {
+                        "off" => None,
+                        o => Some(Interface::from_name(o).ok_or_else(|| {
+                            format!(
+                                "unknown interface {o} (off, userport, swiftlink, swiftlink-df)"
+                            )
+                        })?),
+                    };
+                    m.set_modem(iface);
+                    self.net.reset();
+                }
+                let m = self.m.c64()?;
+                return Ok(match m.modem() {
+                    None => "no modem\n".into(),
+                    Some(md) => {
+                        let link = match (&self.net.link, self.telemetry.is_some()) {
+                            (_, true) => "network: handled by the GUI".to_string(),
+                            (crate::modem_net::Link::Idle, _) => "on hook".into(),
+                            (crate::modem_net::Link::Dialing(n), _) => format!("dialing {n}"),
+                            (crate::modem_net::Link::Connected(n), _) => format!(
+                                "connected to {n} ({} bytes sent, {} received)",
+                                self.net.bytes.0, self.net.bytes.1
+                            ),
+                        };
+                        format!(
+                            "modem: {} at {} baud, carrier {}, {link}\n",
+                            md.iface.name(),
+                            md.baud,
+                            if md.carrier() { "on" } else { "off" }
+                        )
+                    }
+                });
+            }
             "tape" => {
                 use badline_core::c64::datasette::{Button, TapeConfig};
                 let m = self.m.c64()?;
@@ -1723,6 +1779,8 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"entry":{"type":"integer"},"device":{"type":"integer","enum":[8,9]}},"required":["path"]}},
         {"name":"cart","description":"C64 expansion-port cartridge: shows the plugged cartridge (type, banks, current bank, GAME/EXROM lines, unsaved flash changes); save=path writes EasyFlash/Retro Replay flash contents as a CRT (overwrite=true to replace an existing file, e.g. the loaded image); eject=true pulls it out and resets. Plug one in with load_file(.crt).",
          "inputSchema":{"type":"object","properties":{"eject":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"}}}},
+        {"name":"modem","description":"C64 modem (#77): interface = off | userport (RS-232 on the user port, KERNAL OPEN 2,2 / terminal programs, 300-2400 baud, the rate follows the program's AT) | swiftlink (6551 ACIA at $DE00, NMI, up to 38400) | swiftlink-df ($DF00). Hayes commands: ATDT host:port opens a TCP/telnet connection (port 23 if missing), +++ / ATH hang up. Data flows between tool calls (run cycles to let it arrive). Returns interface, rate, carrier and the connection.",
+         "inputSchema":{"type":"object","properties":{"interface":{"type":"string","enum":["off","userport","swiftlink","swiftlink-df"]}}}},
         {"name":"tape","description":"C64 datasette (C2N): press = play | record | stop | ffwd | rewind (keys are interlocked, stop releases); blank=true inserts an empty tape (for SAVE with record), eject=true removes the tape, rewind_start=true winds back to the start at once; save=path writes the tape incl. recordings as TAP v1 (overwrite=true for an existing file); ideal=true/false switches the motor ramps and wow & flutter off/on (default on). Always returns key, motor, position/length and counter. Insert an image with load_file(.tap).",
          "inputSchema":{"type":"object","properties":{"press":{"type":"string","enum":["play","record","stop","ffwd","rewind"]},"blank":{"type":"boolean"},"eject":{"type":"boolean"},"rewind_start":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"},"ideal":{"type":"boolean"}}}},
         {"name":"audio","description":"C64: run `seconds` (default 5) and record the SID output as a mono 16-bit WAV at `rate` Hz (default 48000) to `path` (default /tmp/badline-audio.wav); returns peak/RMS level.",

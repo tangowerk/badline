@@ -1617,6 +1617,8 @@ impl Ui {
             self.actions.push(Action::Config);
         }
         ui.add_space(10.0);
+        self.modem_section(ui, cfg, v);
+        ui.add_space(10.0);
         self.update_section(ui);
         if cfg!(target_os = "linux") {
             ui.add_space(6.0);
@@ -1631,6 +1633,119 @@ impl Ui {
     }
 
     /// Updates (#129): badline contacts GitHub only when this button is pressed.
+    /// Modem (#77) with phone book (#78): terminal programs dial `ATDT host:port` or
+    /// a phone book number/position; the call is a TCP (telnet) connection.
+    fn modem_section(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {
+        let link = v.status.modem.as_ref().map(|m| match &m.link {
+            crate::modem_net::Link::Idle => format!("{} · on hook", m.iface),
+            crate::modem_net::Link::Dialing(n) => format!("{} · dialing {n}", m.iface),
+            crate::modem_net::Link::Connected(n) => format!(
+                "{} · connected to {n} at {} baud · {} / {} bytes",
+                m.iface, m.baud, m.bytes.0, m.bytes.1
+            ),
+        });
+        heading(
+            ui,
+            "Modem",
+            link.as_deref()
+                .unwrap_or("ATDT host:port dials a telnet BBS"),
+        );
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Interface:");
+            for (name, label, tip) in [
+                ("off", "Off", "no modem"),
+                (
+                    "userport",
+                    "User port",
+                    "RS-232 on the user port, 300-2400 baud (KERNAL OPEN 2,2 and most \
+                     terminal programs); the rate follows the program's \"AT\"",
+                ),
+                (
+                    "swiftlink",
+                    "SwiftLink $DE00",
+                    "6551 ACIA cartridge, up to 38400 baud, interrupts on NMI \
+                     (CCGMS, Novaterm, Striketerm: SwiftLink at $DE00)",
+                ),
+                ("swiftlink-df", "$DF00", "SwiftLink at $DF00"),
+            ] {
+                if ui
+                    .add(egui::Button::selectable(
+                        cfg.modem.interface == name,
+                        px(label, 14.0),
+                    ))
+                    .on_hover_text(tip)
+                    .clicked()
+                    && cfg.modem.interface != name
+                {
+                    cfg.modem.interface = name.into();
+                    changed = true;
+                }
+            }
+        });
+        changed |= ui
+            .checkbox(&mut cfg.modem.sound, "Dial and handshake sounds")
+            .changed();
+        ui.label(
+            RichText::new(
+                "Phone book: ATDT 1 dials the first entry, or dial an entry's number. \
+                 Address = host or host:port (port 23 if missing).",
+            )
+            .color(MUTED)
+            .small(),
+        );
+        let mut remove = None;
+        egui::Grid::new("phonebook")
+            .num_columns(5)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                for (i, e) in cfg.modem.phonebook.iter_mut().enumerate() {
+                    ui.label(RichText::new(format!("{}", i + 1)).color(MUTED));
+                    changed |= ui
+                        .add_sized(
+                            [170.0, 20.0],
+                            egui::TextEdit::singleline(&mut e.name).hint_text("name"),
+                        )
+                        .lost_focus();
+                    changed |= ui
+                        .add_sized(
+                            [230.0, 20.0],
+                            egui::TextEdit::singleline(&mut e.host).hint_text("host:port"),
+                        )
+                        .lost_focus();
+                    changed |= ui
+                        .add_sized(
+                            [80.0, 20.0],
+                            egui::TextEdit::singleline(&mut e.number).hint_text("number"),
+                        )
+                        .lost_focus();
+                    if ui.small_button("×").on_hover_text("remove").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+        if let Some(i) = remove {
+            cfg.modem.phonebook.remove(i);
+            changed = true;
+        }
+        if ui.button(px("Add entry", 14.0)).clicked() {
+            cfg.modem.phonebook.push(crate::modem_net::Entry {
+                name: String::new(),
+                host: String::new(),
+                number: String::new(),
+            });
+        }
+        if changed {
+            self.emu(Cmd::Modem(
+                cfg.modem.interface(),
+                cfg.modem.phonebook.clone(),
+                cfg.modem.sound,
+            ));
+            self.actions.push(Action::Config);
+        }
+    }
+
     fn update_section(&mut self, ui: &mut egui::Ui) {
         heading(
             ui,
@@ -2400,6 +2515,21 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                             led(ui, t.motor as u8 as f32, 8.0);
                             ui.label(f(tape_text(t)));
                             ui.add_space(10.0);
+                        }
+                        if let Some(m) = &v.status.modem {
+                            let (on, text) = match &m.link {
+                                crate::modem_net::Link::Idle => (None, String::new()),
+                                crate::modem_net::Link::Dialing(n) => {
+                                    (Some(0.5), format!("dialing {n}"))
+                                }
+                                crate::modem_net::Link::Connected(n) => (Some(1.0), n.clone()),
+                            };
+                            if let Some(level) = on {
+                                led(ui, level, 8.0);
+                                let short: String = text.chars().take(24).collect();
+                                ui.label(f(format!("modem {short}")));
+                                ui.add_space(10.0);
+                            }
                         }
                         if let Some(m) = v.message.filter(|_| !cfg.video.osd) {
                             ui.add(

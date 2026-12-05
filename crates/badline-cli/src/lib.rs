@@ -9,6 +9,7 @@ pub mod fastloaders;
 pub mod gui;
 pub mod koala;
 pub mod mcp;
+pub mod modem_net;
 pub mod rip;
 pub mod roms;
 pub mod screenshot;
