@@ -158,10 +158,22 @@ pub struct Status {
     pub states_gen: u64,
     /// Name of the running program (window title), see `Emu::program_label`.
     pub program: Option<String>,
+    /// Modem (`None` = not attached).
+    pub modem: Option<ModemStatus>,
     /// Run-ahead frames in use (automatic or fixed).
     pub run_ahead: u32,
     /// Automatic run-ahead: level measured for the running program (to store).
     pub run_ahead_learned: Option<(String, u32)>,
+}
+
+/// Snapshot of the modem.
+#[derive(Clone, Debug, Default)]
+pub struct ModemStatus {
+    pub iface: &'static str,
+    pub baud: u32,
+    pub link: crate::modem_net::Link,
+    /// Bytes sent / received on this connection.
+    pub bytes: (u64, u64),
 }
 
 /// Snapshot of the datasette.
@@ -316,6 +328,12 @@ pub enum Cmd {
     LoadFile(u8, Vec<u8>),
     /// Output volume 0..=1 (0 = mute).
     Volume(f32),
+    /// Modem interface (`None` = off), phone book, sounds.
+    Modem(
+        Option<badline_core::c64::modem::Interface>,
+        Vec<crate::modem_net::Entry>,
+        bool,
+    ),
     /// An MCP request (POST body) on the running machine (`badline --mcp`); the
     /// response goes back through `reply`.
     Mcp(String, Sender<crate::mcp::HttpResponse>),
@@ -398,6 +416,10 @@ pub struct Setup {
     pub run_ahead_titles: std::collections::BTreeMap<String, u32>,
     /// Rewind buffer in seconds (#49, 0 = off).
     pub rewind_seconds: u32,
+    /// Modem (#77) and its phone book / sounds (#78).
+    pub modem: Option<badline_core::c64::modem::Interface>,
+    pub phonebook: Vec<crate::modem_net::Entry>,
+    pub modem_sound: bool,
 }
 
 /// What sits in a drive slot, carried across power cycles.
@@ -471,6 +493,9 @@ pub struct Emu {
     /// Time the frame-end work takes (pacing finishes the frame that much earlier).
     end_cost: EndCost,
     rewind: Rewind<C64>,
+    /// Network side of the modem and its pending sound samples.
+    net: crate::modem_net::NetModem,
+    modem_sfx: std::collections::VecDeque<f32>,
     rewinding: bool,
     rewind_t: Instant,
 }
@@ -481,6 +506,7 @@ impl Emu {
         let auto_warp = setup.auto_warp;
         let (run_ahead, rewind_seconds) = (setup.run_ahead, setup.rewind_seconds);
         let (ahead_auto, ahead_titles) = (setup.run_ahead_auto, setup.run_ahead_titles.clone());
+        let phonebook = setup.phonebook.clone();
         let latency = latency_samples(super::sound::PREFERRED_RATE);
         let audio = Audio::open(latency);
         let rate = audio.rate;
@@ -541,6 +567,8 @@ impl Emu {
             ahead_titles,
             end_cost: EndCost::default(),
             rewind: Rewind::new(rewind_seconds, 50.0),
+            net: crate::modem_net::NetModem::new(phonebook),
+            modem_sfx: std::collections::VecDeque::new(),
             rewinding: false,
             rewind_t: Instant::now(),
         };
@@ -847,8 +875,31 @@ impl Emu {
             n += 1;
         }
         self.c64.sync_drives();
+        // (Not while the display setup's test machine runs: the call stays up.)
+        if self.c64.modem().is_some()
+            || (self.parked.is_none() && self.net.link != crate::modem_net::Link::Idle)
+        {
+            for n in self.net.pump(&mut self.c64) {
+                self.shared.notice(n);
+            }
+            if let Some(cue) = self.net.cue.take()
+                && self.setup.modem_sound
+                && !self.warp
+            {
+                self.modem_sfx
+                    .extend(crate::modem_net::cue_sound(&cue, self.audio.rate));
+            }
+        }
+        if self.warp {
+            self.modem_sfx.clear();
+        }
         if !self.warp {
             let mut samples = self.c64.take_audio();
+            if !self.modem_sfx.is_empty() {
+                for s in &mut samples {
+                    *s += self.modem_sfx.pop_front().unwrap_or(0.0);
+                }
+            }
             if let Some(&s) = samples.last() {
                 self.last_sample = s;
             }
@@ -1056,6 +1107,12 @@ impl Emu {
             program: self.program_label(),
             run_ahead: self.ahead_frames(),
             run_ahead_learned: self.auto_ahead.learned(),
+            modem: self.c64.modem().map(|m| ModemStatus {
+                iface: m.iface.name(),
+                baud: m.baud,
+                link: self.net.link.clone(),
+                bytes: self.net.bytes,
+            }),
             ..Status::default()
         };
         for i in 0..2 {
@@ -1373,6 +1430,18 @@ impl Emu {
                 self.setup.volume = v.clamp(0.0, 1.0);
                 Ok(())
             }
+            Cmd::Modem(iface, book, sound) => {
+                self.setup.modem_sound = sound;
+                self.net.phonebook = book.clone();
+                self.setup.phonebook = book;
+                if iface != self.setup.modem {
+                    self.setup.modem = iface;
+                    self.c64.set_modem(iface);
+                    self.net.reset();
+                    self.modem_sfx.clear();
+                }
+                Ok(())
+            }
             Cmd::Mcp(body, reply) => {
                 let _ = reply.send(self.mcp_call(&body));
                 Ok(())
@@ -1600,9 +1669,17 @@ impl Emu {
         let cart = self.c64.bus.cart.take();
         // So does the datasette with its tape and keys.
         let tape = self.c64.take_tape();
+        // And the modem with its connection.
+        let modem = self.c64.take_modem();
         *self.c64 = C64::new(self.setup.roms.clone());
         self.auto_ahead.cancel();
         self.c64.put_tape(tape);
+        if modem.as_ref().map(|m| m.iface) == self.setup.modem {
+            self.c64.put_modem(modem);
+        } else {
+            self.c64.set_modem(self.setup.modem);
+            self.net.reset();
+        }
         if let Some(mut c) = cart {
             c.reset(0);
             self.c64.bus.set_cartridge(Some(*c));

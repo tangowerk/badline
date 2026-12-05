@@ -212,6 +212,11 @@ All hotkeys can be rebound on the Keys page, to other keys or to gamepad buttons
 - Datasette: TAP v0-v2 played pulse-exact into CIA1 FLAG (turbo loaders work),
   recording, motor ramps and seeded wow & flutter:
   `badline c64 --tap game.tap --autoload`, `--save-tap out.tap`.
+- Modem: on the user port (RS-232, 300-2400 baud, KERNAL `OPEN 2,2` and terminal
+  programs; the rate follows the program's `AT`) or as a SwiftLink cartridge (6551
+  ACIA at $DE00/$DF00, up to 38400 baud). Hayes commands; `ATDT host:port` calls a
+  telnet BBS (phone book on the Machine page: `ATDT 1` dials entry 1), with dial
+  and handshake sounds. `badline c64 --modem userport …`, MCP tool `modem`.
 - Savestates (`.bls`): the whole machine incl. ROMs, drives with their disks,
   cartridge flash and tape in one lz4-compressed file; saving never changes the run
   and a resumed state continues bit-identically.

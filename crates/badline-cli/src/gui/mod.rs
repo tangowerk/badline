@@ -503,6 +503,9 @@ impl App {
                     run_ahead_auto: self.cfg.machine.run_ahead_auto,
                     run_ahead_titles: self.cfg.machine.run_ahead_titles.clone(),
                     rewind_seconds: self.cfg.machine.rewind_seconds(),
+                    modem: self.cfg.modem.interface(),
+                    phonebook: self.cfg.modem.phonebook.clone(),
+                    modem_sound: self.cfg.modem.sound,
                     ports: [0, 1].map(|p| self.cfg.input.port_device(p)),
                 };
                 // An archive on the command line: its only medium starts, else the
