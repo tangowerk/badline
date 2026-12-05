@@ -1104,6 +1104,17 @@ impl App {
                 self.save_config();
                 self.shared.notice(format!("palette: {next}"));
             }
+            Hot::CycleRunAhead => {
+                let n = (self.cfg.machine.run_ahead.min(4) + 1) % 5;
+                self.cfg.machine.run_ahead = n;
+                self.send(Cmd::RunAhead(n));
+                self.save_config();
+                self.shared.notice(if n == 0 {
+                    "run-ahead off".to_string()
+                } else {
+                    format!("run-ahead: {n} frame{}", if n == 1 { "" } else { "s" })
+                });
+            }
         }
     }
 

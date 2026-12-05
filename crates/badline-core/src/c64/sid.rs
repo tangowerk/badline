@@ -646,7 +646,13 @@ impl Voice {
             0x0E => 16,
             0x06 => 30,
             0x00 => {
-                self.hold_zero = true;
+                // Only counting down freezes the counter at zero: an attack that starts
+                // at $FF (gate retriggered during sustain F with a slow release) wraps
+                // to $00 and climbs on, and decay/release must still count afterwards
+                // (else the voice sticks at $FF – Giana Sisters' jump sound).
+                if self.state != EnvState::Attack {
+                    self.hold_zero = true;
+                }
                 1
             }
             _ => self.exp_period,
@@ -1675,6 +1681,28 @@ mod tests {
             "counter wraps through $7FFF first"
         );
         assert_eq!(s.read(0x1C, 1000 + steps + 1), 1);
+    }
+
+    #[test]
+    fn attack_from_ff_wraps_without_freezing() {
+        // Gate retriggered at $FF with a slow release: the attack wraps through $00
+        // and climbs on; decay and release must still count down afterwards.
+        let mut s = sid();
+        s.write(0x13, 0x00, 0); // voice 3: attack 0, decay 0
+        s.write(0x14, 0xFF, 0); // sustain F, release F
+        s.write(0x12, 0x01, 0); // gate on
+        let mut t = 20_000;
+        assert_eq!(s.read(0x1C, t), 0xFF);
+        s.write(0x12, 0x00, t); // gate off …
+        s.write(0x12, 0x01, t + 4); // … and on before a release step
+        t += 20_000;
+        s.write(0x14, 0x00, t); // sustain 0, release 0
+        t += 100_000;
+        assert_eq!(s.read(0x1C, t), 0, "decay counts down to sustain 0");
+        assert_eq!(s.voices[2].state, EnvState::Decay);
+        s.write(0x12, 0x01, t);
+        s.write(0x12, 0x00, t + 1);
+        assert_eq!(s.read(0x1C, t + 50_000), 0);
     }
 
     #[test]
