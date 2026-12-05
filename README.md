@@ -60,7 +60,10 @@ Painter picture shown on the C64 (`badline koala pic.png pic.koa|pic.prg` conver
 on the command line). The picture is
 scaled sharply at the PAL pixel aspect or stretched to 4:3 (`--integer-scale`,
 `--crop visible|full|window|smart`; *smart* zooms onto the screen plus whatever the
-program draws into the border and follows it smoothly). badline measures the display and picks the smoothest
+program draws into the border and follows it smoothly). CRT looks (Video page or
+Alt+C): Commodore 1084S, CRT television, studio monitor (PVM) and soft – scanlines
+that widen with brightness, phosphor mask, glow and a slightly curved tube; sharp
+pixels stay the default. badline measures the display and picks the smoothest
 way to show 50 Hz frames on it: on a display running at about 100 Hz (or 50, 150 …)
 the emulation locks to its VSync (each frame shown exactly twice, speed and pitch
 change by well under 1 %), with working VRR/FreeSync it follows the emulation, and

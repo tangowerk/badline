@@ -1,6 +1,7 @@
 // Presents the VIC-II index framebuffer: crop, PAL aspect (done by the viewport),
 // sharp scaling (nearest with a one-output-pixel smooth edge), frame blending and
-// black frame insertion / rolling scan (see `timing/bfi.rs`).
+// black frame insertion / rolling scan (see `timing/bfi.rs`). With a CRT look
+// (`crt.rs`) the picture goes through `crt_fs` instead of the sharp scaler.
 
 struct Uniforms {
     // Crop in framebuffer texels: x, y, w, h.
@@ -15,6 +16,15 @@ struct Uniforms {
     // x = light gain, y = scan edge ramp (refreshes), z = 1 if colours are
     // sRGB-encoded (gain must be applied in linear light).
     bfi2: vec4<f32>,
+    // CRT look: x = scanline strength, y/z = beam width dark/bright (lines),
+    // w = glow.
+    crt: vec4<f32>,
+    // x/y = luma/chroma blur (pixels), z = mask (0 none, 1 aperture, 2 slot,
+    // 3 dots), w = mask strength.
+    crt2: vec4<f32>,
+    // x = curvature, y = vignette, z = corner radius (share of the height),
+    // w = 1 when the CRT path is on.
+    crt3: vec4<f32>,
     palette: array<vec4<f32>, 16>,
 }
 
@@ -92,8 +102,159 @@ fn boost(c: vec3<f32>) -> vec3<f32> {
     return l;
 }
 
+// ---------------------------------------------------------------- CRT
+
+// Video signal (gamma-encoded) of a texel.
+fn signal(t: texture_2d<u32>, p: vec2<i32>) -> vec3<f32> {
+    let c = texel(t, p).rgb;
+    if (u.bfi2.z > 0.5) {
+        return c;
+    }
+    return to_srgb(c);
+}
+
+fn gauss(d: f32, s: f32) -> f32 {
+    let x = d / s;
+    return exp(-0.5 * x * x);
+}
+
+// One line at horizontal position x (texels), filtered like the video path:
+// luma and chroma with their own bandwidth; returns linear light.
+fn crt_row(t: texture_2d<u32>, x: f32, r: i32) -> vec3<f32> {
+    let c = x - 0.5;
+    let x0 = i32(floor(c));
+    let k = vec3<f32>(0.299, 0.587, 0.114);
+    var ya = 0.0;
+    var wy = 0.0;
+    var ca = vec3<f32>(0.0);
+    var wc = 0.0;
+    for (var j = -2; j <= 3; j++) {
+        let p = x0 + j;
+        let d = c - f32(p);
+        let s = signal(t, vec2<i32>(p, r));
+        let l = dot(s, k);
+        let a = gauss(d, u.crt2.x);
+        let b = gauss(d, u.crt2.y);
+        ya += l * a;
+        wy += a;
+        ca += (s - vec3<f32>(l)) * b;
+        wc += b;
+    }
+    let s = clamp(vec3<f32>(ya / wy) + ca / wc, vec3<f32>(0.0), vec3<f32>(1.0));
+    return to_linear(s);
+}
+
+// The beams of the lines around uv (texels): linear light.
+fn crt_beam(t: texture_2d<u32>, uv: vec2<f32>) -> vec3<f32> {
+    let y = uv.y - 0.5;
+    let i = i32(floor(y));
+    let f = y - f32(i);
+    // Integrate over the output pixel: widen the beam by its height.
+    let aa = 0.4 / max(u.params.z, 0.5);
+    // Scanlines need room: fade them out below ~3 output pixels per line.
+    let scan = u.crt.x * smoothstep(2.0, 3.5, u.params.z);
+    var acc = vec3<f32>(0.0);
+    var sum = vec3<f32>(0.0);
+    var near = vec3<f32>(0.0);
+    for (var k = -1; k <= 2; k++) {
+        let l = crt_row(t, uv.x, i + k);
+        let d = f - f32(k);
+        let s = sqrt(pow(mix(vec3<f32>(u.crt.y), vec3<f32>(u.crt.z), l), vec3<f32>(2.0)) + vec3<f32>(aa * aa));
+        let x = vec3<f32>(d) / s;
+        acc += l * exp(-0.5 * x * x) / (s * 2.5066283);
+        sum += l;
+        if ((k == 0 && f < 0.5) || (k == 1 && f >= 0.5)) {
+            near = l;
+        }
+    }
+    let c = mix(near, acc, scan);
+    return c + u.crt.w * sum * 0.25;
+}
+
+fn crt_mask(pos: vec2<f32>) -> vec3<f32> {
+    let kind = u.crt2.z;
+    if (kind < 0.5 || u.crt2.w <= 0.0) {
+        return vec3<f32>(1.0);
+    }
+    // Triads of 3 output pixels (6 on very large pictures).
+    let s = max(1.0, round(u.view.z / 2400.0));
+    let px = floor(pos / s);
+    var idx = px.x;
+    var dark = 1.0;
+    if (kind > 2.5) {
+        // Dots: every row shifted by one sub-pixel.
+        idx = px.x + px.y;
+    } else if (kind > 1.5) {
+        // Slots: 3 × 4 cells, neighbour columns staggered by half a cell.
+        let col = floor(px.x / 3.0);
+        let row = (px.y + 2.0 * (col % 2.0)) % 4.0;
+        if (row < 1.0) {
+            dark = 0.5;
+        }
+    }
+    let i = i32(idx % 3.0);
+    var m = vec3<f32>(0.0);
+    m[i] = 3.0 * dark;
+    // Mean 1 (lost light comes back as brighter sub-pixels; the clip below
+    // softens the brightest).
+    return mix(vec3<f32>(1.0), m, u.crt2.w);
+}
+
+fn crt_out(l: vec3<f32>) -> vec4<f32> {
+    var c = l;
+    let m = max(c.r, max(c.g, c.b));
+    if (m > 1.0) {
+        c = c / m;
+    }
+    if (u.bfi2.z > 0.5) {
+        return vec4<f32>(to_srgb(c), 1.0);
+    }
+    return vec4<f32>(c, 1.0);
+}
+
+fn crt_fs(pos: vec2<f32>) -> vec4<f32> {
+    let q = (pos - u.view.xy) / u.view.zw;
+    // Barrel curvature, scaled so the edge centres stay at the edges.
+    let a = u.view.z / u.view.w;
+    let c = q - vec2<f32>(0.5);
+    let d = c * vec2<f32>(a, 1.0);
+    let k = u.crt3.x;
+    let r2 = dot(d, d);
+    let w = c * (1.0 + k * r2) / vec2<f32>(1.0 + k * 0.25 * a * a, 1.0 + k * 0.25) + vec2<f32>(0.5);
+    // Rounded corners, one output pixel of antialiasing at the edge.
+    let e = (vec2<f32>(0.5) - abs(w - vec2<f32>(0.5))) * u.view.zw;
+    let rad = u.crt3.z * u.view.w;
+    let o = max(vec2<f32>(rad) - e, vec2<f32>(0.0));
+    let inside = min(min(e.x, e.y), rad - length(o));
+    let alpha = clamp(inside + 0.5, 0.0, 1.0);
+    if (alpha <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let uv = w * u.crop.zw + fract(u.crop.xy);
+    var l: vec3<f32>;
+    if (u.bfi.x < 0.5) {
+        if (u.params.x <= 0.0) {
+            l = crt_beam(tex_a, uv);
+        } else if (u.params.x >= 1.0) {
+            l = crt_beam(tex_b, uv);
+        } else {
+            l = mix(crt_beam(tex_a, uv), crt_beam(tex_b, uv), u.params.x);
+        }
+    } else if (u.bfi.x < 1.5) {
+        l = crt_beam(tex_b, uv) * u.bfi2.x;
+    } else {
+        let sw = scan_weights(q.y);
+        l = (crt_beam(tex_b, uv) * sw.x + crt_beam(tex_a, uv) * sw.y) * u.bfi2.x;
+    }
+    let v = 1.0 - u.crt3.y * r2 * 2.0;
+    return crt_out(l * crt_mask(pos) * v * alpha);
+}
+
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    if (u.crt3.w > 0.5) {
+        return crt_fs(pos.xy);
+    }
     let q = (pos.xy - u.view.xy) / u.view.zw;
     if (any(q < vec2<f32>(0.0)) || any(q >= vec2<f32>(1.0))) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);

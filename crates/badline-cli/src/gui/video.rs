@@ -42,6 +42,7 @@ struct Uniforms {
     params: [f32; 4],
     bfi: [f32; 4],
     bfi2: [f32; 4],
+    crt: [[f32; 4]; 3],
     palette: [[f32; 4]; 16],
 }
 
@@ -79,6 +80,8 @@ pub struct Renderer {
     pub integer: bool,
     /// Stretch the picture to 4:3 whatever the crop (#27).
     pub force_43: bool,
+    /// CRT look (#22); `None` = sharp pixels.
+    pub crt: Option<super::crt::Look>,
     /// Smart crop state (crop name `smart`) and the frame it saw last.
     smart: super::smartcrop::SmartCrop,
     smart_seq: u64,
@@ -240,6 +243,7 @@ impl Renderer {
             model,
             integer: false,
             force_43: false,
+            crt: None,
             smart: super::smartcrop::SmartCrop::new(),
             smart_seq: u64::MAX,
             reserve_bottom: 0,
@@ -428,6 +432,7 @@ impl Renderer {
                 if self.srgb { 0.0 } else { 1.0 },
                 0.0,
             ],
+            crt: super::crt::uniforms(self.crt),
             palette: self.palette,
         };
         self.queue

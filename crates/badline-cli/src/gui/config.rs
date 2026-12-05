@@ -98,6 +98,8 @@ pub struct VideoConfig {
     pub crop: String,
     /// Stretch the picture to 4:3 instead of the true pixel aspect.
     pub force_43: bool,
+    /// CRT look (#22/#4, `crt::PRESETS`): off (sharp pixels), 1084s, tv, pvm, soft.
+    pub crt: String,
     /// Anti-Micro-Stuttering: blend 50 Hz frames to the display rate (config key
     /// `anti_stutter`; the old key `blend` is still read).
     #[serde(alias = "blend")]
@@ -120,6 +122,7 @@ impl Default for VideoConfig {
         VideoConfig {
             crop: "visible".into(),
             force_43: false,
+            crt: "off".into(),
             anti_stutter: true,
             integer_scale: false,
             status_line: true,

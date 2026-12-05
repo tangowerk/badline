@@ -10,6 +10,7 @@
 pub mod autoahead;
 pub mod autowarp;
 pub mod config;
+pub mod crt;
 pub mod desktop;
 pub mod display;
 pub mod emu;
@@ -581,6 +582,7 @@ impl App {
             }
             r.integer = self.cfg.video.integer_scale;
             r.force_43 = self.cfg.video.force_43;
+            r.crt = crt::look(&self.cfg.video.crt);
             r.set_palette(&self.cfg.video.palette);
         }
         let prefs = crate::timing::Prefs {
@@ -1157,6 +1159,13 @@ impl App {
                 self.apply_config();
                 self.save_config();
                 self.shared.notice(format!("palette: {next}"));
+            }
+            Hot::CycleCrt => {
+                let next = crt::next(&self.cfg.video.crt);
+                self.cfg.video.crt = next.into();
+                self.apply_config();
+                self.save_config();
+                self.shared.notice(format!("look: {}", crt::label(next)));
             }
             Hot::CycleRunAhead => {
                 self.cfg.machine.cycle_run_ahead();

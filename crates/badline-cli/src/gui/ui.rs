@@ -1974,6 +1974,28 @@ impl Ui {
                 }
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Look");
+            for (name, label, _) in super::crt::PRESETS {
+                if ui
+                    .add(egui::Button::selectable(cfg.video.crt == name, label))
+                    .on_hover_text(match name {
+                        "off" => "sharp pixels, as the VIC-II draws them",
+                        "1084s" => {
+                            "Commodore 1084S on S-Video: fine scanlines, slot mask, a little glow"
+                        }
+                        "tv" => "CRT television on composite: softer, colour fringes, curved",
+                        "pvm" => "studio monitor: very sharp, strong scanlines, aperture grille",
+                        _ => "light scanlines, no mask – for small displays",
+                    })
+                    .clicked()
+                {
+                    cfg.video.crt = name.into();
+                    changed = true;
+                }
+            }
+            ui.label(RichText::new("Alt+C").color(MUTED).small());
+        });
         changed |= ui
             .checkbox(
                 &mut cfg.video.anti_stutter,
