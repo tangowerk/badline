@@ -25,6 +25,7 @@ pub enum Hot {
     CycleCrop,
     /// Colour palette: Colodore → Pepto.
     CyclePalette,
+    CycleCrt,
     /// Display setup (test program, strategy A/B, latency) on / off.
     DisplaySetup,
     /// Black frame insertion on / off.
@@ -52,7 +53,7 @@ pub enum Hot {
 }
 
 impl Hot {
-    pub const ALL: [Hot; 33] = [
+    pub const ALL: [Hot; 34] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -66,6 +67,7 @@ impl Hot {
         Hot::TapeStop,
         Hot::CycleCrop,
         Hot::CyclePalette,
+        Hot::CycleCrt,
         Hot::DisplaySetup,
         Hot::Bfi,
         Hot::Telemetry,
@@ -104,6 +106,7 @@ impl Hot {
             Hot::TapeStop => "tape_stop",
             Hot::CycleCrop => "cycle_crop",
             Hot::CyclePalette => "cycle_palette",
+            Hot::CycleCrt => "cycle_crt",
             Hot::DisplaySetup => "display_setup",
             Hot::Bfi => "bfi",
             Hot::Telemetry => "telemetry",
@@ -147,6 +150,7 @@ impl Hot {
             Hot::TapeStop => "datasette STOP",
             Hot::CycleCrop => "picture area / border zoom",
             Hot::CyclePalette => "colour palette",
+            Hot::CycleCrt => "CRT look (sharp, 1084S, TV, PVM, soft)",
             Hot::DisplaySetup => "display setup on / off",
             Hot::Bfi => "black frame insertion on / off",
             Hot::Telemetry => "display telemetry on / off",
@@ -191,6 +195,7 @@ impl Hot {
             Hot::TapeStop => (&["Ctrl+F10"], ""),
             Hot::CycleCrop => (&["Alt+F11"], ""),
             Hot::CyclePalette => (&["Alt+F12"], ""),
+            Hot::CycleCrt => (&["Alt+C"], ""),
             Hot::DisplaySetup => (&["Alt+D"], ""),
             Hot::Bfi => (&["Alt+B"], ""),
             Hot::Telemetry => (&["Alt+T"], ""),
