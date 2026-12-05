@@ -129,8 +129,11 @@ pub struct DisplaySync {
 
 /// Failures that describe the environment (kept in the profile); others are
 /// retried.
+/// Failures remembered in the profile. A mode switch is retried instead (M20):
+/// a transition (desktop reset, the user's own change) makes it miss VSyncs for a
+/// moment, and rates that really fail are kept per rate (`own_modes.bad`).
 fn persistent(k: Kind) -> bool {
-    matches!(k, Kind::Vrr | Kind::ModeSwitch)
+    matches!(k, Kind::Vrr)
 }
 
 impl DisplaySync {
@@ -442,13 +445,11 @@ impl DisplaySync {
         }
     }
 
-    /// The display refused the mode switch: remember it for this environment and
-    /// decide again.
+    /// The desktop refused the mode switch: no more switches until the
+    /// environment changes (not kept in the profile – M20 retries next time).
     pub fn mode_switch_failed(&mut self, now: f64) {
-        self.apply(
-            Verdict::Failed(Kind::ModeSwitch, "mode switch refused"),
-            now,
-        );
+        Verdict::Failed(Kind::ModeSwitch, "").apply(&mut self.facts);
+        self.restart(now, "mode switch refused");
     }
 
     /// Give a transiently failed strategy another chance when its time has come.
@@ -482,7 +483,13 @@ impl DisplaySync {
         v.apply(&mut self.facts);
         let why = match v {
             Verdict::RefreshChanged(hz) => {
-                self.learned.refresh = Some(hz);
+                // Far from the OS rate it is mostly a measurement across a mode
+                // change (58.4 Hz was stored for a 60 Hz panel switching to and
+                // from 50 Hz): use it now, but don't keep it.
+                let os = self.display.as_ref().and_then(|d| d.output.refresh);
+                if os.is_none_or(|os| ((os - hz) / os).abs() < OS_RATE_SNAP) {
+                    self.learned.refresh = Some(hz);
+                }
                 format!("display runs at {hz:.3} Hz")
             }
             Verdict::Failed(Kind::Vrr, why) if !self.vrr_strike => {
@@ -715,8 +722,9 @@ mod tests {
         let _ = run(&mut s, 100.0, 4.0, 4.0);
         assert_eq!(s.decision().to_string(), "lock2");
         assert_eq!(s.take_notices().len(), 1);
-        let (_, l, _) = s.take_learned().unwrap();
-        assert!((l.refresh.unwrap() - 100.0).abs() < 0.01);
+        // That far from the OS rate it is used, not stored (mode changes measure
+        // like this for a moment).
+        assert!(s.take_learned().is_none_or(|(_, l, _)| l.refresh.is_none()));
     }
 
     /// Feed acquires at `hz` from `from` to `to`, skipping VSyncs in `gap`.
@@ -824,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn refused_mode_switch_is_remembered() {
+    fn refused_mode_switch_holds_for_the_session_only() {
         let mut s = DisplaySync::new(Target::PAL, Prefs::default(), 0.0);
         let mut d = display(60.0);
         d.output.modes = vec![(1920, 1080, 60.0), (1920, 1080, 50.0), (1920, 1080, 100.0)];
@@ -833,12 +841,10 @@ mod tests {
         assert!(first.starts_with("mode"), "{first}");
         s.mode_switch_failed(0.5);
         assert_eq!(s.decision().to_string(), "blend");
-        let (key, l, _) = s.take_learned().unwrap();
-        assert!(key.ends_with("fullscreen"));
-        assert_eq!(l.failed, vec![Kind::ModeSwitch]);
-        // The profile keeps it from trying again.
-        s.set_environment(d, true, Some(l), true, 1.0);
-        assert_eq!(s.decision().to_string(), "blend");
+        // Not kept: the next environment (another start, a reconnect) tries again.
+        assert!(s.take_learned().is_none_or(|(_, l, _)| l.failed.is_empty()));
+        s.set_environment(d, true, None, true, 1.0);
+        assert!(s.decision().to_string().starts_with("mode"));
     }
 
     #[test]
@@ -949,8 +955,9 @@ mod tests {
         let (_, l, _) = s.take_learned().unwrap();
         assert_eq!((l.force, l.margin), (None, None));
         // A remembered failure is forgotten too.
-        s.mode_switch_failed(6.0);
-        assert_eq!(s.take_learned().unwrap().1.failed, vec![Kind::ModeSwitch]);
+        s.apply(Verdict::Failed(Kind::Vrr, "test"), 6.0);
+        s.apply(Verdict::Failed(Kind::Vrr, "test"), 6.0);
+        assert_eq!(s.take_learned().unwrap().1.failed, vec![Kind::Vrr]);
         s.reset_profile(7.0);
         assert!(s.take_learned().unwrap().1.failed.is_empty());
         assert!(s.facts().failed.is_empty());

@@ -50,9 +50,12 @@ impl Backend {
     }
 
     /// The desktop can set a refresh rate the display does not list (M20; X11
-    /// needs a generated modeline – not yet).
+    /// through a generated CVT modeline).
     pub fn own_modes(self) -> bool {
-        matches!(self, Backend::Hyprland { .. } | Backend::Sway)
+        matches!(
+            self,
+            Backend::Hyprland { .. } | Backend::Sway | Backend::X11
+        )
     }
 
     /// badline can turn VRR on here (macOS: system setting without an API).
@@ -1037,6 +1040,86 @@ pub fn xrandr_outputs(text: &str) -> Vec<XrandrOutput> {
     out
 }
 
+/// A video timing for X11 (`xrandr --newmode`): VESA CVT with normal blanking
+/// (the formula of the public CVT standard; same timings as the `cvt` tool), but
+/// with the pixel clock taken exactly from the wanted rate (`cvt` rounds it to
+/// 0.25 MHz: 50.125 Hz would run at 50.01 Hz).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Modeline {
+    pub name: String,
+    pub clock_khz: u64,
+    /// Active, sync start, sync end, total.
+    pub h: [u32; 4],
+    pub v: [u32; 4],
+}
+
+impl Modeline {
+    /// The refresh rate the timing really gives.
+    pub fn hz(&self) -> f64 {
+        self.clock_khz as f64 * 1000.0 / (self.h[3] as f64 * self.v[3] as f64)
+    }
+}
+
+/// CVT timing for `w`×`h` at `hz`. `None` when the width is no multiple of 8 (CVT
+/// would change it, and the mode would not fit the output).
+pub fn cvt(w: u32, h: u32, hz: f64) -> Option<Modeline> {
+    const MIN_VSYNC_BP: f64 = 550.0; // µs
+    const V_FRONT: u32 = 3;
+    const MIN_V_BACK: u32 = 6;
+    if !w.is_multiple_of(8) || w == 0 || h == 0 || hz <= 0.0 {
+        return None;
+    }
+    // Vertical sync width by aspect ratio.
+    let vsync = [(4, 3, 4), (16, 9, 5), (16, 10, 6), (5, 4, 7), (15, 9, 7)]
+        .iter()
+        .find(|&&(a, b, _)| h * a / b == w)
+        .map_or(10, |&(_, _, v)| v);
+    let h_period = (1.0 / hz - MIN_VSYNC_BP / 1e6) / (h + V_FRONT) as f64 * 1e6;
+    let vsync_bp = ((MIN_VSYNC_BP / h_period).floor() as u32 + 1).max(vsync + MIN_V_BACK);
+    let v_total = h + vsync_bp + V_FRONT;
+    let duty = (30.0 - 300.0 * h_period / 1000.0).max(20.0);
+    let h_blank = ((w as f64 * duty / (100.0 - duty) / 16.0).floor() as u32) * 16;
+    let h_total = w + h_blank;
+    let h_sync = ((h_total as f64 * 0.08 / 8.0).floor() as u32) * 8;
+    let h_sync_end = w + h_blank / 2;
+    let clock_khz = (hz * h_total as f64 * v_total as f64 / 1000.0).round() as u64;
+    Some(Modeline {
+        name: format!("badline_{w}x{h}_{hz:.2}"),
+        clock_khz,
+        h: [w, h_sync_end - h_sync, h_sync_end, h_total],
+        v: [h, h + V_FRONT, h + V_FRONT + vsync, v_total],
+    })
+}
+
+/// xrandr steps that add `m` and switch `output` to it.
+pub fn xrandr_own_mode_args(output: &str, m: &Modeline) -> Vec<Vec<String>> {
+    let mut newmode = vec![
+        "--newmode".to_string(),
+        m.name.clone(),
+        format!("{:.3}", m.clock_khz as f64 / 1000.0),
+    ];
+    newmode.extend(m.h.iter().chain(&m.v).map(|n| n.to_string()));
+    newmode.extend(["-hsync".to_string(), "+vsync".to_string()]);
+    vec![
+        newmode,
+        vec!["--addmode".into(), output.into(), m.name.clone()],
+        vec![
+            "--output".into(),
+            output.into(),
+            "--mode".into(),
+            m.name.clone(),
+        ],
+    ]
+}
+
+/// xrandr steps that remove an added mode again (after switching away from it).
+pub fn xrandr_remove_mode_args(output: &str, m: &Modeline) -> Vec<Vec<String>> {
+    vec![
+        vec!["--delmode".into(), output.into(), m.name.clone()],
+        vec!["--rmmode".into(), m.name.clone()],
+    ]
+}
+
 pub fn xrandr_args(output: &str, w: u32, h: u32, refresh: f64) -> Vec<String> {
     vec![
         "--output".into(),
@@ -1310,6 +1393,43 @@ mod tests {
             ]
         );
         assert_eq!(gnome_apply_args(&st, "DP-1", "x", true)[9], "2");
+    }
+
+    #[test]
+    fn cvt_matches_the_cvt_tool() {
+        // Timings from `cvt W H R` (xorg); the clock is exact here instead of rounded.
+        let m = cvt(1920, 1080, 60.0).unwrap();
+        assert_eq!(
+            (m.h, m.v),
+            ([1920, 2048, 2248, 2576], [1080, 1083, 1088, 1120])
+        );
+        let m = cvt(1920, 1200, 50.125).unwrap();
+        assert_eq!(
+            (m.h, m.v),
+            ([1920, 2040, 2240, 2560], [1200, 1203, 1209, 1238])
+        );
+        assert!((m.hz() - 50.125).abs() < 0.001, "{}", m.hz());
+        let m = cvt(3440, 1440, 100.249).unwrap();
+        assert_eq!(
+            (m.h, m.v),
+            ([3440, 3728, 4104, 4768], [1440, 1443, 1453, 1528])
+        );
+        let m = cvt(1368, 768, 50.125).unwrap();
+        assert_eq!((m.h, m.v), ([1368, 1424, 1560, 1752], [768, 771, 781, 793]));
+        assert_eq!(cvt(1366, 768, 50.125), None, "CVT would widen it to 1368");
+        let steps = xrandr_own_mode_args("eDP-1", &cvt(1920, 1200, 50.125).unwrap());
+        assert_eq!(
+            steps[0].join(" "),
+            "--newmode badline_1920x1200_50.12 158.860 1920 2040 2240 2560 1200 1203 1209 1238 -hsync +vsync"
+        );
+        assert_eq!(
+            steps[1].join(" "),
+            "--addmode eDP-1 badline_1920x1200_50.12"
+        );
+        assert_eq!(
+            steps[2].join(" "),
+            "--output eDP-1 --mode badline_1920x1200_50.12"
+        );
     }
 
     #[test]
