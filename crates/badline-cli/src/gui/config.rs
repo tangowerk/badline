@@ -487,20 +487,25 @@ impl Default for ModemConfig {
     }
 }
 
-/// Commodore telnet BBSes that answered on 2026-12-05 (Telnet BBS Guide listings;
-/// boards come and go – the phone book is the user's to edit).
+/// Popular PETSCII BBSes that answered with a PETSCII greeting on 2026-12-05
+/// (Telnet BBS Guide and others; boards come and go – the phone book is the
+/// user's to edit). Same list as the terminal's default (`terminal.asm`).
 fn default_phonebook() -> Vec<crate::modem_net::Entry> {
     [
-        ("Syd Bolton's PHII (C64 original)", "bbs.sydbolton.ca:6502"),
+        ("Particles! BBS", "particlesbbs.dyndns.org:6400"),
+        ("The Hidden", "the-hidden.hopto.org:64128"),
+        ("Rapid Fire BBS", "rapidfire.hopto.org:64128"),
+        ("Borderline BBS", "borderlinebbs.dyndns.org:6400"),
+        ("C64 Ultimate Club", "c64u.club:6400"),
+        ("Word BBS", "wordbbs.hopto.org:64128"),
         ("Cottonwood BBS (Color 64)", "cottonwoodbbs.dyndns.org:6502"),
         ("Citadel 64 (Color 64)", "citadel64.thejlab.com:6400"),
-        ("The Cabin BBS (Color 64)", "thecabinbbs.com:6400"),
-        ("C64U Club (Color 64)", "c64u.club:6400"),
-        ("Word BBS", "wordbbs.hopto.org:64128"),
-        ("Tacopronto (40 columns)", "tacopronto.bbs.io:2064"),
+        ("Syd Bolton's PHII (1980s)", "bbs.sydbolton.ca:6502"),
+        ("NeuraWeb", "petscii.neuraweb.io:6400"),
+        ("Tacopronto (Synchronet)", "tacopronto.bbs.io:2064"),
+        ("CIB (Image BBS 64)", "cib.dyndns.org:6404"),
+        ("P2I Lab (EN/FR)", "bbs.p2i-lab.com:6400"),
         ("Retro Campus", "bbs.retrocampus.com:23"),
-        ("Itchybutt (C128)", "itchybutt.org:6502"),
-        ("P2I Lab", "bbs.p2i-lab.com:6400"),
     ]
     .into_iter()
     .map(|(name, host)| crate::modem_net::Entry {

@@ -13,6 +13,7 @@ pub mod modem_net;
 pub mod rip;
 pub mod roms;
 pub mod screenshot;
+pub mod terminal;
 pub mod testprogs;
 pub mod timing;
 pub mod update;

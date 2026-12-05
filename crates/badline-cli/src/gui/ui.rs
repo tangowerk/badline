@@ -1686,6 +1686,25 @@ impl Ui {
         changed |= ui
             .checkbox(&mut cfg.modem.sound, "Dial and handshake sounds")
             .changed();
+        let mut terminal = false;
+        ui.horizontal(|ui| {
+            terminal = ui
+                .add(primary("Start terminal"))
+                .on_hover_text(
+                    "badline's own PETSCII terminal with this phone book: \
+                     switches the modem to SwiftLink $DE00 and restarts the C64",
+                )
+                .clicked();
+            ui.label(
+                RichText::new("RETURN dials · F1 hangs up · T for AT commands")
+                    .color(MUTED)
+                    .small(),
+            );
+        });
+        if terminal && cfg.modem.interface != "swiftlink" {
+            cfg.modem.interface = "swiftlink".into();
+            changed = true;
+        }
         ui.label(
             RichText::new(
                 "Phone book: ATDT 1 dials the first entry, or dial an entry's number. \
@@ -1743,6 +1762,16 @@ impl Ui {
                 cfg.modem.sound,
             ));
             self.actions.push(Action::Config);
+        }
+        if terminal {
+            let book = cfg.modem.phonebook.clone();
+            self.guarded(
+                v.status,
+                &[],
+                false,
+                false,
+                Pending::Emu(Cmd::Terminal(book)),
+            );
         }
     }
 
@@ -2526,7 +2555,7 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                             };
                             if let Some(level) = on {
                                 led(ui, level, 8.0);
-                                let short: String = text.chars().take(24).collect();
+                                let short: String = text.chars().take(32).collect();
                                 ui.label(f(format!("modem {short}")));
                                 ui.add_space(10.0);
                             }
