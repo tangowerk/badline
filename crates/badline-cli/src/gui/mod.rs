@@ -1008,6 +1008,7 @@ impl App {
             Hot::PowerCycle => self.send(Cmd::HardReset),
             Hot::Pause => self.toggle_pause(),
             Hot::Screenshot => self.screenshot(),
+            Hot::Rip => self.send(Cmd::Rip(self.cfg.video.screenshot_dir())),
             Hot::Paste => {
                 if let Some(text) = self.egui.as_mut().and_then(|e| e.clipboard_text()) {
                     // Release CTRL first, or every pasted key would be a CTRL chord.
@@ -1307,6 +1308,7 @@ impl App {
                 Action::Fullscreen => self.fullscreen(),
                 Action::DisplaySetup => self.enter_setup(),
                 Action::Screenshot => self.screenshot(),
+                Action::Rip => self.send(Cmd::Rip(self.cfg.video.screenshot_dir())),
                 Action::FetchRoms => {
                     if self.rom_fetch.is_none() {
                         let dir = self.rom_dir();

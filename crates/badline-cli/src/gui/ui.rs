@@ -119,6 +119,8 @@ impl Page {
 pub enum Action {
     Emu(Cmd),
     Screenshot,
+    /// Rip graphics and music into the screenshot folder (#92).
+    Rip,
     /// Download the stock ROMs while running (system check).
     FetchRoms,
     Fullscreen,
@@ -1749,6 +1751,16 @@ impl Ui {
                 .clicked()
             {
                 self.actions.push(Action::Screenshot);
+            }
+            if ui
+                .button("Rip assets")
+                .on_hover_text(
+                    "Alt+R · watch the program for 10 s and save its character sets, \
+                     bitmaps, sprites and music (PSID) into a rip-… folder there",
+                )
+                .clicked()
+            {
+                self.actions.push(Action::Rip);
             }
             ui.label("to");
             let dir = self
