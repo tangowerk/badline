@@ -493,13 +493,36 @@ fn plan_mode(
         Backend::X11 => {
             let o = xrandr_output(output)?;
             let (w, h, old) = o.current().ok_or("current mode unknown")?;
-            let apply = Action::Run {
-                argv: xrandr(rules::xrandr_args(output, w, h, refresh)),
-            };
-            let undo = Action::Run {
+            let back = Action::Run {
                 argv: xrandr(rules::xrandr_args(output, w, h, old)),
             };
-            Ok((apply, undo, None))
+            let listed = o
+                .modes
+                .iter()
+                .any(|m| (m.0, m.1) == (w, h) && (m.2 - refresh).abs() < 0.01);
+            if listed {
+                let apply = Action::Run {
+                    argv: xrandr(rules::xrandr_args(output, w, h, refresh)),
+                };
+                return Ok((apply, back, None));
+            }
+            // An unlisted rate (M20): add a CVT mode, remove it again on undo.
+            if permanent {
+                return Err("own modes are temporary on X11".into());
+            }
+            let m = rules::cvt(w, h, refresh).ok_or("no CVT timing for this width")?;
+            let run = |steps: Vec<Vec<String>>| {
+                steps
+                    .into_iter()
+                    .map(|a| Action::Run { argv: xrandr(a) })
+                    .collect::<Vec<_>>()
+            };
+            let apply = Action::Steps {
+                steps: run(rules::xrandr_own_mode_args(output, &m)),
+            };
+            let mut undo = vec![back];
+            undo.extend(run(rules::xrandr_remove_mode_args(output, &m)));
+            Ok((apply, Action::Steps { steps: undo }, None))
         }
         Backend::Windows | Backend::MacOs => {
             if !permanent {

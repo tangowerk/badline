@@ -172,6 +172,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         mode_confirm: None,
         mode_check: None,
         paused_since: None,
+        occluded: false,
         session_guard: None,
         system,
         sys_hinted: Vec::new(),
@@ -281,6 +282,9 @@ struct App {
     mode_check: Option<(Instant, f64)>,
     /// Paused since (modes go back after a while).
     paused_since: Option<Instant>,
+    /// The window is hidden (another workspace, covered – where the platform
+    /// reports it): it gives its display mode back.
+    occluded: bool,
     /// System changes (M13 S4): journal, desktop backend.
     system: system::SystemRef,
     /// Environments the "system change would help" hint was shown for.
@@ -1233,7 +1237,10 @@ impl App {
             self.paused_since = None;
             false
         };
-        let may = (fullscreen || self.cfg.display.auto_mode) && !minimized && !paused_long;
+        let may = (fullscreen || self.cfg.display.auto_mode)
+            && !minimized
+            && !self.occluded
+            && !paused_long;
         if self
             .mode_guard
             .as_ref()
@@ -2226,6 +2233,10 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } => self.key(&event),
+            WindowEvent::Occluded(hidden) => {
+                self.occluded = hidden;
+                self.apply_mode_switch();
+            }
             WindowEvent::Focused(false) => {
                 // Keys released while unfocused never arrive: let go of everything.
                 self.keyboard.clear();
