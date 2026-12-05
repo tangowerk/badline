@@ -10,8 +10,8 @@ A cycle-exact, modern C64 emulator written in Rust.
 
 ## Download
 
-Prebuilt binaries for Windows (x64), macOS (Apple Silicon and Intel) and Linux (x64)
-are on the [releases page](https://github.com/tangowerk/badline/releases). They are
+Prebuilt binaries for Windows (x64, ARM64), macOS (Apple Silicon and Intel) and
+Linux (x64, ARM64) are on the [releases page](https://github.com/tangowerk/badline/releases). They are
 not signed:
 
 - **macOS**: remove the quarantine flag once – `xattr -d com.apple.quarantine badline`
