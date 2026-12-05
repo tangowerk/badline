@@ -131,7 +131,34 @@ pub enum Action {
     Config,
     /// Black frame insertion was switched (apply, then tell whether it is active).
     Bfi,
+    /// Ask GitHub for a newer release (#129 – only on this button).
+    CheckUpdate,
+    /// Download, verify and install the release found.
+    InstallUpdate,
+    /// "Restart now" was pressed (the app asks about unsaved media first).
+    RestartUpdated,
+    /// Quit and start the installed version (after the media prompt).
+    RestartNow,
     Quit,
+}
+
+/// Updater state shown on the Machine page (#129).
+#[derive(Clone, Debug, Default)]
+pub enum UpdateView {
+    #[default]
+    Idle,
+    Checking,
+    Newest,
+    /// `can`: badline may replace itself (else why not – a package manager's
+    /// install only gets the release link).
+    Available {
+        tag: String,
+        page: String,
+        can: Result<(), String>,
+    },
+    Installing(String),
+    Installed(String),
+    Failed(String),
 }
 
 /// An action held back until the user decided about unsaved disks.
@@ -139,6 +166,7 @@ pub enum Action {
 enum Pending {
     Emu(Cmd),
     Quit,
+    Restart,
 }
 
 #[derive(Debug)]
@@ -174,6 +202,8 @@ pub struct View<'a> {
 
 pub struct Ui {
     pub open: bool,
+    /// Updater state (set by the app).
+    pub update: UpdateView,
     /// Keys page: waiting for a key chord (false) or pad button (true) to bind.
     capture: Option<(super::hotkeys::Hot, bool)>,
     /// Keys page keymap (#16): C64 target waiting for the PC key to put it on.
@@ -205,6 +235,7 @@ impl Ui {
             .unwrap_or_default();
         Ui {
             open: false,
+            update: UpdateView::default(),
             capture: None,
             map_capture: None,
             map_shift: false,
@@ -284,6 +315,7 @@ impl Ui {
         self.actions.push(match p {
             Pending::Emu(c) => Action::Emu(c),
             Pending::Quit => Action::Quit,
+            Pending::Restart => Action::RestartNow,
         });
     }
 
@@ -294,6 +326,11 @@ impl Ui {
     /// Ask before quitting when disks have unsaved changes.
     pub fn request_quit(&mut self, st: &Status) {
         self.guarded(st, &[8, 9], true, true, Pending::Quit);
+    }
+
+    /// Like [`Ui::request_quit`], then start the updated badline.
+    pub fn request_restart(&mut self, st: &Status) {
+        self.guarded(st, &[8, 9], true, true, Pending::Restart);
     }
 
     /// Autostart `path` (asks first if it replaces a changed disk in #8).
@@ -1571,6 +1608,74 @@ impl Ui {
             self.emu(Cmd::Vic(vic));
             self.actions.push(Action::Config);
         }
+        ui.add_space(10.0);
+        self.update_section(ui);
+    }
+
+    /// Updates (#129): badline contacts GitHub only when this button is pressed.
+    fn update_section(&mut self, ui: &mut egui::Ui) {
+        heading(
+            ui,
+            "Updates",
+            &format!(
+                "badline {} · checks only when you ask",
+                crate::update::CURRENT
+            ),
+        );
+        let busy = matches!(
+            self.update,
+            UpdateView::Checking | UpdateView::Installing(_)
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!busy, egui::Button::new(px("Check for updates", 14.0)))
+                .on_hover_text("asks github.com for the newest release")
+                .clicked()
+            {
+                self.actions.push(Action::CheckUpdate);
+            }
+            match &self.update {
+                UpdateView::Idle => {}
+                UpdateView::Checking => {
+                    ui.label(RichText::new("checking…").color(MUTED));
+                }
+                UpdateView::Newest => {
+                    ui.label(RichText::new("this is the newest version").color(MUTED));
+                }
+                UpdateView::Available { tag, page, can } => {
+                    ui.label(RichText::new(format!("{tag} is available")).color(Color32::WHITE));
+                    if can.is_ok() && ui.add(primary(&format!("Update to {tag}"))).clicked() {
+                        self.actions.push(Action::InstallUpdate);
+                    }
+                    ui.hyperlink_to("release page", page);
+                    if let Err(why) = can {
+                        ui.label(
+                            RichText::new(format!(
+                                "not updating itself: {why} – update it the way it was \
+                                 installed, or download it from the release page"
+                            ))
+                            .color(MUTED)
+                            .small(),
+                        );
+                    }
+                }
+                UpdateView::Installing(tag) => {
+                    ui.label(RichText::new(format!("downloading {tag}…")).color(MUTED));
+                }
+                UpdateView::Installed(tag) => {
+                    ui.label(
+                        RichText::new(format!("{tag} installed – used from the next start"))
+                            .color(Color32::WHITE),
+                    );
+                    if ui.add(primary("Restart now")).clicked() {
+                        self.actions.push(Action::RestartUpdated);
+                    }
+                }
+                UpdateView::Failed(e) => {
+                    ui.label(RichText::new(e).color(WARN));
+                }
+            }
+        });
     }
 
     fn input_page(&mut self, ui: &mut egui::Ui, cfg: &mut Config, v: &View) {

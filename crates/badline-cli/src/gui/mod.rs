@@ -140,6 +140,10 @@ pub fn run(opts: Options) -> Result<(), String> {
         emu: None,
         rom_dialog: None,
         rom_fetch: None,
+        update_job: None,
+        update_found: None,
+        installed_exe: None,
+        restart_exe: None,
         renderer: None,
         egui_ctx,
         egui: None,
@@ -202,6 +206,14 @@ pub fn run(opts: Options) -> Result<(), String> {
     app.start_or_ask_roms();
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
     app.shutdown();
+    // "Restart now" after an update: the new binary with the same arguments, once
+    // the resume state and the config are saved.
+    if let Some(exe) = app.restart_exe.take() {
+        std::process::Command::new(&exe)
+            .args(std::env::args_os().skip(1))
+            .spawn()
+            .map_err(|e| format!("{}: {e}", exe.display()))?;
+    }
     result?;
     app.error.map_or(Ok(()), Err)
 }
@@ -240,6 +252,14 @@ struct App {
     emu: Option<std::thread::JoinHandle<()>>,
     rom_dialog: Option<RomDialog>,
     rom_fetch: Option<Receiver<Result<String, String>>>,
+    /// Updater job running in the background (#129).
+    update_job: Option<Receiver<UpdateMsg>>,
+    /// The release the last check found.
+    update_found: Option<crate::update::Update>,
+    /// Where an update was installed.
+    installed_exe: Option<PathBuf>,
+    /// Start this after quitting ("Restart now").
+    restart_exe: Option<PathBuf>,
     renderer: Option<video::Renderer>,
     egui_ctx: egui::Context,
     egui: Option<egui_winit::State>,
@@ -1574,6 +1594,17 @@ impl App {
                     self.save_config();
                 }
                 Action::Bfi => self.bfi_changed(),
+                Action::CheckUpdate => self.start_update_job(false),
+                Action::InstallUpdate => self.start_update_job(true),
+                Action::RestartUpdated => {
+                    let st = self.status();
+                    self.ui.request_restart(&st);
+                }
+                Action::RestartNow => {
+                    self.restart_exe = self.installed_exe.clone();
+                    self.exit = true;
+                    event_loop.exit();
+                }
                 Action::Quit => {
                     self.exit = true;
                     event_loop.exit();
@@ -1609,6 +1640,67 @@ impl App {
                 self.start_or_ask_roms();
             }
         }
+    }
+
+    /// Check (`install` false) or install the found release in a background thread.
+    fn start_update_job(&mut self, install: bool) {
+        use crate::update;
+        if self.update_job.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.egui_ctx.clone();
+        if install {
+            let Some(u) = self.update_found.clone() else {
+                return;
+            };
+            self.ui.update = ui::UpdateView::Installing(u.tag.clone());
+            std::thread::spawn(move || {
+                let r = update::replaceable_exe().and_then(|exe| {
+                    let bin = update::download(&u)?;
+                    update::replace(&exe, &bin)?;
+                    Ok((u.tag, exe))
+                });
+                let _ = tx.send(UpdateMsg::Installed(r));
+                ctx.request_repaint();
+            });
+        } else {
+            self.ui.update = ui::UpdateView::Checking;
+            std::thread::spawn(move || {
+                let _ = tx.send(UpdateMsg::Checked(update::check()));
+                ctx.request_repaint();
+            });
+        }
+        self.update_job = Some(rx);
+    }
+
+    fn poll_update_job(&mut self) {
+        let Some(rx) = &self.update_job else {
+            return;
+        };
+        let Ok(msg) = rx.try_recv() else {
+            return;
+        };
+        self.update_job = None;
+        self.ui.update = match msg {
+            UpdateMsg::Checked(Ok(None)) => ui::UpdateView::Newest,
+            UpdateMsg::Checked(Ok(Some(u))) => {
+                let v = ui::UpdateView::Available {
+                    tag: u.tag.clone(),
+                    page: u.page.clone(),
+                    can: crate::update::replaceable_exe().map(|_| ()),
+                };
+                self.update_found = Some(u);
+                v
+            }
+            UpdateMsg::Installed(Ok((tag, exe))) => {
+                self.installed_exe = Some(exe);
+                self.shared.notice(format!("badline {tag} installed"));
+                ui::UpdateView::Installed(tag)
+            }
+            UpdateMsg::Checked(Err(e)) | UpdateMsg::Installed(Err(e)) => ui::UpdateView::Failed(e),
+        };
+        self.dirty = true;
     }
 
     fn poll_rom_fetch(&mut self) {
@@ -1811,6 +1903,7 @@ impl App {
             self.send_joy(false);
         }
         self.poll_rom_fetch();
+        self.poll_update_job();
         self.apply_mode_switch();
         if self.env_check || self.stat_t.elapsed() >= Duration::from_millis(500) {
             self.env_check = false;
@@ -2336,6 +2429,12 @@ impl ApplicationHandler for App {
         self.egui = None;
         self.renderer = None;
     }
+}
+
+/// Results of the updater's background jobs.
+enum UpdateMsg {
+    Checked(Result<Option<crate::update::Update>, String>),
+    Installed(Result<(String, PathBuf), String>),
 }
 
 /// Termination signals end the event loop instead of the process (unix). The loop

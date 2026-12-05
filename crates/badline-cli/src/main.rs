@@ -365,6 +365,19 @@ enum Cmd {
         #[arg(long)]
         only: Option<String>,
     },
+    /// Look for a newer badline release on GitHub and install it (only when asked:
+    /// badline never checks by itself).
+    Update {
+        /// Only report whether there is a newer release.
+        #[arg(long)]
+        check: bool,
+        /// Download and verify, but don't replace the binary.
+        #[arg(long)]
+        dry_run: bool,
+        /// Act as if this version were running (testing).
+        #[arg(long, hide = true)]
+        pretend: Option<String>,
+    },
     /// Serve the MCP endpoint (streamable HTTP).
     Mcp {
         #[arg(long, default_value = "127.0.0.1:6464")]
@@ -402,6 +415,8 @@ fn gui(_file: Option<PathBuf>, _args: GuiArgs) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    // What an update left behind (the replaced binary).
+    badline_cli::update::cleanup();
     let cli = Cli::parse();
     let Some(cmd) = cli.cmd else {
         return match gui(cli.file, cli.gui) {
@@ -581,6 +596,11 @@ fn main() -> ExitCode {
                 roms.as_deref(),
             )
         }),
+        Cmd::Update {
+            check,
+            dry_run,
+            pretend,
+        } => run_update(check, dry_run, pretend.as_deref()),
         Cmd::Roms { action, dir } => {
             let dir = roms::resolve_dir(dir.as_deref());
             match action {
@@ -1523,4 +1543,37 @@ fn parse_vic(s: &str) -> Result<VicModel, String> {
 
 fn parse_sid(s: &str) -> Result<SidModel, String> {
     SidModel::parse(s).ok_or_else(|| format!("unknown SID model {s} (6581 or 8580)"))
+}
+
+fn run_update(check: bool, dry_run: bool, pretend: Option<&str>) -> Result<(), String> {
+    use badline_cli::update;
+    let current = pretend.unwrap_or(update::CURRENT);
+    let Some(u) = update::check_from(current)? else {
+        println!("badline {current} is the newest version");
+        return Ok(());
+    };
+    println!(
+        "badline {} is available (running {current}): {}",
+        u.tag, u.page
+    );
+    if check {
+        return Ok(());
+    }
+    // Decide before downloading: a package manager's install only gets the note.
+    let exe = if dry_run {
+        None
+    } else {
+        Some(update::replaceable_exe().map_err(|e| format!("not updating: {e}"))?)
+    };
+    println!("downloading {} …", u.asset);
+    let bin = update::download(&u)?;
+    println!("verified ({} bytes)", bin.len());
+    match exe {
+        Some(exe) => {
+            update::replace(&exe, &bin)?;
+            println!("installed {} at {}", u.tag, exe.display());
+        }
+        None => println!("dry run: nothing replaced"),
+    }
+    Ok(())
 }
