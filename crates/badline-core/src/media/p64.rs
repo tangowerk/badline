@@ -309,7 +309,7 @@ pub fn parse(data: &[u8]) -> Result<Disk, String> {
         flux.dedup();
         let zone = speed_zone((half / 2 + 1) as u8);
         disk.tracks[half] = FluxTrack {
-            flux,
+            flux: flux.into(),
             cells: REV / (4 * (16 - zone as u32)),
         };
     }

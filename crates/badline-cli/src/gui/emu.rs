@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::autowarp::{self, AutoWarp};
+use super::rewind::Rewind;
 use badline_core::c64::C64;
 use badline_core::c64::kernal::ascii_to_petscii;
 use badline_core::c64::roms::Roms;
@@ -39,6 +40,8 @@ const MAX_LAG: f64 = 0.1;
 const WARP_FRAME_INTERVAL: Duration = Duration::from_millis(15);
 /// Frames kept for the render thread (blending needs two around the display time).
 const KEEP_FRAMES: usize = 4;
+/// Wall time per rewind step: copies are 10 frames apart, so rewinding runs at 5×.
+const REWIND_STEP: Duration = Duration::from_millis(40);
 /// Status snapshot interval (drive LED brightness is averaged over it).
 const STATUS_INTERVAL: Duration = Duration::from_millis(40);
 /// Give up a power-on autostart after this many cycles (~10 min PAL).
@@ -319,6 +322,12 @@ pub enum Cmd {
     Setup(SetupCmd),
     /// Save the machine as a new entry of the state list.
     SaveState,
+    /// Run-ahead frames (#35, 0 = off).
+    RunAhead(u32),
+    /// Rewind buffer length in seconds (#49, 0 = off).
+    RewindBuffer(u32),
+    /// Rewind key held (true) or released.
+    Rewind(bool),
     /// Rip graphics and music (#92) into a new folder below this one (on a copy of
     /// the machine, in a background thread).
     Rip(PathBuf),
@@ -375,6 +384,10 @@ pub struct Setup {
     pub resume: bool,
     /// Warp while a program loads (#36).
     pub auto_warp: bool,
+    /// Run-ahead frames (#35, 0 = off).
+    pub run_ahead: u32,
+    /// Rewind buffer in seconds (#49, 0 = off).
+    pub rewind_seconds: u32,
 }
 
 /// What sits in a drive slot, carried across power cycles.
@@ -441,12 +454,17 @@ pub struct Emu {
     program: Option<String>,
     states: Store,
     states_gen: u64,
+    run_ahead: u32,
+    rewind: Rewind<C64>,
+    rewinding: bool,
+    rewind_t: Instant,
 }
 
 impl Emu {
     pub fn new(setup: Setup, shared: Arc<Shared>) -> Emu {
         let setup_states_dir = setup.states_dir.clone();
         let auto_warp = setup.auto_warp;
+        let (run_ahead, rewind_seconds) = (setup.run_ahead, setup.rewind_seconds);
         let latency = latency_samples(super::sound::PREFERRED_RATE);
         let audio = Audio::open(latency);
         let rate = audio.rate;
@@ -501,6 +519,10 @@ impl Emu {
             program: None,
             states: Store::new(setup_states_dir),
             states_gen: 0,
+            run_ahead: run_ahead.min(4),
+            rewind: Rewind::new(rewind_seconds, 50.0),
+            rewinding: false,
+            rewind_t: Instant::now(),
         };
         emu.power_cycle();
         emu.check_model();
@@ -633,6 +655,7 @@ impl Emu {
         // The old machine's host-folder writes go out before it is replaced.
         self.apply_host_changes();
         *self.c64 = m;
+        self.rewind.clear();
         self.autostart = None;
         self.shared.message.lock().unwrap().take();
         for (i, dev) in [8u8, 9].into_iter().enumerate() {
@@ -669,6 +692,37 @@ impl Emu {
         Ok(meta.program)
     }
 
+    /// Frames per second of the machine's video standard.
+    fn fps(&self) -> f64 {
+        self.clock_hz / self.frame_cycles
+    }
+
+    /// Show the next older rewind copy and continue from it (#49).
+    fn rewind_step(&mut self) {
+        let Some(m) = self.rewind.back() else {
+            return;
+        };
+        // Host-folder writes of the machine being replaced go out first.
+        self.apply_host_changes();
+        *self.c64 = *m;
+        // Host-folder writes still pending in the copy went out from the live machine
+        // already (it carried them on): don't write them twice.
+        for dev in 8..=9u8 {
+            self.c64.take_host_changes(dev);
+        }
+        self.c64
+            .set_audio_rate(if self.warp { 0 } else { self.audio.rate });
+        self.c64.take_audio();
+        self.rate = self.audio.rate;
+        self.c64.bus.input.joy1 = self.joy[0];
+        self.c64.bus.input.joy2 = self.joy[1];
+        self.c64.bus.input.matrix = self.keys.0;
+        self.c64.bus.input.restore = self.keys.1;
+        self.seen_frame = self.c64.bus.vic.frame;
+        self.frame_start = self.c64.cpu.cycles;
+        self.publish();
+    }
+
     fn run_loop(&mut self, rx: &Receiver<Cmd>) {
         // BADLINE_GUI_STATS=1: speed, audio fill, rate and device underruns (they also
         // count while warp/autostart mutes the SID) twice a second on stderr.
@@ -692,6 +746,18 @@ impl Emu {
                 }
             }
             self.check_model();
+            if self.rewinding {
+                if self.rewind_t.elapsed() >= REWIND_STEP {
+                    self.rewind_t = Instant::now();
+                    self.rewind_step();
+                }
+                match rx.recv_timeout(Duration::from_millis(2)) {
+                    Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => return,
+                    Ok(cmd) => self.handle(cmd),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                continue;
+            }
             if !self.warp {
                 let frac = (self.c64.cpu.cycles.saturating_sub(self.frame_start) as f64
                     / self.frame_cycles)
@@ -793,6 +859,9 @@ impl Emu {
             self.frame_no += 1;
             self.frame_start = self.c64.cpu.cycles;
             self.auto_warp_frame();
+            if !self.warp && self.parked.is_none() {
+                self.rewind.frame(&self.c64);
+            }
             if !self.warp {
                 let t = self.shared.now();
                 self.shared.sync.lock().unwrap().completed(n, t);
@@ -832,10 +901,20 @@ impl Emu {
             n: self.frame_no - 1,
             at: self.shared.epoch.elapsed(),
             model: self.c64.bus.vic.model,
-            pixels: super::geometry::frame_pixels(
-                &self.c64.bus.vic.last_frame[..],
-                self.c64.bus.vic.timing(),
-            ),
+            pixels: if self.run_ahead > 0
+                && !self.warp
+                && !self.rewinding
+                && self.parked.is_none()
+                && self.autostart.is_none()
+            {
+                let ahead = self.c64.run_ahead(self.run_ahead);
+                super::geometry::frame_pixels(&ahead.bus.vic.last_frame[..], ahead.bus.vic.timing())
+            } else {
+                super::geometry::frame_pixels(
+                    &self.c64.bus.vic.last_frame[..],
+                    self.c64.bus.vic.timing(),
+                )
+            },
         });
         let mut q = self.shared.frames.lock().unwrap();
         q.push_back(frame);
@@ -1001,6 +1080,8 @@ impl Emu {
                     | Cmd::SetDos(_)
                     | Cmd::Volume(_)
                     | Cmd::KeepPitch(_)
+                    | Cmd::RunAhead(_)
+                    | Cmd::RewindBuffer(_)
                     | Cmd::Setup(_)
                     | Cmd::Quit
             )
@@ -1254,6 +1335,30 @@ impl Emu {
                 self.load_state(&which)
                     .map(|p| self.shared.notice(format!("state{n} loaded: {p}")))
             }
+            Cmd::RunAhead(n) => {
+                self.run_ahead = n.min(4);
+                Ok(())
+            }
+            Cmd::RewindBuffer(secs) => {
+                self.rewind.set_seconds(secs, self.fps());
+                Ok(())
+            }
+            Cmd::Rewind(on) => {
+                if on && !self.rewinding {
+                    if self.rewind.enabled() && self.parked.is_none() {
+                        self.rewinding = true;
+                        // First step at once.
+                        self.rewind_t = Instant::now() - REWIND_STEP;
+                    } else if !self.rewind.enabled() {
+                        self.shared
+                            .notice("rewind is off (Machine page)".to_string());
+                    }
+                } else if !on && self.rewinding {
+                    self.rewinding = false;
+                    self.rebase();
+                }
+                Ok(())
+            }
             Cmd::AutoWarp(on) => {
                 self.auto.enabled = on;
                 self.auto.reset();
@@ -1384,6 +1489,7 @@ impl Emu {
 
     /// Fresh machine with the configured drives; disks stay where they were.
     fn power_cycle(&mut self) {
+        self.rewind.clear();
         let media = [self.take_media(8), self.take_media(9)];
         // The cartridge stays plugged in (with its state, e.g. flash contents).
         let cart = self.c64.bus.cart.take();

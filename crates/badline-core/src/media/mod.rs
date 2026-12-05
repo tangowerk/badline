@@ -6,6 +6,8 @@
 //! GCR-encoded with the standard 1541 format layout, G64 tracks taken verbatim, and
 //! both are converted to flux on insert (one transition at the start of each 1 cell).
 
+use std::sync::Arc;
+
 pub mod crt;
 pub mod d64;
 pub mod g64;
@@ -53,8 +55,9 @@ impl Track {
 /// One revolution of a half-track as flux transitions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FluxTrack {
-    /// Transition angles, strictly increasing, each `< REV`.
-    pub flux: Vec<u32>,
+    /// Transition angles, strictly increasing, each `< REV`. Shared between copies of
+    /// a machine (run-ahead, rewind) until one of them writes the track.
+    pub flux: Arc<Vec<u32>>,
     /// Bit cells per revolution of the image this track came from (0 = none); the
     /// grid [`FluxTrack::to_cells`] uses for export.
     pub cells: u32,
@@ -66,9 +69,9 @@ impl FluxTrack {
         let flux = (0..t.bits)
             .filter(|&k| t.bit(k))
             .map(|k| cell_start(k, t.bits))
-            .collect();
+            .collect::<Vec<u32>>();
         FluxTrack {
-            flux,
+            flux: Arc::new(flux),
             cells: t.bits,
         }
     }
@@ -88,7 +91,7 @@ impl FluxTrack {
     pub fn replace(&mut self, start: u32, end: u32, new: &[u32]) {
         let a = self.flux.partition_point(|&x| x < start);
         let b = self.flux.partition_point(|&x| x < end);
-        self.flux.splice(a..b, new.iter().copied());
+        Arc::make_mut(&mut self.flux).splice(a..b, new.iter().copied());
     }
 
     /// Bit stream as a data separator sees it: each gap between transitions becomes
@@ -155,7 +158,7 @@ impl FluxTrack {
     pub fn to_cells(&self, bits: u32) -> Track {
         let mut data = vec![0u8; (bits as usize).div_ceil(8)];
         let mut k = 0;
-        for &a in &self.flux {
+        for &a in self.flux.iter() {
             while cell_start(k + 1, bits) <= a {
                 k += 1;
             }

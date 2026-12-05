@@ -89,6 +89,7 @@ instead. Alt+T shows the display telemetry (strategy, rates, jitter, speed, audi
 | Alt+1 … Alt+9 | load the newest … ninth newest state |
 | Alt+PageUp / Alt+PageDown / Alt+M | volume up / down / sound on-off |
 | Alt+R | rip graphics and music of the running program (see below) |
+| Alt+← (hold) | rewind: step back through the last 30 seconds, release to play on from there |
 
 Saved states keep the whole machine with its disks, cartridge and tape; loading one
 never writes to your image files by itself (changed disks go through the usual
@@ -97,6 +98,15 @@ start without a file – a power cycle starts fresh; switch it off on the Machin
 The States page (F12) shows all saved states as pictures with program, date, play
 time and a note; click one to load it, tick several to delete or export them.
 States live in `~/.local/share/badline/states` (Windows/macOS: next to the config).
+
+**Rewind and run-ahead** (Machine page): badline keeps a copy of the machine five
+times a second for the last 30 seconds (5-300 s, about 40 MB for 30 s); hold Alt+←
+to go back – the picture steps back at five times play speed – and let go to play on
+from there. Run-ahead (off by default, 1-4 frames) shows the picture that many
+frames ahead of the machine, so games that react a frame or two late to the
+joystick feel immediate; it costs one extra emulated frame per run-ahead frame and
+pauses itself in warp and while a program loads. Too many frames make the picture
+jump on input – one or two are usually right.
 
 **Asset ripper** (Alt+R or the Video page): badline watches the next 10 seconds of
 the running program on a copy of the machine – the emulation keeps going – and

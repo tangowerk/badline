@@ -75,7 +75,7 @@ impl CartKind {
 /// Cycles an Epyx FastLoad access keeps EXROM low (capacitor discharge; verify).
 pub const EPYX_HOLD_CYCLES: u64 = 512;
 
-type Bank = Box<[u8; 0x2000]>;
+type Bank = std::sync::Arc<[u8; 0x2000]>;
 
 /// A cartridge plugged into the expansion port.
 #[derive(Clone)]
@@ -193,7 +193,7 @@ fn put(v: &mut Vec<Option<Bank>>, bank: usize, data: &[u8]) {
     if v.len() <= bank {
         v.resize(bank + 1, None);
     }
-    let mut b: Bank = Box::new([0xFF; 0x2000]);
+    let mut b = Box::new([0xFF; 0x2000]);
     if data.is_empty() {
         return;
     }
@@ -201,7 +201,8 @@ fn put(v: &mut Vec<Option<Bank>>, bank: usize, data: &[u8]) {
     for (i, x) in b.iter_mut().enumerate() {
         *x = data[i % data.len()];
     }
-    v[bank] = Some(b);
+    // Shared between copies of the machine (run-ahead, rewind): ROM never changes.
+    v[bank] = Some(Bank::from(b));
 }
 
 /// Our clean-room EasyAPI driver for 2 × Am29F040 (`eapi/eapi.asm`, built with acme).

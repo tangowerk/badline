@@ -1457,6 +1457,44 @@ impl Ui {
             self.emu(Cmd::AutoWarp(cfg.machine.auto_warp));
             self.actions.push(Action::Config);
         }
+        ui.horizontal(|ui| {
+            ui.label("Run-ahead:");
+            let mut changed = false;
+            for (n, text) in [(0, "off"), (1, "1"), (2, "2"), (3, "3"), (4, "4")] {
+                changed |= ui
+                    .radio_value(&mut cfg.machine.run_ahead, n, text)
+                    .on_hover_text(
+                        "Shows the picture this many frames ahead of the machine, so \
+                         games that react a frame or two late feel immediate. Costs one \
+                         extra frame of emulation per step; off in warp and while loading. \
+                         Too much run-ahead makes the picture skip on input.",
+                    )
+                    .changed();
+            }
+            if changed {
+                self.emu(Cmd::RunAhead(cfg.machine.run_ahead));
+                self.actions.push(Action::Config);
+            }
+            ui.label("frames");
+        });
+        ui.horizontal(|ui| {
+            let mut changed = ui
+                .checkbox(&mut cfg.machine.rewind, "Rewind (hold Alt+←)")
+                .on_hover_text(
+                    "Keeps a copy of the machine five times a second; hold the rewind \
+                     key to step back, release it to continue from there.",
+                )
+                .changed();
+            ui.add_enabled_ui(cfg.machine.rewind, |ui| {
+                changed |= ui
+                    .add(egui::Slider::new(&mut cfg.machine.rewind_secs, 5..=300).suffix(" s"))
+                    .changed();
+            });
+            if changed {
+                self.emu(Cmd::RewindBuffer(cfg.machine.rewind_seconds()));
+                self.actions.push(Action::Config);
+            }
+        });
         ui.add_space(10.0);
         heading(ui, "SID", "takes effect at the next power cycle");
         let mut model = cfg.machine.sid_model();

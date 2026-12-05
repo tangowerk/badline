@@ -78,7 +78,9 @@ enum State {
 #[derive(Clone)]
 pub struct Flash {
     pub kind: FlashType,
-    pub data: Vec<u8>,
+    /// Chip contents; shared between copies of a machine until one programs or
+    /// erases it.
+    pub data: std::sync::Arc<Vec<u8>>,
     state: State,
     /// Autoselect is left only by a reset command; it survives the program state.
     busy_until: u64,
@@ -100,7 +102,7 @@ impl Flash {
         data[..n].copy_from_slice(&image[..n]);
         Flash {
             kind,
-            data,
+            data: data.into(),
             state: State::Read,
             busy_until: 0,
             prog_bit7: 0,
@@ -150,7 +152,7 @@ impl Flash {
         let ss = self.kind.sector_size();
         for s in 0..8 {
             if self.sectors & (1 << s) != 0 {
-                self.data[s * ss..(s + 1) * ss].fill(0xFF);
+                std::sync::Arc::make_mut(&mut self.data)[s * ss..(s + 1) * ss].fill(0xFF);
                 self.dirty = true;
             }
         }
@@ -212,7 +214,7 @@ impl Flash {
                 let i = self.mask(addr);
                 let new = self.data[i] & v;
                 if new != self.data[i] {
-                    self.data[i] = new;
+                    std::sync::Arc::make_mut(&mut self.data)[i] = new;
                     self.dirty = true;
                 }
                 self.prog_bit7 = v & 0x80;
