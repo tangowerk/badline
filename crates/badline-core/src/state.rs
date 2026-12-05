@@ -336,6 +336,8 @@ impl<T: Field + Clone> Field for Arc<T> {
     fn field(&mut self, s: &mut Snap) {
         if s.load {
             Arc::make_mut(self).field(s);
+        } else if let Some(v) = Arc::get_mut(self) {
+            v.field(s);
         } else {
             // Saving never changes the value; work on a clone only if shared.
             let mut v = (**self).clone();

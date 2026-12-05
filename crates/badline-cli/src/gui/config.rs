@@ -248,6 +248,12 @@ pub struct MachineConfig {
     pub resume: bool,
     /// Warp while a program loads from disk or tape and the picture stays calm.
     pub auto_warp: bool,
+    /// Run-ahead (#35): frames the picture is computed ahead of the machine (0 = off,
+    /// up to 4) – cuts the input lag of programs that react that many frames late.
+    pub run_ahead: u32,
+    /// Rewind (#49): keep the last `rewind_seconds` of play.
+    pub rewind: bool,
+    pub rewind_secs: u32,
 }
 
 impl Default for MachineConfig {
@@ -257,11 +263,23 @@ impl Default for MachineConfig {
             vic: "6569".into(),
             resume: true,
             auto_warp: true,
+            run_ahead: 0,
+            rewind: true,
+            rewind_secs: super::rewind::DEFAULT_SECONDS,
         }
     }
 }
 
 impl MachineConfig {
+    /// Rewind buffer length (0 = off).
+    pub fn rewind_seconds(&self) -> u32 {
+        if self.rewind {
+            self.rewind_secs.clamp(5, 300)
+        } else {
+            0
+        }
+    }
+
     pub fn sid_model(&self) -> badline_core::c64::sid::SidModel {
         badline_core::c64::sid::SidModel::parse(&self.sid).unwrap_or_default()
     }

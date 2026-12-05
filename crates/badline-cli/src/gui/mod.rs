@@ -18,6 +18,7 @@ pub mod mouse;
 pub mod pads;
 pub mod presented;
 pub mod report;
+pub mod rewind;
 pub mod setup;
 pub mod smartcrop;
 pub mod sound;
@@ -134,6 +135,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         egui: None,
         keyboard: Keyboard::default(),
         mods: ModifiersState::empty(),
+        rewind_key: None,
+        pad_rewind: false,
         dirty: true,
         pads: pads::Pads::new(),
         pad_names: Vec::new(),
@@ -227,6 +230,9 @@ struct App {
     ui: Ui,
     keyboard: Keyboard,
     mods: ModifiersState,
+    /// Key held for rewind (#49): its release ends rewinding, whatever modifiers.
+    rewind_key: Option<KeyCode>,
+    pad_rewind: bool,
     /// A window event arrived since the last redraw request (paused redraws).
     dirty: bool,
     pads: pads::Pads,
@@ -445,6 +451,8 @@ impl App {
                     states_dir: states::Store::default_dir(),
                     resume: self.cfg.machine.resume,
                     auto_warp: self.cfg.machine.auto_warp,
+                    run_ahead: self.cfg.machine.run_ahead,
+                    rewind_seconds: self.cfg.machine.rewind_seconds(),
                     ports: [0, 1].map(|p| self.cfg.input.port_device(p)),
                 };
                 // An archive on the command line: its only medium starts, else the
@@ -981,6 +989,13 @@ impl App {
     }
 
     /// Run a hotkey action.
+    fn stop_rewind(&mut self) {
+        if self.rewind_key.take().is_some() || self.pad_rewind {
+            self.pad_rewind = false;
+            self.send(Cmd::Rewind(false));
+        }
+    }
+
     fn run_hot(&mut self, h: Hot) {
         use badline_core::c64::datasette::Button as Tape;
         match h {
@@ -1009,6 +1024,15 @@ impl App {
             Hot::Pause => self.toggle_pause(),
             Hot::Screenshot => self.screenshot(),
             Hot::Rip => self.send(Cmd::Rip(self.cfg.video.screenshot_dir())),
+            // Pads report presses only: press to start, press again to stop.
+            Hot::Rewind => {
+                if self.pad_rewind {
+                    self.stop_rewind();
+                } else {
+                    self.pad_rewind = true;
+                    self.send(Cmd::Rewind(true));
+                }
+            }
             Hot::Paste => {
                 if let Some(text) = self.egui.as_mut().and_then(|e| e.clipboard_text()) {
                     // Release CTRL first, or every pasted key would be a CTRL chord.
@@ -1257,9 +1281,24 @@ impl App {
             // With the overlay open, text-editing chords belong to egui.
             .filter(|&h| !ui_keys || (!hotkeys::is_text_key(code) && h != Hot::Paste))
         {
+            if h == Hot::Rewind {
+                if down && !ev.repeat && self.rom_dialog.is_none() {
+                    self.rewind_key = Some(code);
+                    self.send(Cmd::Rewind(true));
+                }
+                if !down {
+                    self.stop_rewind();
+                }
+                return;
+            }
             if down && !ev.repeat && (self.rom_dialog.is_none() || h == Hot::Fullscreen) {
                 self.run_hot(h);
             }
+            return;
+        }
+        if !down && self.rewind_key == Some(code) {
+            // Released after the modifier: still the rewind key.
+            self.stop_rewind();
             return;
         }
         if self.setup.is_some() && !ui_keys {
@@ -1975,6 +2014,7 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => {
                 // Keys released while unfocused never arrive: let go of everything.
                 self.keyboard.clear();
+                self.stop_rewind();
                 self.send_keys();
                 self.release_mouse();
             }

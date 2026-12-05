@@ -117,7 +117,7 @@ pub fn parse(data: &[u8]) -> Result<Disk, String> {
         }
         let zone = speed_zone((half / 2 + 1) as u8);
         disk.tracks[half] = FluxTrack {
-            flux,
+            flux: flux.into(),
             cells: REV / (4 * (16 - zone as u32)),
         };
     }
@@ -149,7 +149,7 @@ pub fn write(disk: &Disk) -> Vec<u8> {
         out.push(entry as u8);
         let mut cells: Vec<u8> = Vec::with_capacity(2 * t.flux.len());
         let mut last = 0u64;
-        for &a in &t.flux {
+        for &a in t.flux.iter() {
             // round(2.5·a), halves up; a transition right at the index (gap 0 would
             // mean overflow) moves 1 tick later, which still rounds back to angle 0.
             let tick = (5 * a as u64).div_ceil(2).max(last + 1);
@@ -181,9 +181,12 @@ mod tests {
     #[test]
     fn round_trip_is_lossless() {
         let mut d = Disk::blank();
-        d.tracks[0].flux = vec![0, 1, 2, 3, 64, 1000, 70_000, REV - 1];
+        d.tracks[0].flux = vec![0, 1, 2, 3, 64, 1000, 70_000, REV - 1].into();
         d.tracks[0].cells = REV / 64;
-        d.tracks[35].flux = (0..40_000).map(|k| k * 79 + 13).collect();
+        d.tracks[35].flux = (0..40_000)
+            .map(|k| k * 79 + 13)
+            .collect::<Vec<u32>>()
+            .into();
         d.tracks[35].cells = REV / 56;
         let back = parse(&write(&d)).unwrap();
         // Angle 0 cannot be stored (gap 0 means overflow): it moves 1 tick, which

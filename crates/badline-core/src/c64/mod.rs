@@ -1012,6 +1012,24 @@ impl C64 {
         self.bus.sid.take_samples()
     }
 
+    /// Run-ahead (#35): a copy of the machine `frames` completed frames further on,
+    /// without audio. Its last frame is what a program with that many frames of
+    /// input lag will show for the input as it is now; the machine itself does not
+    /// move. Copies are cheap: disk tracks and cartridge ROM/flash are shared until
+    /// written.
+    pub fn run_ahead(&self, frames: u32) -> Box<C64> {
+        let mut m = Box::new(self.clone());
+        m.set_audio_rate(0);
+        for _ in 0..frames {
+            let f = m.bus.vic.frame;
+            while m.bus.vic.frame == f {
+                m.tick();
+            }
+        }
+        m.sync_drives();
+        m
+    }
+
     /// Run `n` cycles.
     pub fn run_cycles(&mut self, n: u64) {
         for _ in 0..n {
