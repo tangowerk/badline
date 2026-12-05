@@ -1459,20 +1459,45 @@ impl Ui {
         }
         ui.horizontal(|ui| {
             ui.label("Run-ahead:");
-            let mut changed = false;
-            for (n, text) in [(0, "off"), (1, "1"), (2, "2"), (3, "3"), (4, "4")] {
+            const HELP: &str = "Shows the picture this many frames ahead of the machine, so \
+                 games that react a frame or two late feel immediate. Costs one extra frame \
+                 of emulation per step; off in warp and while loading. Too much run-ahead \
+                 makes the picture skip on input.";
+            // 5 = auto (the measured level is shown next to it).
+            let mut sel = if cfg.machine.run_ahead_auto {
+                5
+            } else {
+                cfg.machine.run_ahead.min(4)
+            };
+            let auto_text = if cfg.machine.run_ahead_auto {
+                format!("auto ({})", v.status.run_ahead)
+            } else {
+                "auto".to_string()
+            };
+            let mut changed = ui
+                .radio_value(&mut sel, 0, "off")
+                .on_hover_text(HELP)
+                .changed();
+            changed |= ui
+                .radio_value(&mut sel, 5, auto_text)
+                .on_hover_text(
+                    "Measures how many frames the running program takes to react to \
+                     the joystick or keyboard at its first inputs and uses that – \
+                     remembered per program.",
+                )
+                .changed();
+            for (n, text) in [(1, "1"), (2, "2"), (3, "3"), (4, "4")] {
                 changed |= ui
-                    .radio_value(&mut cfg.machine.run_ahead, n, text)
-                    .on_hover_text(
-                        "Shows the picture this many frames ahead of the machine, so \
-                         games that react a frame or two late feel immediate. Costs one \
-                         extra frame of emulation per step; off in warp and while loading. \
-                         Too much run-ahead makes the picture skip on input.",
-                    )
+                    .radio_value(&mut sel, n, text)
+                    .on_hover_text(HELP)
                     .changed();
             }
             if changed {
-                self.emu(Cmd::RunAhead(cfg.machine.run_ahead));
+                cfg.machine.run_ahead_auto = sel == 5;
+                if sel != 5 {
+                    cfg.machine.run_ahead = sel;
+                }
+                self.emu(Cmd::RunAhead(cfg.machine.run_ahead_mode()));
                 self.actions.push(Action::Config);
             }
             ui.label("frames");

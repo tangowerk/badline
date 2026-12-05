@@ -248,7 +248,15 @@ impl Display {
         let o = &self.output;
         let range = self
             .os_vrr
-            .or_else(|| self.edid.as_ref().and_then(Edid::vrr_range));
+            .or_else(|| self.edid.as_ref().and_then(Edid::vrr_range))
+            // The compositor has VRR on for this output, so the connector supports
+            // it: the range descriptor is the driver's range (laptop eDP panels
+            // have no FreeSync block – KC's panel: 40-60 Hz, fullscreen only).
+            .or_else(|| {
+                (o.vrr_active == Some(true))
+                    .then(|| self.edid.as_ref()?.range)
+                    .flatten()
+            });
         let usable = match o.vrr_setting {
             VrrSetting::On => true,
             VrrSetting::Off => false,
@@ -413,6 +421,31 @@ mod tests {
         assert_eq!(d.vrr(false), None);
         d.edid.as_mut().unwrap().freesync = None;
         assert_eq!(d.vrr(true), None);
+    }
+
+    #[test]
+    fn active_vrr_takes_the_range_descriptor() {
+        // Laptop panel: range 40-60 Hz, no FreeSync block, VRR in fullscreen only.
+        let mut d = ultrawide(VrrSetting::Fullscreen);
+        d.output.refresh = Some(60.003);
+        let e = d.edid.as_mut().unwrap();
+        (e.freesync, e.range) = (None, Some((40.0, 60.0)));
+        assert_eq!(
+            d.vrr(true),
+            None,
+            "no hint until the compositor switched it on"
+        );
+        d.output.vrr_active = Some(true);
+        assert_eq!(
+            d.vrr(true),
+            Some(VrrRange {
+                min: 40.0,
+                max: 60.0
+            })
+        );
+        assert_eq!(d.vrr(false), None, "window: fullscreen-only setting");
+        let f = facts(Target::PAL, &d, true, None, false);
+        assert_eq!(decide(&f, &Prefs::default()).to_string(), "vrr1");
     }
 
     #[test]

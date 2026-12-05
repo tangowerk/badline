@@ -7,6 +7,7 @@
 //! how fast the emulation runs is decided by the display sync ([`sync`],
 //! [`crate::timing`]): VSync lock, VRR, or blending by time as the fallback.
 
+pub mod autoahead;
 pub mod autowarp;
 pub mod config;
 pub mod display;
@@ -452,6 +453,8 @@ impl App {
                     resume: self.cfg.machine.resume,
                     auto_warp: self.cfg.machine.auto_warp,
                     run_ahead: self.cfg.machine.run_ahead,
+                    run_ahead_auto: self.cfg.machine.run_ahead_auto,
+                    run_ahead_titles: self.cfg.machine.run_ahead_titles.clone(),
                     rewind_seconds: self.cfg.machine.rewind_seconds(),
                     ports: [0, 1].map(|p| self.cfg.input.port_device(p)),
                 };
@@ -1105,14 +1108,13 @@ impl App {
                 self.shared.notice(format!("palette: {next}"));
             }
             Hot::CycleRunAhead => {
-                let n = (self.cfg.machine.run_ahead.min(4) + 1) % 5;
-                self.cfg.machine.run_ahead = n;
-                self.send(Cmd::RunAhead(n));
+                self.cfg.machine.cycle_run_ahead();
+                let mode = self.cfg.machine.run_ahead_mode();
+                self.send(Cmd::RunAhead(mode));
                 self.save_config();
-                self.shared.notice(if n == 0 {
-                    "run-ahead off".to_string()
-                } else {
-                    format!("run-ahead: {n} frame{}", if n == 1 { "" } else { "s" })
+                self.shared.notice(match mode {
+                    None => "run-ahead: auto".to_string(),
+                    Some(n) => format!("run-ahead: {}", emu::frames_text(n)),
                 });
             }
         }
@@ -1829,6 +1831,12 @@ impl App {
                     self.shared.now(),
                 );
             }
+        }
+        if let Some((title, n)) = &status.run_ahead_learned
+            && self.cfg.machine.run_ahead_titles.get(title) != Some(n)
+        {
+            self.cfg.machine.run_ahead_titles.insert(title.clone(), *n);
+            self.save_config();
         }
         if let Some((key, l, d)) = learned {
             let mut p = config::DisplayProfile::from_learned(&l, d.to_string());

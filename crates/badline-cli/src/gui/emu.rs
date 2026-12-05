@@ -10,6 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use super::autoahead::AutoAhead;
 use super::autowarp::{self, AutoWarp};
 use super::rewind::Rewind;
 use badline_core::c64::C64;
@@ -157,6 +158,10 @@ pub struct Status {
     pub states_gen: u64,
     /// Name of the running program (window title), see `Emu::program_label`.
     pub program: Option<String>,
+    /// Run-ahead frames in use (automatic or fixed).
+    pub run_ahead: u32,
+    /// Automatic run-ahead: level measured for the running program (to store).
+    pub run_ahead_learned: Option<(String, u32)>,
 }
 
 /// Snapshot of the datasette.
@@ -323,7 +328,8 @@ pub enum Cmd {
     /// Save the machine as a new entry of the state list.
     SaveState,
     /// Run-ahead frames (#35, 0 = off).
-    RunAhead(u32),
+    /// Run-ahead frames; `None` = automatic (#148).
+    RunAhead(Option<u32>),
     /// Rewind buffer length in seconds (#49, 0 = off).
     RewindBuffer(u32),
     /// Rewind key held (true) or released.
@@ -384,8 +390,12 @@ pub struct Setup {
     pub resume: bool,
     /// Warp while a program loads (#36).
     pub auto_warp: bool,
-    /// Run-ahead frames (#35, 0 = off).
+    /// Run-ahead frames (#35, 0 = off) when not automatic.
     pub run_ahead: u32,
+    /// Automatic run-ahead (#148): measured per title.
+    pub run_ahead_auto: bool,
+    /// Levels measured earlier, by program name.
+    pub run_ahead_titles: std::collections::BTreeMap<String, u32>,
     /// Rewind buffer in seconds (#49, 0 = off).
     pub rewind_seconds: u32,
 }
@@ -455,6 +465,11 @@ pub struct Emu {
     states: Store,
     states_gen: u64,
     run_ahead: u32,
+    ahead_auto: bool,
+    auto_ahead: AutoAhead,
+    ahead_titles: std::collections::BTreeMap<String, u32>,
+    /// Time the frame-end work takes (pacing finishes the frame that much earlier).
+    end_cost: EndCost,
     rewind: Rewind<C64>,
     rewinding: bool,
     rewind_t: Instant,
@@ -465,6 +480,7 @@ impl Emu {
         let setup_states_dir = setup.states_dir.clone();
         let auto_warp = setup.auto_warp;
         let (run_ahead, rewind_seconds) = (setup.run_ahead, setup.rewind_seconds);
+        let (ahead_auto, ahead_titles) = (setup.run_ahead_auto, setup.run_ahead_titles.clone());
         let latency = latency_samples(super::sound::PREFERRED_RATE);
         let audio = Audio::open(latency);
         let rate = audio.rate;
@@ -520,6 +536,10 @@ impl Emu {
             states: Store::new(setup_states_dir),
             states_gen: 0,
             run_ahead: run_ahead.min(4),
+            ahead_auto,
+            auto_ahead: AutoAhead::default(),
+            ahead_titles,
+            end_cost: EndCost::default(),
             rewind: Rewind::new(rewind_seconds, 50.0),
             rewinding: false,
             rewind_t: Instant::now(),
@@ -655,6 +675,7 @@ impl Emu {
         // The old machine's host-folder writes go out before it is replaced.
         self.apply_host_changes();
         *self.c64 = m;
+        self.auto_ahead.cancel();
         self.rewind.clear();
         self.autostart = None;
         self.shared.message.lock().unwrap().take();
@@ -705,6 +726,7 @@ impl Emu {
         // Host-folder writes of the machine being replaced go out first.
         self.apply_host_changes();
         *self.c64 = *m;
+        self.auto_ahead.cancel();
         // Host-folder writes still pending in the copy went out from the live machine
         // already (it carried them on): don't write them twice.
         for dev in 8..=9u8 {
@@ -764,7 +786,13 @@ impl Emu {
                     .min(1.0);
                 let (due, speed) = {
                     let s = self.shared.sync.lock().unwrap();
-                    (s.due_at(self.frame_no, frac), s.speed())
+                    // Finish the frame early by what its end costs (run-ahead copy,
+                    // rewind and lag-probe copies), so the picture is ready by the
+                    // deadline even with a slowly clocked CPU.
+                    (
+                        s.due_at(self.frame_no, frac) - self.end_cost.get(),
+                        s.speed(),
+                    )
                 };
                 if speed != self.speed {
                     self.speed = speed;
@@ -858,9 +886,18 @@ impl Emu {
             let n = self.frame_no;
             self.frame_no += 1;
             self.frame_start = self.c64.cpu.cycles;
+            let t_end = self.shared.now();
             self.auto_warp_frame();
             if !self.warp && self.parked.is_none() {
                 self.rewind.frame(&self.c64);
+            }
+            if !self.lag_measurable() {
+                self.auto_ahead.cancel();
+            } else if let Some(n) = self.auto_ahead.frame(&self.c64) {
+                self.shared.notice(match n {
+                    0 => "run-ahead auto: not needed (reacts at once)".to_string(),
+                    n => format!("run-ahead auto: {}", frames_text(n)),
+                });
             }
             // In warp the display can't show more than its refresh rate anyway.
             let since = self
@@ -877,6 +914,7 @@ impl Emu {
             if !self.warp {
                 let t = self.shared.now();
                 self.shared.sync.lock().unwrap().completed(n, t);
+                self.end_cost.add(t - t_end);
             }
         }
     }
@@ -896,6 +934,46 @@ impl Emu {
         }
     }
 
+    /// Run-ahead frames in use: measured for the program (#148) or fixed.
+    fn ahead_frames(&self) -> u32 {
+        if self.ahead_auto {
+            self.auto_ahead.level()
+        } else {
+            self.run_ahead
+        }
+    }
+
+    /// The input is about to change: measure the program's reaction (automatic
+    /// run-ahead), unless the machine isn't the one being played right now.
+    fn probe_lag(&mut self, set_input: impl FnOnce(&mut C64)) {
+        if self.lag_measurable() {
+            self.auto_ahead.input_changed(&self.c64, set_input);
+        }
+    }
+
+    /// The machine is the one being played at normal speed.
+    fn lag_measurable(&self) -> bool {
+        self.ahead_auto
+            && !self.warp
+            && !self.rewinding
+            && self.autostart.is_none()
+            && self.parked.is_none()
+    }
+
+    /// Automatic run-ahead is kept per program: start over when another one runs.
+    fn track_title(&mut self) {
+        let title = self.program_label();
+        if self.auto_ahead.title() != title.as_deref() {
+            let known = title
+                .as_ref()
+                .and_then(|t| self.ahead_titles.get(t).copied());
+            self.auto_ahead.set_title(title, known);
+        }
+        if let Some((t, n)) = self.auto_ahead.learned() {
+            self.ahead_titles.insert(t, n);
+        }
+    }
+
     fn publish(&mut self) {
         self.seq += 1;
         self.published_at = self.shared.epoch.elapsed();
@@ -904,13 +982,13 @@ impl Emu {
             n: self.frame_no - 1,
             at: self.shared.epoch.elapsed(),
             model: self.c64.bus.vic.model,
-            pixels: if self.run_ahead > 0
+            pixels: if self.ahead_frames() > 0
                 && !self.warp
                 && !self.rewinding
                 && self.parked.is_none()
                 && self.autostart.is_none()
             {
-                let ahead = self.c64.run_ahead(self.run_ahead);
+                let ahead = self.c64.run_ahead(self.ahead_frames());
                 super::geometry::frame_pixels(&ahead.bus.vic.last_frame[..], ahead.bus.vic.timing())
             } else {
                 super::geometry::frame_pixels(
@@ -940,6 +1018,7 @@ impl Emu {
             st.underruns = self.audio.underruns();
             return;
         }
+        self.track_title();
         let mut s = Status {
             model: self.c64.bus.vic.model,
             dos_rom: self.setup.dos.is_some(),
@@ -975,6 +1054,8 @@ impl Emu {
             }),
             states_gen: self.states_gen,
             program: self.program_label(),
+            run_ahead: self.ahead_frames(),
+            run_ahead_learned: self.auto_ahead.learned(),
             ..Status::default()
         };
         for i in 0..2 {
@@ -1023,6 +1104,8 @@ impl Emu {
     /// take it back (a tool may have replaced it), re-apply the GUI's audio setup
     /// and restart the pacing (the call took real time).
     fn mcp_call(&mut self, body: &str) -> crate::mcp::HttpResponse {
+        // MCP tools may change or replace the machine.
+        self.auto_ahead.cancel();
         let (mut state, spare) = self.mcp.take().unwrap_or_else(|| {
             let shared = Arc::clone(&self.shared);
             let roms = self.setup.roms_dir.clone();
@@ -1105,6 +1188,15 @@ impl Emu {
                 if (0..8).any(|c| matrix[c] & !self.keys.0[c] != 0) || (restore && !self.keys.1) {
                     self.input_seen = true;
                 }
+                if (matrix, restore) != self.keys
+                    && self.autostart.is_none()
+                    && self.c64.typer.is_none()
+                {
+                    self.probe_lag(|c| {
+                        c.bus.input.matrix = matrix;
+                        c.bus.input.restore = restore;
+                    });
+                }
                 self.keys = (matrix, restore);
                 // An autostart types into the keyboard buffer and a paste owns the
                 // matrix until it is done; held keys wait. The setup's test machine
@@ -1140,6 +1232,12 @@ impl Emu {
             Cmd::Joy(joy) => {
                 if (0..2).any(|p| joy[p] & !self.joy[p] != 0) {
                     self.input_seen = true;
+                }
+                if joy != self.joy {
+                    self.probe_lag(|c| {
+                        c.bus.input.joy1 = joy[0];
+                        c.bus.input.joy2 = joy[1];
+                    });
                 }
                 self.joy = joy;
                 self.c64.bus.input.joy1 = joy[0];
@@ -1339,7 +1437,9 @@ impl Emu {
                     .map(|p| self.shared.notice(format!("state{n} loaded: {p}")))
             }
             Cmd::RunAhead(n) => {
-                self.run_ahead = n.min(4);
+                self.ahead_auto = n.is_none();
+                self.run_ahead = n.unwrap_or(0).min(4);
+                self.auto_ahead.cancel();
                 Ok(())
             }
             Cmd::RewindBuffer(secs) => {
@@ -1374,6 +1474,7 @@ impl Emu {
             }
             Cmd::Reset => {
                 self.c64.reset();
+                self.auto_ahead.cancel();
                 self.shared.notice("reset".into());
                 Ok(())
             }
@@ -1438,6 +1539,7 @@ impl Emu {
         };
         let p = *p;
         self.c64 = p.c64;
+        self.auto_ahead.cancel();
         self.autostart = p.autostart;
         self.user_warp = p.user_warp;
         if self.autostart.is_none() && self.c64.typer.is_none() {
@@ -1499,6 +1601,7 @@ impl Emu {
         // So does the datasette with its tape and keys.
         let tape = self.c64.take_tape();
         *self.c64 = C64::new(self.setup.roms.clone());
+        self.auto_ahead.cancel();
         self.c64.put_tape(tape);
         if let Some(mut c) = cart {
             c.reset(0);
@@ -2167,9 +2270,51 @@ pub fn spawn(
     (tx, handle)
 }
 
+/// Recent peak of the frame-end cost (s): jumps up at once, decays over ~2 s, capped
+/// at 8 ms so a single stall can't pull the whole schedule forward.
+#[derive(Default)]
+struct EndCost(f64);
+
+impl EndCost {
+    const DECAY: f64 = 0.99;
+    const MAX: f64 = 0.008;
+
+    fn add(&mut self, dt: f64) {
+        self.0 = (self.0 * Self::DECAY).max(dt.clamp(0.0, Self::MAX));
+    }
+
+    fn get(&self) -> f64 {
+        self.0
+    }
+}
+
+/// "1 frame" / "2 frames" / "off".
+pub fn frames_text(n: u32) -> String {
+    match n {
+        0 => "off".into(),
+        1 => "1 frame".into(),
+        n => format!("{n} frames"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn end_cost_follows_peaks_and_decays() {
+        let mut c = EndCost::default();
+        c.add(0.003);
+        assert_eq!(c.get(), 0.003);
+        c.add(0.001);
+        assert!(c.get() > 0.0029, "a peak holds a while");
+        for _ in 0..500 {
+            c.add(0.001);
+        }
+        assert!((c.get() - 0.001).abs() < 1e-9, "decays to the current cost");
+        c.add(1.0);
+        assert_eq!(c.get(), EndCost::MAX, "stalls are capped");
+    }
 
     #[test]
     fn petscii_names_and_load_typing() {

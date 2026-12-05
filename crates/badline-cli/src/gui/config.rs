@@ -250,7 +250,13 @@ pub struct MachineConfig {
     pub auto_warp: bool,
     /// Run-ahead (#35): frames the picture is computed ahead of the machine (0 = off,
     /// up to 4) – cuts the input lag of programs that react that many frames late.
+    /// Used when `run_ahead_auto` is off.
     pub run_ahead: u32,
+    /// Automatic run-ahead (#148): measure each program's input lag at its first
+    /// input changes and use that.
+    pub run_ahead_auto: bool,
+    /// Levels measured by the automatic run-ahead, by program name.
+    pub run_ahead_titles: std::collections::BTreeMap<String, u32>,
     /// Rewind (#49): keep the last `rewind_seconds` of play.
     pub rewind: bool,
     pub rewind_secs: u32,
@@ -264,6 +270,8 @@ impl Default for MachineConfig {
             resume: true,
             auto_warp: true,
             run_ahead: 0,
+            run_ahead_auto: true,
+            run_ahead_titles: Default::default(),
             rewind: true,
             rewind_secs: super::rewind::DEFAULT_SECONDS,
         }
@@ -271,6 +279,21 @@ impl Default for MachineConfig {
 }
 
 impl MachineConfig {
+    /// Run-ahead setting for the emulation: `None` = automatic.
+    pub fn run_ahead_mode(&self) -> Option<u32> {
+        (!self.run_ahead_auto).then_some(self.run_ahead.min(4))
+    }
+
+    /// Hotkey order: off → auto → 1 → 2 → 3 → 4 → off.
+    pub fn cycle_run_ahead(&mut self) {
+        (self.run_ahead_auto, self.run_ahead) = match (self.run_ahead_auto, self.run_ahead) {
+            (true, _) => (false, 1),
+            (false, 0) => (true, 0),
+            (false, n) if n >= 4 => (false, 0),
+            (false, n) => (false, n + 1),
+        };
+    }
+
     /// Rewind buffer length (0 = off).
     pub fn rewind_seconds(&self) -> u32 {
         if self.rewind {
