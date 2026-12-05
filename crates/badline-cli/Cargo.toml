@@ -33,6 +33,8 @@ serde = { workspace = true, optional = true }
 toml = { version = "1", optional = true }
 # Local date/time of saved states (M14 S2).
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+# Updater (#129): tar.gz release archives.
+flate2 = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.27", default-features = false }
 
