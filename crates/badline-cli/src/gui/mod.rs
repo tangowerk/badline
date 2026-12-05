@@ -54,6 +54,8 @@ use ui::{Action, RomAction, RomDialog, Ui, View};
 
 /// Display time behind the newest frame: one PAL frame, so there is a newer frame to
 /// blend towards.
+/// Strategy failures in one session before the display setup is suggested.
+const TROUBLE_FAILURES: u32 = 2;
 const BLEND_DELAY: Duration = Duration::from_micros(19_950);
 /// How long a notice stays in the status line.
 const MESSAGE_TIME: Duration = Duration::from_secs(8);
@@ -114,8 +116,6 @@ pub fn run(opts: Options) -> Result<(), String> {
     if opts.integer_scale {
         cfg.video.integer_scale = true;
     }
-    // First start without a file: the display setup opens once the machine runs.
-    let setup_auto = cfg.display.setup_prompt && !cfg.display.setup_seen && opts.file.is_none();
     let shared = Arc::new(Shared::new());
     if let Some(e) = cfg_err {
         shared.notice(e);
@@ -188,14 +188,12 @@ pub fn run(opts: Options) -> Result<(), String> {
         present_log: presented::PresentLog::from_env(),
         setup: None,
         setup_acked: false,
-        setup_auto,
-        setup_hinted: Vec::new(),
+        setup_hinted: false,
         live_mode: (Instant::now(), None),
         last_shown: None,
         env_check_live: true,
         setup_script: setup::script_from_env(),
         setup_since: Instant::now(),
-        started: Instant::now(),
         error: None,
         exit: false,
     };
@@ -325,10 +323,8 @@ struct App {
     setup: Option<setup::SetupMode>,
     /// The emulation reported the setup machine running.
     setup_acked: bool,
-    /// Open the setup automatically once the machine runs (first start).
-    setup_auto: bool,
-    /// Environments the "new display" hint was shown for (this session).
-    setup_hinted: Vec<String>,
+    /// The "not smooth – display setup" hint was shown (once per session).
+    setup_hinted: bool,
     /// Last display time seen by the setup's pro view.
     last_shown: Option<f64>,
     /// Last poll of the compositor's live mode and its result.
@@ -339,7 +335,6 @@ struct App {
     /// `setup_since`.
     setup_script: Vec<(f64, setup::SetupKey)>,
     setup_since: Instant,
-    started: Instant,
     /// Underrun count at the start of the current steady stretch, and when the
     /// emulation last ran at normal speed without interruption since.
     under_base: u64,
@@ -651,7 +646,6 @@ impl App {
         self.keyboard.clear();
         self.send_keys();
         self.send(Cmd::Setup(emu::SetupCmd::Enter));
-        self.setup_auto = false;
         self.setup_acked = false;
         self.setup_since = Instant::now();
         let now = self.shared.now();
@@ -749,17 +743,17 @@ impl App {
             let s = self.shared.status.lock().unwrap();
             (s.setup, s.autostart, s.fill)
         };
-        if self.setup.is_none() {
-            // First start: open the setup once the machine has booted.
-            if self.setup_auto
-                && self.started.elapsed() >= Duration::from_secs(2)
-                && !autostart
-                && self.env.is_some()
-            {
-                self.enter_setup();
-            }
-            return None;
+        // Self-tests (BADLINE_SETUP_KEYS) open the setup once the machine runs;
+        // users only open it themselves.
+        if self.setup.is_none()
+            && !self.setup_script.is_empty()
+            && self.shared.now() >= 2.0
+            && !autostart
+            && self.env.is_some()
+        {
+            self.enter_setup();
         }
+        self.setup.as_ref()?;
         if in_setup {
             self.setup_acked = true;
         } else if self.setup_acked {
@@ -1805,26 +1799,6 @@ impl App {
                 .extend(&m.bad);
         }
         self.cur_display = Some(d.clone());
-        // A display without a profile (or the setup never ran): hint at the setup
-        // once per session, unless it is about to open by itself.
-        let key = d.key(fullscreen);
-        if (learned.is_none() || !self.cfg.display.setup_seen)
-            && self.cfg.display.setup_prompt
-            && !self.setup_auto
-            && self.setup.is_none()
-            && !self.setup_hinted.contains(&key)
-        {
-            self.setup_hinted.push(key);
-            let chord = self
-                .cfg
-                .hotkeys
-                .chords(Hot::DisplaySetup)
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "the Video page".into());
-            self.shared
-                .notice(format!("new display – {chord} runs the display setup"));
-        }
         if self.sync_stats {
             eprintln!(
                 "display {} ({}, {}): {}x{} @ {:?} Hz, VRR setting {:?} active {:?}, EDID range {:?} FreeSync {:?}, profile {}",
@@ -2034,6 +2008,25 @@ impl App {
             }
             for n in s.take_notices() {
                 self.shared.notice(n);
+            }
+            // badline picks the strategy itself (KC 2026-12-05); the setup is
+            // only suggested when the runtime check had to step down repeatedly.
+            if s.failures() >= TROUBLE_FAILURES
+                && !self.setup_hinted
+                && self.setup.is_none()
+                && self.cfg.display.setup_prompt
+            {
+                self.setup_hinted = true;
+                let chord = self
+                    .cfg
+                    .hotkeys
+                    .chords(Hot::DisplaySetup)
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "the Video page".into());
+                self.shared.notice(format!(
+                    "picture not quite smooth? {chord} opens the display setup"
+                ));
             }
             learned = s.take_learned();
             plan
