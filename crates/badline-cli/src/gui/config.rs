@@ -317,11 +317,16 @@ impl MachineConfig {
 pub struct UiConfig {
     /// Show the hotkey card for a few seconds after start.
     pub start_hints: bool,
+    /// Linux: keep an app menu entry for this binary (added at start).
+    pub app_menu: bool,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        UiConfig { start_hints: true }
+        UiConfig {
+            start_hints: true,
+            app_menu: true,
+        }
     }
 }
 

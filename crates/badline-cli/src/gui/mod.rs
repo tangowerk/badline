@@ -10,6 +10,7 @@
 pub mod autoahead;
 pub mod autowarp;
 pub mod config;
+pub mod desktop;
 pub mod display;
 pub mod emu;
 pub mod geometry;
@@ -202,6 +203,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         eprintln!("{e}");
     }
     app.pad_names = app.pads.names();
+    app.app_menu(app.cfg.ui.app_menu);
     app.apply_config();
     app.start_or_ask_roms();
     let result = event_loop.run_app(&mut app).map_err(|e| e.to_string());
@@ -1594,6 +1596,10 @@ impl App {
                     self.save_config();
                 }
                 Action::Bfi => self.bfi_changed(),
+                Action::AppMenu => {
+                    self.app_menu(self.cfg.ui.app_menu);
+                    self.save_config();
+                }
                 Action::CheckUpdate => self.start_update_job(false),
                 Action::InstallUpdate => self.start_update_job(true),
                 Action::RestartUpdated => {
@@ -1639,6 +1645,23 @@ impl App {
                 self.save_config();
                 self.start_or_ask_roms();
             }
+        }
+    }
+
+    /// Keep (or drop) the Linux app menu entry for this binary.
+    fn app_menu(&mut self, on: bool) {
+        if !on {
+            if let Err(e) = desktop::remove() {
+                self.shared.notice(format!("app menu: {e}"));
+            }
+            return;
+        }
+        match desktop::ensure() {
+            Ok(desktop::Outcome::Created) => self
+                .shared
+                .notice("badline added to the app menu (Machine page to remove)".into()),
+            Ok(_) => {}
+            Err(e) => self.shared.notice(format!("app menu: {e}")),
         }
     }
 
@@ -2261,7 +2284,15 @@ impl ApplicationHandler for App {
         );
         let attrs = Window::default_attributes()
             .with_title("badline")
+            .with_window_icon(desktop::window_icon())
             .with_inner_size(size);
+        // App id = desktop file name: the compositor shows the entry's icon.
+        #[cfg(target_os = "linux")]
+        let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+            attrs,
+            desktop::APP_ID,
+            desktop::APP_ID,
+        );
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
