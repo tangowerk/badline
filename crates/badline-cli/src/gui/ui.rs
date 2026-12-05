@@ -131,6 +131,8 @@ pub enum Action {
     Config,
     /// Black frame insertion was switched (apply, then tell whether it is active).
     Bfi,
+    /// The app menu entry was switched on/off (Linux).
+    AppMenu,
     /// Ask GitHub for a newer release (#129 – only on this button).
     CheckUpdate,
     /// Download, verify and install the release found.
@@ -1610,6 +1612,16 @@ impl Ui {
         }
         ui.add_space(10.0);
         self.update_section(ui);
+        if cfg!(target_os = "linux") {
+            ui.add_space(6.0);
+            if ui
+                .checkbox(&mut cfg.ui.app_menu, "Show badline in the app menu")
+                .on_hover_text("~/.local/share/applications/badline.desktop + icon")
+                .changed()
+            {
+                self.actions.push(Action::AppMenu);
+            }
+        }
     }
 
     /// Updates (#129): badline contacts GitHub only when this button is pressed.

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- badline icon: a C64-style screen (light blue border, dark blue paper) with
+       raster lines; one line is a "bad line" – brighter and shifted. -->
+  <rect x="8" y="8" width="240" height="240" rx="44" fill="#7a72e0"/>
+  <rect x="36" y="44" width="184" height="168" rx="10" fill="#2e2b8f"/>
+  <g fill="#5a52c8">
+    <rect x="48" y="62"  width="160" height="10" rx="3"/>
+    <rect x="48" y="84"  width="160" height="10" rx="3"/>
+    <rect x="48" y="106" width="160" height="10" rx="3"/>
+    <rect x="48" y="150" width="160" height="10" rx="3"/>
+    <rect x="48" y="172" width="160" height="10" rx="3"/>
+  </g>
+  <!-- the bad line -->
+  <rect x="64" y="124" width="172" height="18" rx="4" fill="#f4e46a"/>
+  <!-- cursor -->
+  <rect x="48" y="190" width="14" height="14" fill="#a9a3ff"/>
+</svg>
