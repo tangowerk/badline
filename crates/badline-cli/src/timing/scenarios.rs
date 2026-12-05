@@ -8,6 +8,8 @@ struct Scenario {
     name: &'static str,
     refresh: Option<f64>,
     vrr: Option<(f64, f64)>,
+    /// VRR range not cut to the current mode (`None`: same as `vrr`).
+    vrr_full: Option<(f64, f64)>,
     fullscreen: bool,
     modes: &'static [f64],
     bfi: bool,
@@ -21,6 +23,7 @@ const BASE: Scenario = Scenario {
     name: "",
     refresh: None,
     vrr: None,
+    vrr_full: None,
     fullscreen: false,
     modes: &[],
     bfi: false,
@@ -254,6 +257,29 @@ const CATALOGUE: &[Scenario] = &[
         ..BASE
     },
     Scenario {
+        // KC's ultrawide (M20 live test 2026-12-05): badline set 99.98 Hz for the
+        // window; VRR 55-120 Hz in fullscreen only reaches 100.25 Hz in 120 Hz.
+        name: "fullscreen VRR needs the faster mode",
+        refresh: Some(99.982),
+        vrr: Some((55.0, 100.0)),
+        vrr_full: Some((55.0, 120.0)),
+        fullscreen: true,
+        modes: &[59.97, 99.98, 120.0],
+        pal: "mode120/vrr",
+        ntsc: "vrr1",
+        ..BASE
+    },
+    Scenario {
+        // Default prefs: no switches for a window (the GUI's automatic modes
+        // turn them on).
+        name: "same display in a window (VRR fullscreen only)",
+        refresh: Some(99.982),
+        modes: &[59.97, 99.98, 120.0],
+        pal: "lock2",
+        ntsc: "blend",
+        ..BASE
+    },
+    Scenario {
         name: "BFI picks a k ≥ 2 mode",
         refresh: Some(60.0),
         fullscreen: true,
@@ -274,6 +300,7 @@ fn scenario_catalogue() {
                 target,
                 refresh: s.refresh,
                 vrr: s.vrr.map(|(min, max)| VrrRange { min, max }),
+                vrr_full: s.vrr_full.or(s.vrr).map(|(min, max)| VrrRange { min, max }),
                 fullscreen: s.fullscreen,
                 modes: s.modes.to_vec(),
                 failed: s.failed.to_vec(),

@@ -111,7 +111,12 @@ pub struct Health {
 impl Health {
     pub fn new(decision: Decision, target: Target, refresh: Option<f64>) -> Health {
         let refresh = match decision.strategy {
-            Strategy::Lock { refresh, .. } | Strategy::ModeSwitch { refresh, .. } => Some(refresh),
+            Strategy::Lock { refresh, .. }
+            | Strategy::ModeSwitch {
+                refresh,
+                vrr: false,
+                ..
+            } => Some(refresh),
             _ => refresh,
         };
         Health {

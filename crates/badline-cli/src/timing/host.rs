@@ -276,6 +276,17 @@ impl Display {
     /// unknown compositor setting VRR is only tried in fullscreen – the runtime
     /// check drops it if the display does not follow.
     pub fn vrr(&self, fullscreen: bool) -> Option<VrrRange> {
+        let r = self.vrr_full(fullscreen)?;
+        // The range can't exceed the current mode's rate.
+        let max = self
+            .output
+            .refresh
+            .map_or(r.max, |hz| r.max.min(hz.round().max(r.min)));
+        Some(VrrRange { min: r.min, max })
+    }
+
+    /// The usable VRR range, not cut to the current mode's rate.
+    pub fn vrr_full(&self, fullscreen: bool) -> Option<VrrRange> {
         let o = &self.output;
         let range = self
             .os_vrr
@@ -295,8 +306,6 @@ impl Display {
             VrrSetting::Unknown => o.vrr_active == Some(true) || fullscreen,
         };
         let (min, max) = range?;
-        // The range can't exceed the current mode's rate.
-        let max = o.refresh.map_or(max, |r| max.min(r.round().max(min)));
         usable.then_some(VrrRange { min, max })
     }
 }
@@ -335,6 +344,7 @@ pub fn facts(
     f.refresh = d.output.refresh;
     f.fullscreen = fullscreen;
     f.vrr = d.vrr(fullscreen);
+    f.vrr_full = d.vrr_full(fullscreen);
     if mode_switch_ok {
         f.modes = d.output.rates_here();
         if d.own_modes {
