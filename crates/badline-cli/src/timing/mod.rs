@@ -85,6 +85,10 @@ pub struct Facts {
     pub refresh: Option<f64>,
     /// Active VRR range, if any.
     pub vrr: Option<VrrRange>,
+    /// The usable VRR range not cut to the current mode's rate: switching to a
+    /// faster mode can make VRR possible (M20 – a 99.98 Hz mode with VRR up to
+    /// 120 Hz).
+    pub vrr_full: Option<VrrRange>,
     pub fullscreen: bool,
     /// Refresh rates the display offers at the current resolution (mode switch).
     pub modes: Vec<f64>,
@@ -98,6 +102,7 @@ impl Facts {
             target,
             refresh: None,
             vrr: None,
+            vrr_full: None,
             fullscreen: false,
             modes: Vec::new(),
             failed: Vec::new(),
@@ -177,8 +182,9 @@ pub enum Strategy {
     /// B: fixed refresh ≈ k × target; exactly `k` refreshes per C64 frame, the
     /// emulation follows the display.
     Lock { refresh: f64, k: u32 },
-    /// C: switch the display (fullscreen) to `refresh`, then lock with `k`.
-    ModeSwitch { refresh: f64, k: u32 },
+    /// C: switch the display to `refresh`, then lock with `k` – or, with `vrr`,
+    /// run VRR there (`k` unused).
+    ModeSwitch { refresh: f64, k: u32, vrr: bool },
     /// D, high refresh: whole frames in an uneven cadence.
     Cadence { refresh: f64 },
     /// D: frames blended by their emulated time.
@@ -199,7 +205,7 @@ impl Strategy {
     /// Refreshes per C64 frame when the display runs in lockstep.
     pub fn lock_k(self) -> Option<u32> {
         match self {
-            Strategy::Lock { k, .. } | Strategy::ModeSwitch { k, .. } => Some(k),
+            Strategy::Lock { k, .. } | Strategy::ModeSwitch { k, vrr: false, .. } => Some(k),
             _ => None,
         }
     }
@@ -245,7 +251,10 @@ impl fmt::Display for Decision {
         match self.strategy {
             Strategy::Vrr { repeat } => write!(f, "vrr{repeat}")?,
             Strategy::Lock { k, .. } => write!(f, "lock{k}")?,
-            Strategy::ModeSwitch { refresh, k } => write!(f, "mode{}/{k}", refresh.round())?,
+            Strategy::ModeSwitch {
+                refresh, vrr: true, ..
+            } => write!(f, "mode{}/vrr", refresh.round())?,
+            Strategy::ModeSwitch { refresh, k, .. } => write!(f, "mode{}/{k}", refresh.round())?,
             Strategy::Cadence { .. } => write!(f, "cadence")?,
             Strategy::Blend => write!(f, "blend")?,
         }
@@ -322,8 +331,46 @@ pub fn candidates(f: &Facts, p: &Prefs) -> Vec<Decision> {
                     .then(b.0.total_cmp(&a.0))
             })
             .map(|(refresh, k, speed)| {
-                with_bfi(Decision::new(Strategy::ModeSwitch { refresh, k }, speed))
+                with_bfi(Decision::new(
+                    Strategy::ModeSwitch {
+                        refresh,
+                        k,
+                        vrr: false,
+                    },
+                    speed,
+                ))
             })
+    } else {
+        None
+    };
+    // VRR that only a faster mode allows: the slowest such mode (closest to the
+    // desktop's choice).
+    let mode_ok = (f.fullscreen || p.window_modes) && p.mode_switch && ok(Kind::ModeSwitch);
+    let vrr_mode = if vrr.is_none() && mode_ok && ok(Kind::Vrr) {
+        f.vrr_full.and_then(|full| {
+            f.modes
+                .iter()
+                .copied()
+                .filter(|&m| f.refresh.is_none_or(|r| m > r + 0.5))
+                .filter(|&m| {
+                    let range = VrrRange {
+                        min: full.min,
+                        max: full.max.min(m.round().max(full.min)),
+                    };
+                    vrr_repeat(range, f.target).is_some()
+                })
+                .min_by(f64::total_cmp)
+                .map(|refresh| {
+                    Decision::new(
+                        Strategy::ModeSwitch {
+                            refresh,
+                            k: 0,
+                            vrr: true,
+                        },
+                        1.0,
+                    )
+                })
+        })
     } else {
         None
     };
@@ -333,6 +380,7 @@ pub fn candidates(f: &Facts, p: &Prefs) -> Vec<Decision> {
     let lock_bfi = lock.filter(|d| d.bfi_dark > 0);
     out.extend(lock_bfi);
     out.extend(vrr);
+    out.extend(vrr_mode);
     out.extend(lock.filter(|d| d.bfi_dark == 0));
     out.extend(mode);
     if let Some(r) = f.refresh

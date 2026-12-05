@@ -572,6 +572,7 @@ impl DisplaySync {
                 Some(g) => Plan::Vrr(g),
                 None => Plan::Newest,
             },
+            Strategy::ModeSwitch { vrr: true, .. } => Plan::ByTime { cadence: false },
             Strategy::Lock { .. } | Strategy::ModeSwitch { .. } => {
                 let Some(idx) = self.last_idx else {
                     return Plan::Newest;

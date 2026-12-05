@@ -120,6 +120,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         shared.notice(e);
     }
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
+    quit_signal::install();
     let egui_ctx = egui::Context::default();
     ui::setup(&egui_ctx);
     // System changes left over from a crash: undo them first (M13 S4).
@@ -279,7 +280,8 @@ struct App {
     /// M20: an unlisted mode waits for the user's "picture OK" (any input).
     mode_confirm: Option<(Instant, f64)>,
     /// M20: a switch to verify by measurement (since, rate).
-    mode_check: Option<(Instant, f64)>,
+    /// Verification of a switched mode: due time, rate, mismatches so far.
+    mode_check: Option<(Instant, f64, u32)>,
     /// Paused since (modes go back after a while).
     paused_since: Option<Instant>,
     /// The window is hidden (another workspace, covered – where the platform
@@ -1269,6 +1271,21 @@ impl App {
         {
             return;
         }
+        // Back to the mode we replaced (fullscreen VRR in the desktop's own
+        // faster mode): restoring is the switch.
+        if self
+            .mode_guard
+            .as_ref()
+            .and_then(|g| g.from)
+            .is_some_and(|from| (from - want).abs() < 0.01)
+        {
+            self.mode_guard = None;
+            self.mode_confirm = None;
+            self.mode_check = None;
+            self.env_check = true;
+            self.env_check_live = true;
+            return;
+        }
         // The old guard restores the original mode first.
         self.mode_guard = None;
         let now = self.shared.now();
@@ -1292,7 +1309,7 @@ impl App {
                     self.shared
                         .notice(format!("{here}: {want:.2} Hz for badline"));
                 }
-                self.mode_check = Some((Instant::now(), want));
+                self.mode_check = Some((Instant::now(), want, 0));
                 self.mode_guard = Some(g);
             }
             Err(e) => {
@@ -1390,13 +1407,17 @@ impl App {
 
     /// A few seconds after a switch the measured refresh must match it.
     fn check_mode_rate(&mut self) {
-        let Some((t, hz)) = self.mode_check else {
+        let Some((t, hz, strikes)) = self.mode_check else {
             return;
         };
         if t.elapsed() < MODE_VERIFY {
             return;
         }
         self.mode_check = None;
+        // One mismatch can be the measurement: frames from before the switch or a
+        // fullscreen transition (a working 99.98 Hz mode measured 81 Hz once and was
+        // remembered as bad). Fail only on the second one in a row.
+        let retry = |s: &mut Self| s.mode_check = Some((Instant::now(), hz, strikes + 1));
         let tel = self.shared.sync.lock().unwrap().telemetry(0);
         let measured = tel
             .display_hz
@@ -1404,7 +1425,11 @@ impl App {
         if let Some(m) = measured
             && (m / hz - 1.0).abs() > 0.02
         {
-            self.mode_failed(hz, &format!("ran at {m:.2} Hz"));
+            if strikes == 0 {
+                retry(self);
+            } else {
+                self.mode_failed(hz, &format!("ran at {m:.2} Hz"));
+            }
         }
     }
 
@@ -2266,6 +2291,13 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        // kill, logout, Ctrl+C in the terminal: quit like closing the window but
+        // without prompts (nobody is there to answer) – `exiting` gives the
+        // display modes back.
+        if quit_signal::received() {
+            _event_loop.exit();
+            return;
+        }
         self.flush_mouse();
         // Render continuously; presentation blocks on VSync. While paused the picture
         // stands still: redraw only after window events (input for the overlay,
@@ -2304,6 +2336,36 @@ impl ApplicationHandler for App {
         self.egui = None;
         self.renderer = None;
     }
+}
+
+/// Termination signals end the event loop instead of the process (unix). The loop
+/// wakes at least 20 times a second (paused) or every frame, which polls the flag.
+mod quit_signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static RECEIVED: AtomicBool = AtomicBool::new(false);
+
+    pub fn received() -> bool {
+        RECEIVED.load(Ordering::Relaxed)
+    }
+
+    #[cfg(unix)]
+    pub fn install() {
+        extern "C" fn on_signal(_: libc::c_int) {
+            // Only an atomic store: async-signal-safe.
+            RECEIVED.store(true, Ordering::Relaxed);
+        }
+        let handler = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            // SAFETY: the handler only stores to an atomic.
+            unsafe {
+                libc::signal(sig, handler);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn install() {}
 }
 
 /// RGB values of the configured palette (Colodore if the name is unknown).

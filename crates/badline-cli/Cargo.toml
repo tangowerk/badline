@@ -36,6 +36,10 @@ chrono = { version = "0.4", default-features = false, features = ["clock"], opti
 zip = { version = "9", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.27", default-features = false }
 
+# SIGTERM/SIGINT/SIGHUP end the GUI gracefully (display modes back, resume state).
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 # Wayland presentation feedback (M13 S2b): own event queue on winit's connection.
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31", optional = true }
@@ -62,7 +66,7 @@ objc2-core-graphics = { version = "0.3", optional = true, default-features = fal
 
 [features]
 default = ["gui"]
-gui = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:cpal", "dep:pollster", "dep:bytemuck", "dep:gilrs", "dep:serde", "dep:toml", "dep:chrono", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols", "dep:rustix", "dep:windows", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-core-foundation", "dep:objc2-core-graphics"]
+gui = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:cpal", "dep:pollster", "dep:bytemuck", "dep:gilrs", "dep:serde", "dep:toml", "dep:chrono", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols", "dep:rustix", "dep:libc", "dep:windows", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-core-foundation", "dep:objc2-core-graphics"]
 
 [dev-dependencies]
 # Tests build 7z archives.
