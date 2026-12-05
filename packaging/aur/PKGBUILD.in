@@ -15,6 +15,7 @@ optdepends=('wayland: Wayland sessions'
             'libxkbcommon-x11: X11 sessions'
             'vulkan-icd-loader: Vulkan rendering'
             'libglvnd: OpenGL rendering')
+options=('!debug')
 provides=('badline')
 conflicts=('badline')
 _rel="https://github.com/tangowerk/badline/releases/download/v${pkgver}"
