@@ -200,6 +200,8 @@ pub struct View<'a> {
     pub setup: bool,
     /// Display telemetry box lines (Alt+T), empty = hidden.
     pub telemetry: &'a [String],
+    /// The C64 picture in the window (points); the status line sits inside it.
+    pub picture: egui::Rect,
 }
 
 pub struct Ui {
@@ -664,7 +666,11 @@ impl Ui {
         if !cfg.ui.start_hints && !issues {
             return;
         }
-        let bottom = if cfg.video.status_line { STATUS_H } else { 0.0 } + 12.0;
+        let bottom = if cfg.video.status_line {
+            ctx.content_rect().max.y - v.picture.max.y + STATUS_H
+        } else {
+            0.0
+        } + 12.0;
         let mut close = false;
         egui::Area::new(egui::Id::unique("start-hints"))
             .anchor(Align2::RIGHT_BOTTOM, [-12.0, -bottom])
@@ -2338,10 +2344,38 @@ fn telemetry_box(ctx: &egui::Context, lines: &[String]) {
         });
 }
 
+/// A label in a slot as wide as `widest` would be, right-aligned: changing digits
+/// (99 → 100 fps) don't move the labels next to it.
+fn fixed_label(ui: &mut egui::Ui, text: RichText, widest: &str) {
+    let font = egui::FontId::new(14.0, pixel());
+    let w = ui.fonts_mut(|f| {
+        f.layout_no_wrap(widest.to_string(), font, Color32::WHITE)
+            .size()
+            .x
+    });
+    ui.allocate_ui_with_layout(
+        Vec2::new(w, ui.available_height()),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.set_min_width(w);
+            ui.label(text);
+        },
+    );
+}
+
 fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
+    // Inside the C64 picture, whatever the window's shape (KC 2026-12-05); a
+    // window narrower than the bar's contents still gets the whole width.
     let screen = ctx.content_rect();
+    let pic = v.picture.intersect(screen);
+    let (left, width) = if pic.width() >= 360.0 {
+        (pic.min.x, pic.width())
+    } else {
+        (screen.min.x, screen.width())
+    };
+    let bottom = pic.max.y.min(screen.max.y);
     egui::Area::new(egui::Id::unique("status"))
-        .fixed_pos(egui::pos2(screen.min.x, screen.max.y - STATUS_H))
+        .fixed_pos(egui::pos2(left, bottom - STATUS_H))
         .order(egui::Order::Foreground)
         .interactable(false)
         .show(ctx, |ui| {
@@ -2349,7 +2383,7 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                 .fill(Color32::from_rgba_unmultiplied(10, 10, 18, 170))
                 .inner_margin(Margin::symmetric(12, 3))
                 .show(ui, |ui| {
-                    ui.set_width(screen.width() - 24.0);
+                    ui.set_width(width - 24.0);
                     ui.set_height(STATUS_H - 6.0);
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -2375,7 +2409,7 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 16.0;
-                            ui.label(f(format!("{:.0} fps", v.fps)));
+                            fixed_label(ui, f(format!("{:.0} fps", v.fps)), "000 fps");
                             if !v.sync.is_empty() {
                                 ui.label(f(v.sync.to_string()));
                             }
@@ -2386,7 +2420,8 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                             } else {
                                 format!("{:.0} %", v.speed)
                             };
-                            ui.label(f(speed));
+                            let widest = if v.warp { "0000 % warp" } else { "000 %" };
+                            fixed_label(ui, f(speed), widest);
                             ui.label(f(cfg.input.keyboard.label().to_string()));
                             // Right to left: port 2 first.
                             for port in [1, 0] {
