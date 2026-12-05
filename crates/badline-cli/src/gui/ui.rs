@@ -1768,6 +1768,18 @@ impl Ui {
             )
             .changed();
         ui.add_space(8.0);
+        changed |= ui
+            .checkbox(
+                &mut cfg.display.auto_mode,
+                "Switch the display mode automatically (also in a window)",
+            )
+            .on_hover_text(
+                "While badline's window is on a display, that display runs the mode that \
+                 shows every C64 frame evenly (50 Hz, 100 Hz …) – also a rate the display \
+                 does not list when it declares a matching range (confirmed once with any \
+                 key). Back to the old mode on another display, minimised, paused or quit.",
+            )
+            .changed();
         if ui
             .checkbox(
                 &mut cfg.display.bfi,

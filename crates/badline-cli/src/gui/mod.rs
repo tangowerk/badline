@@ -68,6 +68,14 @@ type EnvSig = (
 );
 /// How often the compositor's live mode is polled.
 const LIVE_MODE_EVERY: Duration = Duration::from_secs(2);
+/// M20: a paused machine gives its display mode back after this long.
+const MODE_PAUSE_RESTORE: Duration = Duration::from_secs(5);
+/// M20: time to confirm an unlisted mode with any input.
+const MODE_CONFIRM: Duration = Duration::from_secs(10);
+/// M20: a switched mode must run at its rate this long after the switch.
+const MODE_VERIFY: Duration = Duration::from_secs(5);
+/// M20: live-mode polls this soon after a switch may still show the old rate.
+const MODE_SETTLE: Duration = Duration::from_secs(1);
 
 /// Command-line options; given ones override the config for this session only.
 pub struct Options {
@@ -159,6 +167,11 @@ pub fn run(opts: Options) -> Result<(), String> {
         was_running: false,
         vrr_slot: None,
         mode_guard: None,
+        cur_display: None,
+        mode_user: Default::default(),
+        mode_confirm: None,
+        mode_check: None,
+        paused_since: None,
         session_guard: None,
         system,
         sys_hinted: Vec::new(),
@@ -257,6 +270,17 @@ struct App {
     mode_guard: Option<display::ModeGuard>,
     /// Display mode switched from the setup "until quit" (also in a window).
     session_guard: Option<display::ModeGuard>,
+    /// M20: the display the window is on (last detection).
+    cur_display: Option<crate::timing::host::Display>,
+    /// M20: monitors whose mode the user changed while we had switched it – badline
+    /// leaves them alone for this session.
+    mode_user: std::collections::BTreeSet<String>,
+    /// M20: an unlisted mode waits for the user's "picture OK" (any input).
+    mode_confirm: Option<(Instant, f64)>,
+    /// M20: a switch to verify by measurement (since, rate).
+    mode_check: Option<(Instant, f64)>,
+    /// Paused since (modes go back after a while).
+    paused_since: Option<Instant>,
     /// System changes (M13 S4): journal, desktop backend.
     system: system::SystemRef,
     /// Environments the "system change would help" hint was shown for.
@@ -540,8 +564,8 @@ impl App {
             bfi: self.cfg.display.bfi,
             scan: self.cfg.display.rolling_scan,
             force: self.cfg.display.force(),
-            // M20 S2 switches the output for a window too.
-            window_modes: false,
+            // M20: the output switches for a window too.
+            window_modes: self.cfg.display.auto_mode,
         };
         let now = self.shared.now();
         self.shared.sync.lock().unwrap().set_prefs(prefs, now);
@@ -1125,6 +1149,7 @@ impl App {
     /// Gamepad buttons: binding capture or hotkeys.
     fn pad_buttons(&mut self) {
         for b in self.pads.take_pressed() {
+            self.confirm_mode();
             if let Some(h) = self.ui.capturing_pad() {
                 if let Some(name) = hotkeys::pad_button_name(b) {
                     self.cfg.hotkeys.set_pad(h, name.into());
@@ -1180,7 +1205,7 @@ impl App {
     fn fullscreen(&mut self) {
         if let Some(r) = &self.renderer {
             let full = r.window.fullscreen().is_none();
-            if !full {
+            if !full && !self.cfg.display.auto_mode {
                 // Back to the desktop mode before the window shrinks.
                 self.mode_guard = None;
             }
@@ -1189,29 +1214,45 @@ impl App {
         }
     }
 
-    /// Strategy C: switch the display mode when the sync asks for it in fullscreen;
-    /// restore it outside fullscreen or on another monitor.
+    /// Strategy C: switch the display mode when the sync asks for it – in
+    /// fullscreen, and with automatic modes (M20) also for a window while it is
+    /// visible. Restores it on another monitor, when minimised or paused a while.
+    /// Follows changes from outside: a desktop that put the old mode back gets
+    /// ours again, a mode the user chose is kept (and left alone this session).
     fn apply_mode_switch(&mut self) {
         let Some(r) = &self.renderer else {
             return;
         };
         let mon = r.window.current_monitor();
         let fullscreen = r.window.fullscreen().is_some();
+        let minimized = r.window.is_minimized().unwrap_or(false);
         let here = mon.as_ref().and_then(|m| m.name()).unwrap_or_default();
+        let paused_long = if self.shared.paused.load(Ordering::Relaxed) {
+            self.paused_since.get_or_insert_with(Instant::now).elapsed() >= MODE_PAUSE_RESTORE
+        } else {
+            self.paused_since = None;
+            false
+        };
+        let may = (fullscreen || self.cfg.display.auto_mode) && !minimized && !paused_long;
         if self
             .mode_guard
             .as_ref()
-            .is_some_and(|g| !fullscreen || g.monitor != here)
+            .is_some_and(|g| !may || g.monitor != here)
         {
             self.mode_guard = None;
+            self.mode_confirm = None;
+            self.mode_check = None;
             self.env_check = true;
             self.env_check_live = true;
         }
+        self.follow_outside_change(&here);
+        self.check_mode_confirm();
+        self.check_mode_rate();
         let want = match self.shared.sync.lock().unwrap().decision().strategy {
             crate::timing::Strategy::ModeSwitch { refresh, .. } => refresh,
             _ => return,
         };
-        let Some(mon) = mon.filter(|_| fullscreen) else {
+        let Some(mon) = mon.filter(|_| may && !self.mode_user.contains(&here)) else {
             return;
         };
         if self
@@ -1226,7 +1267,25 @@ impl App {
         let now = self.shared.now();
         match display::switch_mode(&mon, want, &self.system) {
             Ok(g) => {
-                self.shared.notice(format!("display mode {want:.2} Hz"));
+                let listed = self
+                    .cur_display
+                    .as_ref()
+                    .is_some_and(|d| d.listed_rates().iter().any(|r| (r - want).abs() < 0.01));
+                let confirmed = self
+                    .display_modes()
+                    .is_some_and(|m| config::OwnModes::has(&m.confirmed, want));
+                if !listed && !confirmed {
+                    self.mode_confirm = Some((Instant::now(), want));
+                    self.shared.notice(format!(
+                        "{here}: {want:.2} Hz for badline – picture OK? Press a key \
+                         (back in {} s)",
+                        MODE_CONFIRM.as_secs()
+                    ));
+                } else {
+                    self.shared
+                        .notice(format!("{here}: {want:.2} Hz for badline"));
+                }
+                self.mode_check = Some((Instant::now(), want));
                 self.mode_guard = Some(g);
             }
             Err(e) => {
@@ -1237,6 +1296,109 @@ impl App {
         // The new rate shows up as a new environment → lock on it.
         self.env_check = true;
         self.env_check_live = true;
+    }
+
+    /// Rates tried on the current display (M20).
+    fn display_modes(&self) -> Option<&config::OwnModes> {
+        let id = self.cur_display.as_ref()?.id();
+        self.cfg.display.own_modes.get(&id)
+    }
+
+    /// Give up the switched mode and remember that it does not work here.
+    fn mode_failed(&mut self, hz: f64, why: &str) {
+        self.mode_guard = None;
+        self.mode_confirm = None;
+        self.mode_check = None;
+        if let Some(d) = &self.cur_display {
+            let m = self.cfg.display.own_modes.entry(d.id()).or_default();
+            if !config::OwnModes::has(&m.bad, hz) {
+                m.bad.push(hz);
+            }
+            self.save_config();
+        }
+        self.shared.notice(format!(
+            "display mode {hz:.2} Hz {why} – back to the old mode"
+        ));
+        self.env = None;
+        self.env_check = true;
+        self.env_check_live = true;
+    }
+
+    /// The output's live rate moved away from ours (seen by a poll after the
+    /// switch): the desktop put back the mode we replaced (→ switch again), or the
+    /// user chose another one (→ keep it, leave the monitor alone this session).
+    fn follow_outside_change(&mut self, here: &str) {
+        let Some(g) = &self.mode_guard else {
+            return;
+        };
+        let (polled, live) = self.live_mode;
+        let Some(hz) = live.map(|(mhz, _)| mhz as f64 / 1000.0) else {
+            return;
+        };
+        if polled < g.at + MODE_SETTLE || (hz / g.refresh - 1.0).abs() < 0.01 {
+            return;
+        }
+        let g = self.mode_guard.take().unwrap();
+        self.mode_confirm = None;
+        self.mode_check = None;
+        if g.from.is_some_and(|f| (hz / f - 1.0).abs() < 0.005) {
+            // Dropping restores the old mode (already there); the next redraw
+            // switches again.
+            drop(g);
+            self.shared
+                .notice(format!("{here}: display mode was reset – switching back"));
+        } else {
+            g.forget();
+            self.mode_user.insert(here.to_string());
+            self.shared.notice(format!(
+                "{here}: keeping {hz:.2} Hz (changed outside badline)"
+            ));
+        }
+        self.env_check = true;
+        self.env_check_live = true;
+    }
+
+    /// Any key, click or pad button confirms an unlisted mode.
+    fn confirm_mode(&mut self) {
+        let Some((_, hz)) = self.mode_confirm.take() else {
+            return;
+        };
+        if let Some(d) = &self.cur_display {
+            let m = self.cfg.display.own_modes.entry(d.id()).or_default();
+            if !config::OwnModes::has(&m.confirmed, hz) {
+                m.confirmed.push(hz);
+            }
+            self.save_config();
+        }
+        self.shared.notice(format!("display mode {hz:.2} Hz kept"));
+    }
+
+    fn check_mode_confirm(&mut self) {
+        if let Some((t, hz)) = self.mode_confirm
+            && t.elapsed() >= MODE_CONFIRM
+        {
+            self.mode_failed(hz, "not confirmed");
+        }
+    }
+
+    /// A few seconds after a switch the measured refresh must match it.
+    fn check_mode_rate(&mut self) {
+        let Some((t, hz)) = self.mode_check else {
+            return;
+        };
+        if t.elapsed() < MODE_VERIFY {
+            return;
+        }
+        self.mode_check = None;
+        let tel = self.shared.sync.lock().unwrap().telemetry(0);
+        let measured = tel
+            .display_hz
+            .or_else(|| tel.presented.as_ref().map(|p| p.hz).filter(|&h| h > 0.0));
+        if let Some(m) = measured
+            && (m / hz - 1.0).abs() > 0.02
+        {
+            self.mode_failed(hz, &format!("ran at {m:.2} Hz"));
+        }
     }
 
     fn key(&mut self, ev: &KeyEvent) {
@@ -1473,13 +1635,29 @@ impl App {
             return;
         }
         self.env = Some(sig);
-        let d = display::detect(mon.as_ref());
-        let learned = self
+        let mut d = display::detect(mon.as_ref());
+        d.own_modes = self
+            .system
+            .lock()
+            .unwrap()
+            .backend
+            .is_some_and(|b| b.own_modes());
+        let mut learned = self
             .cfg
             .display
             .profiles
             .get(&d.key(fullscreen))
             .map(config::DisplayProfile::learned);
+        // Rates that failed on this display, in any mode (M20).
+        if let Some(m) = self.cfg.display.own_modes.get(&d.id())
+            && !m.bad.is_empty()
+        {
+            learned
+                .get_or_insert_with(Default::default)
+                .bad_modes
+                .extend(&m.bad);
+        }
+        self.cur_display = Some(d.clone());
         // A display without a profile (or the setup never ran): hint at the setup
         // once per session, unless it is about to open by itself.
         let key = d.key(fullscreen);
@@ -1516,7 +1694,8 @@ impl App {
                 learned.is_some()
             );
         }
-        let consent = self.allowed(&d.key(true), "mode");
+        // M20: temporary switches need no consent when automatic modes are on.
+        let consent = self.cfg.display.auto_mode || self.allowed(&d.key(true), "mode");
         let mode_ok = display::mode_switch_ok(&self.system, consent);
         if fullscreen {
             self.hint_system_changes(&d);
@@ -1998,6 +2177,21 @@ impl ApplicationHandler for App {
         if !matches!(event, WindowEvent::RedrawRequested) {
             self.dirty = true;
         }
+        if matches!(
+            event,
+            WindowEvent::KeyboardInput {
+                event: KeyEvent {
+                    state: ElementState::Pressed,
+                    ..
+                },
+                ..
+            } | WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            }
+        ) {
+            self.confirm_mode();
+        }
         // egui sees the mouse always, the keyboard only while it shows something
         // to type into.
         let ui_keys = self.ui.open || self.rom_dialog.is_some();
@@ -2071,6 +2265,7 @@ impl ApplicationHandler for App {
                 self.pad_names = self.pads.names();
             }
             self.pad_buttons();
+            self.apply_mode_switch();
             _event_loop.set_control_flow(winit::event_loop::ControlFlow::WaitUntil(
                 Instant::now() + Duration::from_millis(50),
             ));

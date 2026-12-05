@@ -209,7 +209,8 @@ impl System {
         Ok(id)
     }
 
-    fn forget(&mut self, id: u64) -> Result<(), String> {
+    /// Drop change `id` without undoing it (the user changed the setting since).
+    pub fn forget(&mut self, id: u64) -> Result<(), String> {
         self.journal.entries.retain(|e| e.id != id);
         self.save()
     }

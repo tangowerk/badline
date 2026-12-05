@@ -350,6 +350,29 @@ pub struct DisplayConfig {
     pub bfi_compensation: f32,
     /// BFI with ≥ 4 refreshes per frame (200 Hz+) as a rolling scan (experimental).
     pub rolling_scan: bool,
+    /// Switch the display to the best mode by itself, also for a window, for as
+    /// long as badline is on it (M20, #149).
+    pub auto_mode: bool,
+    /// Rates the display does not list, per display (`<connector> <monitor>`):
+    /// confirmed by the user or found not to work.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub own_modes: std::collections::BTreeMap<String, OwnModes>,
+}
+
+/// Unlisted refresh rates tried on one display (M20).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OwnModes {
+    /// The user saw a picture.
+    pub confirmed: Vec<f64>,
+    /// Not confirmed in time, or the display did not run at the rate.
+    pub bad: Vec<f64>,
+}
+
+impl OwnModes {
+    pub fn has(list: &[f64], hz: f64) -> bool {
+        list.iter().any(|r| (r - hz).abs() < 0.05)
+    }
 }
 
 impl Default for DisplayConfig {
@@ -363,6 +386,8 @@ impl Default for DisplayConfig {
             bfi: false,
             bfi_compensation: 1.0,
             rolling_scan: true,
+            auto_mode: true,
+            own_modes: Default::default(),
         }
     }
 }

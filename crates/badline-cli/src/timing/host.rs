@@ -230,6 +230,34 @@ pub struct Display {
 }
 
 impl Display {
+    /// The display itself, whatever mode it runs and whoever reported it (M20:
+    /// rates tried on it): connector + EDID monitor name.
+    pub fn id(&self) -> String {
+        let name = self
+            .edid
+            .as_ref()
+            .and_then(|e| e.name.clone())
+            .unwrap_or_else(|| self.output.description.clone());
+        format!("{} {name}", self.output.name)
+    }
+
+    /// Rates the display lists at the current resolution. winit (the fallback when
+    /// the compositor does not answer) only reports the mode in use – possibly one
+    /// badline set – so the EDID's timings count there.
+    pub fn listed_rates(&self) -> Vec<f64> {
+        if self.output.source != "winit" {
+            return self.output.rates_here();
+        }
+        let (w, h) = (self.output.w, self.output.h);
+        self.edid.as_ref().map_or_else(Vec::new, |e| {
+            e.timings
+                .iter()
+                .filter(|t| (t.w, t.h) == (w, h))
+                .map(|t| t.hz)
+                .collect()
+        })
+    }
+
     /// Environment key for profiles: connector + description, mode, window state.
     pub fn key(&self, fullscreen: bool) -> String {
         let o = &self.output;
