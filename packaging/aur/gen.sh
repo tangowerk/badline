@@ -31,6 +31,7 @@ pkgbase = badline-bin
 	optdepends = libxkbcommon-x11: X11 sessions
 	optdepends = vulkan-icd-loader: Vulkan rendering
 	optdepends = libglvnd: OpenGL rendering
+	options = !debug
 	provides = badline
 	conflicts = badline
 	source_x86_64 = $rel/badline-v$ver-x86_64-unknown-linux-gnu.tar.gz
