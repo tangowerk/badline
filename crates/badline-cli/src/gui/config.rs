@@ -343,9 +343,10 @@ pub struct DisplayConfig {
     pub match_refresh: bool,
     /// Per environment (`<connector> <monitor>|<mode>|window|fullscreen`).
     pub profiles: std::collections::BTreeMap<String, DisplayProfile>,
-    /// Open the display setup on the first start and hint at it on new displays.
+    /// Suggest the display setup when the runtime check had to step down
+    /// repeatedly (badline picks the strategy itself; the setup never opens alone).
     pub setup_prompt: bool,
-    /// The display setup ran once (no automatic start any more).
+    /// The display setup ran once.
     pub setup_seen: bool,
     /// Black frame insertion on fixed refresh rates with ≥ 2 refreshes per C64
     /// frame (100 Hz, 150 Hz …; flickers).

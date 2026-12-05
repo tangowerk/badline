@@ -1887,7 +1887,7 @@ impl Ui {
         changed |= ui
             .checkbox(
                 &mut cfg.display.setup_prompt,
-                "Offer the display setup on new displays",
+                "Suggest the display setup when the picture is not smooth",
             )
             .changed();
         ui.add_space(8.0);

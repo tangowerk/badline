@@ -111,6 +111,8 @@ pub struct DisplaySync {
     /// Refresh index of the last acquire (lock).
     last_idx: Option<i64>,
     notices: Vec<String>,
+    /// Strategy failures judged this session (not first VRR strikes).
+    failures: u32,
     /// Transient failures: kind, when to try it again, current back-off (s).
     retries: Vec<(Kind, f64, f64)>,
     /// Presentation feedback (real flip times) when the platform has it; then VRR
@@ -158,6 +160,7 @@ impl DisplaySync {
             last_done: None,
             last_idx: None,
             notices: Vec::new(),
+            failures: 0,
             retries: Vec::new(),
             vrr_strike: false,
             presented: Presentations::default(),
@@ -500,6 +503,7 @@ impl DisplaySync {
                 format!("{why} – checking again")
             }
             Verdict::Failed(k, why) => {
+                self.failures += 1;
                 if persistent(k) {
                     if !self.learned.failed.contains(&k) {
                         self.learned.failed.push(k);
@@ -627,6 +631,11 @@ impl DisplaySync {
     }
 
     /// Notices for the status line (strategy changes).
+    /// How often a strategy failed at runtime this session.
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
     }
