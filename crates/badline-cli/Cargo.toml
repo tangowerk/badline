@@ -37,6 +37,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock"], opti
 flate2 = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 sevenz-rust2 = { version = "0.27", default-features = false }
+# Video recording (#57): H.264 (OpenH264, BSD-2, built from source), AAC-LC (chelys,
+# MIT, pure Rust), MP4 container.
+openh264 = "0.9"
+chelys-aac = "0.0.2"
+mp4 = "0.14"
+bytes = "1"
 
 # SIGTERM/SIGINT/SIGHUP end the GUI gracefully (display modes back, resume state).
 [target.'cfg(unix)'.dependencies]

@@ -537,7 +537,7 @@ impl Ui {
             self.config();
         }
 
-        r.section("SAVE PICTURES");
+        r.section("PICTURES AND VIDEOS");
         let key = self.chord(cfg, Hot::Screenshot);
         if r.action(
             "Screenshot",
@@ -557,10 +557,27 @@ impl Ui {
         ) {
             self.actions.push(Action::Rip);
         }
+        let key = self.chord(cfg, Hot::Record);
+        let rec = v.status.recording;
+        if r.action(
+            if rec.is_some() {
+                "Stop recording"
+            } else {
+                "Record video"
+            },
+            &format!(
+                "An MP4 video (H.264 + AAC) of the picture area chosen above, pixels \
+                 sharp at about 1080 lines, sound in sync. Warp is left out. Hotkey {key}"
+            ),
+            &rec.map(|s| format!("● {}:{:02}", s as u64 / 60, s as u64 % 60))
+                .unwrap_or_default(),
+        ) {
+            self.actions.push(Action::Record);
+        }
         let mut dir = cfg.video.screenshot_dir().display().to_string();
         if r.text(
             "Folder",
-            "Where screenshots and rips go. Empty = the default folder.",
+            "Where screenshots, videos and rips go. Empty = the default folder.",
             &mut dir,
             "",
         ) {

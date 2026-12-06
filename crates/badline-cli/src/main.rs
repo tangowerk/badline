@@ -137,6 +137,10 @@ enum Cmd {
         /// Sample rate for --wav.
         #[arg(long, default_value_t = 48_000)]
         rate: u32,
+        /// Record the final run (after load/typing) as an MP4 video (H.264 + AAC):
+        /// the --crop region, sharply scaled to about 1080 lines.
+        #[arg(long)]
+        video: Option<PathBuf>,
         /// Disk image (.d64/.g64/.scp/.p64/.nib/.nbz) to insert; attaches a true-drive 1541. A
         /// directory attaches a virtual drive on it (PRG/SEQ/USR files, writes go back).
         #[arg(long)]
@@ -457,6 +461,7 @@ fn main() -> ExitCode {
             port2,
             wav,
             rate,
+            video,
             disk,
             vdrive,
             no_traps,
@@ -528,6 +533,7 @@ fn main() -> ExitCode {
                     load_state,
                     save_state,
                     vic,
+                    video: video.map(|p| (p, crop.clone())),
                 },
             )
             .and_then(|m| match screenshot {
@@ -757,6 +763,8 @@ struct DiskOpts {
     load_state: Option<PathBuf>,
     save_state: Option<PathBuf>,
     vic: VicModel,
+    /// `--video` file and the crop it records.
+    video: Option<(PathBuf, String)>,
 }
 
 fn c64(
@@ -810,34 +818,56 @@ fn c64(
         .modem()
         .is_some()
         .then(|| badline_cli::modem_net::NetModem::new(Vec::new()));
-    match wav {
-        None if net.is_none() => m.run_cycles(cycles),
-        None => {
-            let mut left = cycles;
-            while left > 0 {
-                let n = left.min(19_656);
-                m.run_cycles(n);
-                for note in net.as_mut().unwrap().pump(&mut m) {
+    let mut rec = match &disk.video {
+        Some((path, crop)) => {
+            let t = m.bus.vic.timing();
+            let c = screenshot::Crop::for_timing(crop, t)?;
+            let palette = badline_core::c64::palette::for_machine("colodore", t.mains_hz == 60)
+                .ok_or("no palette")?;
+            let spec = badline_cli::record::Spec::for_timing(t, c, palette);
+            Some((badline_cli::record::Recorder::start(path, spec)?, c))
+        }
+        None => None,
+    };
+    if wav.is_none() && net.is_none() && rec.is_none() {
+        m.run_cycles(cycles);
+    } else {
+        let rate = wav.map_or(badline_cli::record::AUDIO_RATE, |(_, r)| r);
+        m.set_audio_rate(rate);
+        m.take_audio();
+        let mut samples = Vec::new();
+        let mut left = cycles;
+        while left > 0 {
+            // One frame at a time (the recording takes whole frames).
+            let frame = m.bus.vic.frame;
+            let mut n = 0;
+            while n < left && m.bus.vic.frame == frame {
+                m.tick();
+                n += 1;
+            }
+            left -= n;
+            let audio = m.take_audio();
+            if wav.is_some() {
+                samples.extend_from_slice(&audio);
+            }
+            if let Some((r, c)) = &mut rec
+                && m.bus.vic.frame != frame
+            {
+                let t = m.bus.vic.timing();
+                let px =
+                    badline_cli::record::crop_pixels(&m.bus.vic.last_frame[..], t.fb_width, *c);
+                if !r.frame(px, audio) {
+                    break;
+                }
+            }
+            if let Some(net) = &mut net {
+                for note in net.pump(&mut m) {
                     eprintln!("{note}");
                 }
-                left -= n;
             }
         }
-        Some((path, rate)) => {
-            m.set_audio_rate(rate);
-            let mut samples = Vec::new();
-            let mut left = cycles;
-            while left > 0 {
-                let n = left.min(19_656);
-                m.run_cycles(n);
-                samples.extend(m.take_audio());
-                if let Some(net) = &mut net {
-                    for note in net.pump(&mut m) {
-                        eprintln!("{note}");
-                    }
-                }
-                left -= n;
-            }
+        m.sync_drives();
+        if let Some((path, rate)) = wav {
             std::fs::write(path, badline_cli::audio::wav_f32(&samples, rate))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let (peak, rms) = badline_cli::audio::levels(&samples);
@@ -845,6 +875,16 @@ fn c64(
                 "wav: {} ({} samples, peak {peak:.3}, rms {rms:.3})",
                 path.display(),
                 samples.len()
+            );
+        }
+        if let Some((r, _)) = rec.take() {
+            let s = r.finish()?;
+            eprintln!(
+                "video: {} ({:.1} s, {} frames, {} KB)",
+                s.path.display(),
+                s.seconds,
+                s.frames,
+                s.bytes.div_ceil(1024)
             );
         }
     }

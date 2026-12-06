@@ -50,10 +50,12 @@ pub enum Hot {
     Rewind,
     /// Run-ahead frames: 0 → 1 → … → 4 → 0 (#35).
     CycleRunAhead,
+    /// Video recording start / stop (#57).
+    Record,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 34] = [
+    pub const ALL: [Hot; 35] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -86,6 +88,7 @@ impl Hot {
         Hot::Mute,
         Hot::MouseCapture,
         Hot::Rip,
+        Hot::Record,
         Hot::Rewind,
         Hot::CycleRunAhead,
     ];
@@ -116,6 +119,7 @@ impl Hot {
             Hot::Mute => "mute",
             Hot::MouseCapture => "mouse_capture",
             Hot::Rip => "rip",
+            Hot::Record => "record",
             Hot::Rewind => "rewind",
             Hot::CycleRunAhead => "cycle_run_ahead",
             Hot::LoadState(n) => {
@@ -160,6 +164,7 @@ impl Hot {
             Hot::Mute => "sound on / off",
             Hot::MouseCapture => "capture / release the mouse (1351, paddles)",
             Hot::Rip => "rip graphics and music (next 10 s)",
+            Hot::Record => "video recording start / stop",
             Hot::Rewind => "rewind (hold)",
             Hot::CycleRunAhead => "run-ahead frames (0-4)",
             Hot::LoadState(n) => {
@@ -205,6 +210,7 @@ impl Hot {
             Hot::Mute => (&["Alt+M"], ""),
             Hot::MouseCapture => (&["Alt+G"], ""),
             Hot::Rip => (&["Alt+R"], ""),
+            Hot::Record => (&["Alt+V"], ""),
             Hot::Rewind => (&["Alt+Left"], ""),
             Hot::CycleRunAhead => (&["Alt+A"], ""),
             Hot::LoadState(n) => {

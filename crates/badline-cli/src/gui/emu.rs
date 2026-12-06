@@ -166,6 +166,58 @@ pub struct Status {
     pub run_ahead: u32,
     /// Automatic run-ahead: level measured for the running program (to store).
     pub run_ahead_learned: Option<(String, u32)>,
+    /// Video recording running: seconds recorded so far.
+    pub recording: Option<f64>,
+}
+
+/// Where and how to record a video (#57).
+#[derive(Clone, Debug)]
+pub struct RecordReq {
+    pub dir: PathBuf,
+    /// Picture area (visible, full, window; smart records the visible area).
+    pub crop: String,
+    pub palette: String,
+}
+
+/// A running recording.
+struct Rec {
+    r: crate::record::Recorder,
+    crop: crate::screenshot::Crop,
+    model: VicModel,
+    /// SID samples since the last frame.
+    audio: Vec<f32>,
+}
+
+/// `badline-<program>-<date>-<time>.mp4` in `dir` (local time).
+fn recording_path(dir: &std::path::Path, program: &str) -> PathBuf {
+    let name: String = program
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let name = name.trim_matches('_');
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let base = if name.is_empty() {
+        format!("badline-{stamp}")
+    } else {
+        format!("badline-{name}-{stamp}")
+    };
+    (0..)
+        .map(|n| {
+            dir.join(if n == 0 {
+                format!("{base}.mp4")
+            } else {
+                format!("{base}-{n}.mp4")
+            })
+        })
+        .find(|p| !p.exists())
+        .unwrap()
 }
 
 /// Snapshot of the modem.
@@ -366,6 +418,9 @@ pub enum Cmd {
     /// Rip graphics and music (#92) into a new folder below this one (on a copy of
     /// the machine, in a background thread).
     Rip(PathBuf),
+    /// Video recording (#57) on / off: start one into the folder with this picture
+    /// area and palette, or stop the running one.
+    Record(RecordReq),
     /// Replace the machine with a saved state.
     LoadState(Which),
     /// Save on quit / continue at the next start (setting).
@@ -504,6 +559,8 @@ pub struct Emu {
     /// Time the frame-end work takes (pacing finishes the frame that much earlier).
     end_cost: EndCost,
     rewind: Rewind<C64>,
+    /// Video recording (#57).
+    rec: Option<Rec>,
     /// Network side of the modem and its pending sound samples.
     net: crate::modem_net::NetModem,
     modem_sfx: std::collections::VecDeque<f32>,
@@ -578,6 +635,7 @@ impl Emu {
             ahead_titles,
             end_cost: EndCost::default(),
             rewind: Rewind::new(rewind_seconds, 50.0),
+            rec: None,
             net: crate::modem_net::NetModem::new(phonebook),
             modem_sfx: std::collections::VecDeque::new(),
             rewinding: false,
@@ -917,6 +975,9 @@ impl Emu {
                     *s += self.modem_sfx.pop_front().unwrap_or(0.0);
                 }
             }
+            if let Some(r) = &mut self.rec {
+                r.audio.extend_from_slice(&samples);
+            }
             if let Some(&s) = samples.last() {
                 self.last_sample = s;
             }
@@ -959,6 +1020,7 @@ impl Emu {
             if !self.warp && self.parked.is_none() {
                 self.rewind.frame(&self.c64);
             }
+            self.record_frame();
             if !self.lag_measurable() {
                 self.auto_ahead.cancel();
             } else if let Some(n) = self.auto_ahead.frame(&self.c64) {
@@ -984,6 +1046,82 @@ impl Emu {
                 self.shared.sync.lock().unwrap().completed(n, t);
                 self.end_cost.add(t - t_end);
             }
+        }
+    }
+
+    fn start_recording(&mut self, req: &RecordReq) -> Result<(), String> {
+        let model = self.c64.bus.vic.model;
+        let t = self.c64.bus.vic.timing();
+        let name = if matches!(req.crop.as_str(), "full" | "window") {
+            req.crop.as_str()
+        } else {
+            "visible"
+        };
+        let crop = crate::screenshot::Crop::for_timing(name, t)?;
+        let palette = badline_core::c64::palette::for_machine(&req.palette, model.is_ntsc())
+            .or_else(|| badline_core::c64::palette::for_machine("colodore", model.is_ntsc()))
+            .ok_or("no palette")?;
+        let path = recording_path(&req.dir, &self.program_name());
+        let spec = crate::record::Spec::for_timing(t, crop, palette);
+        let r = crate::record::Recorder::start(&path, spec)?;
+        self.shared.notice(format!(
+            "recording video: {} (stop: same key)",
+            path.display()
+        ));
+        self.rec = Some(Rec {
+            r,
+            crop,
+            model,
+            audio: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Close a recording in the background (encoding the queue and writing the
+    /// index can take a moment); `why` explains an automatic stop.
+    fn stop_recording(&mut self, rec: Rec, why: Option<&str>) {
+        let shared = self.shared.clone();
+        let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
+        std::thread::spawn(move || {
+            shared.notice(match rec.r.finish() {
+                Ok(s) => format!(
+                    "video saved{why}: {} – {}:{:02}, {:.1} MB{}",
+                    s.path.display(),
+                    s.seconds as u64 / 60,
+                    s.seconds as u64 % 60,
+                    s.bytes as f64 / 1e6,
+                    if s.dropped > 0 {
+                        format!(", {} frames dropped (computer too slow)", s.dropped)
+                    } else {
+                        String::new()
+                    }
+                ),
+                Err(e) => format!("video failed: {e}"),
+            });
+        });
+    }
+
+    /// Hand the finished frame and its sound to the recording. Warp, the display
+    /// setup and paused time are left out (the video jumps there).
+    fn record_frame(&mut self) {
+        let Some(rec) = &mut self.rec else {
+            return;
+        };
+        if self.warp || self.parked.is_some() {
+            rec.audio.clear();
+            return;
+        }
+        if self.c64.bus.vic.model != rec.model {
+            let rec = self.rec.take().unwrap();
+            self.stop_recording(rec, Some("the VIC model changed"));
+            return;
+        }
+        let t = self.c64.bus.vic.timing();
+        let px = crate::record::crop_pixels(&self.c64.bus.vic.last_frame[..], t.fb_width, rec.crop);
+        let audio = std::mem::take(&mut rec.audio);
+        if !rec.r.frame(px, audio) {
+            let rec = self.rec.take().unwrap();
+            self.stop_recording(rec, Some("the encoder stopped"));
         }
     }
 
@@ -1124,6 +1262,7 @@ impl Emu {
             program: self.program_label(),
             run_ahead: self.ahead_frames(),
             run_ahead_learned: self.auto_ahead.learned(),
+            recording: self.rec.as_ref().map(|r| r.r.seconds()),
             modem: self.c64.modem().map(|m| ModemStatus {
                 iface: m.iface.name(),
                 baud: m.baud,
@@ -1520,6 +1659,15 @@ impl Emu {
                 self.leave_setup();
                 Ok(())
             }
+            Cmd::Record(req) => match self.rec.take() {
+                Some(r) => {
+                    self.stop_recording(r, None);
+                    Ok(())
+                }
+                None => self
+                    .start_recording(&req)
+                    .map_err(|e| format!("recording: {e}")),
+            },
             Cmd::Rip(base) => {
                 let m = (*self.c64).clone();
                 let name = self.program.clone().unwrap_or_default();

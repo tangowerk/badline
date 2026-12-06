@@ -1169,6 +1169,7 @@ impl App {
             Hot::Pause => self.toggle_pause(),
             Hot::Screenshot => self.screenshot(),
             Hot::Rip => self.send(Cmd::Rip(self.cfg.video.screenshot_dir())),
+            Hot::Record => self.record(),
             // Pads report presses only: press to start, press again to stop.
             Hot::Rewind => {
                 if self.pad_rewind {
@@ -1481,6 +1482,15 @@ CPU threads: {}",
             Ok(p) => format!("screenshot: {}", p.display()),
             Err(e) => format!("screenshot failed: {e}"),
         });
+    }
+
+    /// Start or stop the video recording (#57).
+    fn record(&mut self) {
+        self.send(Cmd::Record(emu::RecordReq {
+            dir: self.cfg.video.screenshot_dir(),
+            crop: self.cfg.video.crop.clone(),
+            palette: self.cfg.video.palette.clone(),
+        }));
     }
 
     fn toggle_pause(&mut self) {
@@ -1841,6 +1851,7 @@ CPU threads: {}",
                 Action::DisplaySetup => self.enter_setup(),
                 Action::Screenshot => self.screenshot(),
                 Action::Rip => self.send(Cmd::Rip(self.cfg.video.screenshot_dir())),
+                Action::Record => self.record(),
                 Action::FetchRoms => {
                     if self.rom_fetch.is_none() {
                         let dir = self.rom_dir();

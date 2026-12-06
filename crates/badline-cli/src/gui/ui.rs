@@ -148,6 +148,8 @@ pub enum Action {
     Screenshot,
     /// Rip graphics and music into the screenshot folder (#92).
     Rip,
+    /// Video recording start / stop (#57).
+    Record,
     /// Download the stock ROMs while running (system check).
     FetchRoms,
     Fullscreen,
@@ -837,7 +839,8 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 /// current message (fades out). Not interactable, also in fullscreen.
 fn osd(ctx: &egui::Context, v: &View) {
     let msg = v.message;
-    if !v.warp && !v.paused && msg.is_none() {
+    let rec = v.status.recording;
+    if !v.warp && !v.paused && msg.is_none() && rec.is_none() {
         return;
     }
     let alpha = v.message_left.clamp(0.0, 1.0);
@@ -853,6 +856,15 @@ fn osd(ctx: &egui::Context, v: &View) {
                         .inner_margin(Margin::symmetric(8, 3))
                         .show(ui, |ui| ui.label(px(text, 14.0).color(Color32::WHITE)));
                 };
+                if let Some(secs) = rec {
+                    let s = secs as u64;
+                    let text = if v.warp {
+                        "● REC (warp skipped)".to_string()
+                    } else {
+                        format!("● REC {}:{:02}", s / 60, s % 60)
+                    };
+                    badge(ui, &text, Color32::from_rgb(170, 30, 30));
+                }
                 if v.paused {
                     badge(ui, "PAUSED", Color32::from_rgb(136, 57, 50));
                 } else if v.warp {

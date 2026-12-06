@@ -112,6 +112,7 @@ back. Picture settings fade the menu out for a moment so you see the change.
 | Alt+1 … Alt+9 | load the newest … ninth newest state |
 | Alt+PageUp / Alt+PageDown / Alt+M | volume up / down / sound on-off |
 | Alt+R | rip graphics and music of the running program (see below) |
+| Alt+V | video recording start / stop (MP4) |
 | Alt+← (hold) | rewind: step back through the last 30 seconds, release to play on from there |
 
 Saved states keep the whole machine with its disks, cartridge and tape; loading one
@@ -131,6 +132,14 @@ frames ahead of the machine, so games that react a frame or two late to the
 joystick feel immediate; it costs one extra emulated frame per run-ahead frame and
 pauses itself in warp and while a program loads. Too many frames make the picture
 jump on input – one or two are usually right.
+
+**Video recording** (Alt+V or VIDEO → Record video): an MP4 (H.264 video, AAC
+sound) of the picture area into the screenshot folder, named after the program.
+The C64 pixels stay sharp – scaled by a whole number to about 1080 lines (visible
+area: 1536×1088) – at the C64's own frame rate (50.125 fps PAL, 59.83 NTSC), with
+the sound exactly in sync over any length. Warp stretches are left out; the menu,
+OSD and CRT look are not recorded. A red `● REC` badge shows the running time.
+On the command line: `badline c64 … --cycles N --video out.mp4`.
 
 **Asset ripper** (Alt+R or the VIDEO tab): badline watches the next 10 seconds of
 the running program on a copy of the machine – the emulation keeps going – and
@@ -276,6 +285,7 @@ badline c64 --cart game.crt --cycles 50000000 --save-state s.bls  # run a cartri
 badline c64 --load-state s.bls --cycles 1000000 --screenshot out.png  # resume it
 badline sid tune.sid --song 2 --seconds 60 --wav out.wav     # play a SID tune headless
 badline c64 --disk demo.d64 --autoload --cycles 30000000 --rip out/  # rip graphics + music
+badline c64 --disk demo.d64 --autoload --cycles 30000000 --video demo.mp4  # record a video
 badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
 badline bench [--c64|--heavy]                               # speed vs PAL realtime
 badline mcp                                                  # MCP server on 127.0.0.1:6464/mcp
