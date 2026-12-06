@@ -134,6 +134,8 @@ pub struct DriveStatus {
     pub traps: bool,
     /// Directory (refreshed on media change and on request).
     pub listing: Option<Listing>,
+    /// Disk set (#74, drive 8): position of the disk inside and the set's size.
+    pub set: Option<(usize, usize)>,
 }
 
 impl DriveStatus {
@@ -479,6 +481,10 @@ pub enum Cmd {
     Resume(bool),
     /// Auto-warp while loading on/off (#36).
     AutoWarp(bool),
+    /// Disk sets (#74): change the disk when the program asks for another one.
+    AutoDiskSwap(bool),
+    /// Disk sets: put the next disk of drive 8's set in.
+    NextDisk,
     /// Reset button (RAM kept).
     Reset,
     /// Power cycle (disks stay in the drives).
@@ -526,6 +532,8 @@ pub struct Setup {
     pub resume: bool,
     /// Warp while a program loads (#36).
     pub auto_warp: bool,
+    /// Disk sets (#74): put in the disk the program asks for.
+    pub auto_disk_swap: bool,
     /// Run-ahead frames (#35, 0 = off) when not automatic.
     pub run_ahead: u32,
     /// Automatic run-ahead (#148): measured per title.
@@ -598,6 +606,9 @@ pub struct Emu {
     joy: [u8; 2],
     /// File behind each drive's medium (image or host folder).
     media: [Option<PathBuf>; 2],
+    /// Disk set of drive 8 (#74): its images in order (empty = no set).
+    disk_set: Vec<PathBuf>,
+    set_watch: crate::diskset::Watcher,
     /// CRT file of the plugged cartridge.
     cart_path: Option<PathBuf>,
     /// TAP file of the tape in the datasette.
@@ -723,6 +734,8 @@ impl Emu {
             keys: ([0; 8], false),
             joy: [0; 2],
             media: [None, None],
+            disk_set: Vec::new(),
+            set_watch: Default::default(),
             cart_path: None,
             tape_path: None,
             led_mark: [(0, 0); 2],
@@ -1476,6 +1489,7 @@ impl Emu {
             return;
         }
         self.track_title();
+        self.watch_disk_set();
         let mut s = Status {
             at_prompt: (0xE5CD..=0xE5D6).contains(&self.c64.cpu.pc) && self.c64.bus.ram[0xC6] == 0,
             model: self.c64.bus.vic.model,
@@ -1562,6 +1576,9 @@ impl Emu {
                     Storage::Host(_) => d.has_disk = true,
                 }
             }
+        }
+        if self.disk_set.len() > 1 {
+            s.drives[0].set = Some((self.set_pos(), self.disk_set.len()));
         }
         *self.shared.status.lock().unwrap() = s;
     }
@@ -2258,6 +2275,21 @@ impl Emu {
                 }
                 Ok(())
             }
+            Cmd::AutoDiskSwap(on) => {
+                self.setup.auto_disk_swap = on;
+                Ok(())
+            }
+            Cmd::NextDisk => {
+                let n = self.disk_set.len();
+                if n < 2 {
+                    Err("this disk has no set (disk 1/disk 2 … next to it)".to_string())
+                } else {
+                    let next = (self.set_pos() + 1) % n;
+                    let lines = self.c64.screen_text();
+                    self.set_watch.mute(&lines);
+                    self.swap_set_disk(next, "")
+                }
+            }
             Cmd::AutoWarp(on) => {
                 self.auto.enabled = on;
                 self.auto.reset();
@@ -2508,8 +2540,74 @@ impl Emu {
             return Err(format!("no drive {dev} attached"));
         }
         self.media[i] = Some(path.to_path_buf());
+        if dev == 8 {
+            self.note_set(path);
+        }
         self.list(dev);
         Ok(())
+    }
+
+    /// Drive 8 got `path`: keep the set it belongs to, or find the new one.
+    fn note_set(&mut self, path: &Path) {
+        if !self.disk_set.iter().any(|p| p == path) {
+            let set = crate::diskset::discover(path);
+            self.disk_set = if set.len() > 1 { set } else { Vec::new() };
+            self.set_watch = Default::default();
+        }
+    }
+
+    /// Position of drive 8's disk in its set.
+    fn set_pos(&self) -> usize {
+        let cur = self.media[0].as_deref();
+        self.disk_set
+            .iter()
+            .position(|p| Some(p.as_path()) == cur)
+            .unwrap_or(0)
+    }
+
+    /// Put disk `i` of the set into drive 8 (timed like a hand change). Refused while
+    /// the disk in the drive has unsaved changes – those would be lost.
+    fn swap_set_disk(&mut self, i: usize, why: &str) -> Result<(), String> {
+        let modified = self
+            .c64
+            .drive(8)
+            .map(|d| d.bus.mech.modified())
+            .or_else(|| {
+                self.c64
+                    .vdrive(8)
+                    .map(|v| matches!(v.dos.storage, Storage::Image { dirty: true, .. }))
+            })
+            .unwrap_or(false);
+        let n = self.disk_set.len();
+        if modified {
+            return Err(format!(
+                "disk {} of {n}{why}: the disk in drive 8 has unsaved changes – save or \
+                 change it on the Drives page",
+                i + 1
+            ));
+        }
+        let path = self.disk_set[i].clone();
+        self.insert(8, &path)?;
+        self.shared.notice(format!(
+            "disk {} of {n} in drive 8{why}: {}",
+            i + 1,
+            path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        Ok(())
+    }
+
+    /// Disk sets: the screen asks for another disk of the set → put it in.
+    fn watch_disk_set(&mut self) {
+        if self.disk_set.len() < 2 || !self.setup.auto_disk_swap || self.autostart.is_some() {
+            return;
+        }
+        let lines = self.c64.screen_text();
+        let cur = self.set_pos();
+        if let Some(want) = self.set_watch.check(&lines, cur, self.disk_set.len())
+            && let Err(e) = self.swap_set_disk(want, " (the program asked for it)")
+        {
+            self.shared.notice(e);
+        }
     }
 
     fn eject(&mut self, dev: u8) {
@@ -2675,6 +2773,20 @@ impl Emu {
     /// Autostart: power cycle, then (in warp, the picture keeps running) boot to
     /// READY, load and run the file – see [`Emu::step_autostart`].
     fn open(&mut self, path: &Path) -> Result<(), String> {
+        // A disk list (#74): start with its first disk, the rest is the set.
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("m3u"))
+        {
+            let set = crate::diskset::discover(path);
+            let first = set.first().ok_or("the list names no disk images")?.clone();
+            self.open(&first)?;
+            if set.len() > 1 {
+                self.disk_set = set;
+                self.set_watch = Default::default();
+            }
+            return Ok(());
+        }
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         self.program = path.file_stem().map(|s| s.to_string_lossy().into_owned());
         self.model_override = None;
@@ -2740,6 +2852,7 @@ impl Emu {
         if matches!(file, AutoFile::Disk(_) | AutoFile::Storage(_)) {
             self.eject(8);
             self.media[0] = Some(path.to_path_buf());
+            self.note_set(path);
         }
         self.shared.message.lock().unwrap().take();
         if let Some(m) = self.model_override {

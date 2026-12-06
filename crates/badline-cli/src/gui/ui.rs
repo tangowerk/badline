@@ -33,10 +33,11 @@ pub const STATUS_H: f32 = 24.0;
 /// File types the browser offers.
 /// Media the browser lists: archive media plus pictures (PNG → Koala, #6) – those
 /// stay out of `archive::MEDIA_EXT` so screenshots in a game zip don't count.
-pub const MEDIA_EXT: [&str; 14] = {
+pub const MEDIA_EXT: [&str; 15] = {
     let a = crate::archive::MEDIA_EXT;
     [
         a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], "png", "koa", "kla",
+        "m3u",
     ]
 };
 /// How long the start hotkey card stays.

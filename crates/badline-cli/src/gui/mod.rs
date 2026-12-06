@@ -536,6 +536,7 @@ impl App {
                     states_dir: states::Store::default_dir(),
                     resume: self.cfg.machine.resume,
                     auto_warp: self.cfg.machine.auto_warp,
+                    auto_disk_swap: self.cfg.machine.auto_disk_swap,
                     run_ahead: self.cfg.machine.run_ahead,
                     run_ahead_auto: self.cfg.machine.run_ahead_auto,
                     run_ahead_titles: self.cfg.machine.run_ahead_titles.clone(),

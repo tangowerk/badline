@@ -60,7 +60,12 @@ Files can also be dropped onto the window; zip and 7z archives are browsed like
 folders (an archive with a single C64 medium starts it right away; on the command
 line `game.zip/disk2.d64` picks one of several). A dropped PNG becomes a Koala
 Painter picture shown on the C64 (`badline koala pic.png pic.koa|pic.prg` converts
-on the command line). The picture is
+on the command line). Programs on several disks or sides form a *disk set* when
+their images sit next to each other with a disk marker in the name
+(`game (disk 2).d64`, `game_side_b.g64`, `game-s2.d64`) or are listed in an `.m3u`:
+when the screen asks for another disk ("INSERT DISK 2", "TURN DISK OVER") it goes
+into drive 8 by itself (MACHINE → "Automatic disk change"), and the drive page has
+"Next disk of the set". The picture is
 scaled sharply at the PAL pixel aspect or stretched to 4:3 (`--integer-scale`,
 `--crop visible|full|window|smart`; *smart* zooms onto the screen plus whatever the
 program draws into the border and follows it smoothly). CRT looks (VIDEO tab or

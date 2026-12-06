@@ -339,6 +339,16 @@ impl Ui {
             self.browser.refresh();
             menu.open(Sub::Pick(dev));
         }
+        if let Some((pos, n)) = d.set
+            && r.action(
+                "Next disk of the set",
+                "Puts the next disk or side of this program into the drive (after the last \
+                 one: the first again).",
+                &format!("now {} of {n}", pos + 1),
+            )
+        {
+            self.guarded(st, &[dev], false, false, Pending::Emu(Cmd::NextDisk));
+        }
         if r.action_on(
             "Eject",
             "Takes the disk out (asks first about unsaved changes).",

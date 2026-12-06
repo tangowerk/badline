@@ -267,6 +267,8 @@ pub struct MachineConfig {
     pub resume: bool,
     /// Warp while a program loads from disk or tape and the picture stays calm.
     pub auto_warp: bool,
+    /// Disk sets (#74): put in the disk or side the program asks for.
+    pub auto_disk_swap: bool,
     /// Run-ahead (#35): frames the picture is computed ahead of the machine (0 = off,
     /// up to 4) – cuts the input lag of programs that react that many frames late.
     /// Used when `run_ahead_auto` is off.
@@ -288,6 +290,7 @@ impl Default for MachineConfig {
             vic: "6569".into(),
             resume: true,
             auto_warp: true,
+            auto_disk_swap: true,
             run_ahead: 0,
             run_ahead_auto: true,
             run_ahead_titles: Default::default(),

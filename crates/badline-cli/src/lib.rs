@@ -8,6 +8,7 @@ pub mod archive;
 pub mod audio;
 pub mod binmon;
 pub mod dashboard;
+pub mod diskset;
 pub mod fastloaders;
 #[cfg(feature = "gui")]
 pub mod gui;

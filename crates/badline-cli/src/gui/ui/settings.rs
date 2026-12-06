@@ -118,6 +118,17 @@ impl Ui {
             self.emu(Cmd::AutoWarp(on));
             self.config();
         }
+        if let Some(on) = r.toggle(
+            "Automatic disk change",
+            "For programs on several disks or sides (files named like \"game (disk 2)\" or \
+             \"game_side_b\" next to each other, or an .m3u list): when the screen asks for \
+             another disk of the set, it goes into drive 8 by itself.",
+            cfg.machine.auto_disk_swap,
+        ) {
+            cfg.machine.auto_disk_swap = on;
+            self.emu(Cmd::AutoDiskSwap(on));
+            self.config();
+        }
         let auto = if cfg.machine.run_ahead_auto {
             format!("Auto ({})", v.status.run_ahead)
         } else {
