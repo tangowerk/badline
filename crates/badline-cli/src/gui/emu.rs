@@ -188,8 +188,8 @@ struct Rec {
     audio: Vec<f32>,
 }
 
-/// `badline-<program>-<date>-<time>.mp4` in `dir` (local time).
-fn recording_path(dir: &std::path::Path, program: &str) -> PathBuf {
+/// `badline-<program>-<date>-<time><tag>.mp4` in `dir` (local time).
+fn recording_path(dir: &std::path::Path, program: &str, tag: &str) -> PathBuf {
     let name: String = program
         .chars()
         .map(|c| {
@@ -204,9 +204,9 @@ fn recording_path(dir: &std::path::Path, program: &str) -> PathBuf {
     let name = name.trim_matches('_');
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let base = if name.is_empty() {
-        format!("badline-{stamp}")
+        format!("badline-{stamp}{tag}")
     } else {
-        format!("badline-{name}-{stamp}")
+        format!("badline-{name}-{stamp}{tag}")
     };
     (0..)
         .map(|n| {
@@ -415,6 +415,11 @@ pub enum Cmd {
     RewindBuffer(u32),
     /// Rewind key held (true) or released.
     Rewind(bool),
+    /// Instant replay buffer length in seconds (#56, 0 = off).
+    ReplayBuffer(u32),
+    /// Save the instant replay as a video (folder, picture area, palette), or as
+    /// an animated GIF (true).
+    SaveReplay(RecordReq, bool),
     /// Rip graphics and music (#92) into a new folder below this one (on a copy of
     /// the machine, in a background thread).
     Rip(PathBuf),
@@ -482,6 +487,8 @@ pub struct Setup {
     pub run_ahead_titles: std::collections::BTreeMap<String, u32>,
     /// Rewind buffer in seconds (#49, 0 = off).
     pub rewind_seconds: u32,
+    /// Instant replay buffer in seconds (#56, 0 = off).
+    pub replay_seconds: u32,
     /// Modem (#77) and its phone book / sounds (#78).
     pub modem: Option<badline_core::c64::modem::Interface>,
     pub phonebook: Vec<crate::modem_net::Entry>,
@@ -561,6 +568,10 @@ pub struct Emu {
     rewind: Rewind<C64>,
     /// Video recording (#57).
     rec: Option<Rec>,
+    /// Instant replay (#56): the last seconds as frames + sound, and the sound of
+    /// the frame being made.
+    replay: crate::replay::Replay,
+    replay_audio: Vec<f32>,
     /// Network side of the modem and its pending sound samples.
     net: crate::modem_net::NetModem,
     modem_sfx: std::collections::VecDeque<f32>,
@@ -573,6 +584,7 @@ impl Emu {
         let setup_states_dir = setup.states_dir.clone();
         let auto_warp = setup.auto_warp;
         let (run_ahead, rewind_seconds) = (setup.run_ahead, setup.rewind_seconds);
+        let replay_seconds = setup.replay_seconds;
         let (ahead_auto, ahead_titles) = (setup.run_ahead_auto, setup.run_ahead_titles.clone());
         let phonebook = setup.phonebook.clone();
         let latency = latency_samples(super::sound::PREFERRED_RATE);
@@ -636,6 +648,8 @@ impl Emu {
             end_cost: EndCost::default(),
             rewind: Rewind::new(rewind_seconds, 50.0),
             rec: None,
+            replay: crate::replay::Replay::new(replay_seconds, 50.0),
+            replay_audio: Vec::new(),
             net: crate::modem_net::NetModem::new(phonebook),
             modem_sfx: std::collections::VecDeque::new(),
             rewinding: false,
@@ -978,6 +992,9 @@ impl Emu {
             if let Some(r) = &mut self.rec {
                 r.audio.extend_from_slice(&samples);
             }
+            if self.replay.enabled() {
+                self.replay_audio.extend_from_slice(&samples);
+            }
             if let Some(&s) = samples.last() {
                 self.last_sample = s;
             }
@@ -1021,6 +1038,7 @@ impl Emu {
                 self.rewind.frame(&self.c64);
             }
             self.record_frame();
+            self.replay_frame();
             if !self.lag_measurable() {
                 self.auto_ahead.cancel();
             } else if let Some(n) = self.auto_ahead.frame(&self.c64) {
@@ -1061,7 +1079,7 @@ impl Emu {
         let palette = badline_core::c64::palette::for_machine(&req.palette, model.is_ntsc())
             .or_else(|| badline_core::c64::palette::for_machine("colodore", model.is_ntsc()))
             .ok_or("no palette")?;
-        let path = recording_path(&req.dir, &self.program_name());
+        let path = recording_path(&req.dir, &self.program_name(), "");
         let spec = crate::record::Spec::for_timing(t, crop, palette);
         let r = crate::record::Recorder::start(&path, spec)?;
         self.shared.notice(format!(
@@ -1123,6 +1141,64 @@ impl Emu {
             let rec = self.rec.take().unwrap();
             self.stop_recording(rec, Some("the encoder stopped"));
         }
+    }
+
+    /// Keep the finished frame for the instant replay (#56); warp and the display
+    /// setup are left out like in a recording.
+    fn replay_frame(&mut self) {
+        let audio = std::mem::take(&mut self.replay_audio);
+        if !self.replay.enabled() || self.warp || self.parked.is_some() {
+            return;
+        }
+        let vic = &self.c64.bus.vic;
+        self.replay.push(vic.model, &vic.last_frame[..], audio);
+    }
+
+    /// Save the instant replay as a video (or a GIF) in the background.
+    fn save_replay(&mut self, req: &RecordReq, gif: bool) -> Result<(), String> {
+        if !self.replay.enabled() {
+            return Err("instant replay is off (VIDEO tab)".into());
+        }
+        let frames = self.replay.snapshot();
+        if frames.is_empty() {
+            return Err("instant replay: nothing to save yet".into());
+        }
+        let mut path = recording_path(&req.dir, &self.program_name(), "-replay");
+        if gif {
+            path.set_extension("gif");
+        }
+        let crop = if matches!(req.crop.as_str(), "full" | "window") {
+            req.crop.clone()
+        } else {
+            "visible".into()
+        };
+        let palette = req.palette.clone();
+        let shared = self.shared.clone();
+        self.shared
+            .notice(format!("saving the instant replay: {}", path.display()));
+        std::thread::Builder::new()
+            .name("replay".into())
+            .spawn(move || {
+                let res = if gif {
+                    crate::replay::save_gif(&frames, &path, &crop, &palette)
+                        .map(|s| (s.seconds, s.bytes))
+                } else {
+                    crate::replay::save(&frames, &path, &crop, &palette)
+                        .map(|s| (s.seconds, s.bytes))
+                };
+                shared.notice(match res {
+                    Ok((secs, bytes)) => format!(
+                        "instant replay saved: {} – {}:{:02}, {:.1} MB",
+                        path.display(),
+                        secs as u64 / 60,
+                        secs as u64 % 60,
+                        bytes as f64 / 1e6
+                    ),
+                    Err(e) => format!("instant replay failed: {e}"),
+                });
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Feed auto-warp one finished frame: serial bus or tape activity, picture
@@ -1382,6 +1458,8 @@ impl Emu {
                     | Cmd::KeepPitch(_)
                     | Cmd::RunAhead(_)
                     | Cmd::RewindBuffer(_)
+                    | Cmd::ReplayBuffer(_)
+                    | Cmd::SaveReplay(..)
                     | Cmd::Setup(_)
                     | Cmd::Quit
             )
@@ -1718,6 +1796,14 @@ impl Emu {
                 self.rewind.set_seconds(secs, self.fps());
                 Ok(())
             }
+            Cmd::ReplayBuffer(secs) => {
+                self.replay.set_seconds(secs, self.fps());
+                if secs == 0 {
+                    self.replay_audio = Vec::new();
+                }
+                Ok(())
+            }
+            Cmd::SaveReplay(req, gif) => self.save_replay(&req, gif),
             Cmd::Rewind(on) => {
                 if on && !self.rewinding {
                     if self.rewind.enabled() && self.parked.is_none() {

@@ -525,6 +525,7 @@ impl App {
                     run_ahead_auto: self.cfg.machine.run_ahead_auto,
                     run_ahead_titles: self.cfg.machine.run_ahead_titles.clone(),
                     rewind_seconds: self.cfg.machine.rewind_seconds(),
+                    replay_seconds: self.cfg.video.replay_seconds(),
                     modem: self.cfg.modem.interface(),
                     phonebook: self.cfg.modem.phonebook.clone(),
                     modem_sound: self.cfg.modem.sound,
@@ -1170,6 +1171,7 @@ impl App {
             Hot::Screenshot => self.screenshot(),
             Hot::Rip => self.send(Cmd::Rip(self.cfg.video.screenshot_dir())),
             Hot::Record => self.record(),
+            Hot::SaveReplay => self.save_replay(false),
             // Pads report presses only: press to start, press again to stop.
             Hot::Rewind => {
                 if self.pad_rewind {
@@ -1486,11 +1488,20 @@ CPU threads: {}",
 
     /// Start or stop the video recording (#57).
     fn record(&mut self) {
-        self.send(Cmd::Record(emu::RecordReq {
+        self.send(Cmd::Record(self.record_req()));
+    }
+
+    fn save_replay(&mut self, gif: bool) {
+        self.send(Cmd::SaveReplay(self.record_req(), gif));
+    }
+
+    /// Folder, picture area and palette for videos.
+    fn record_req(&self) -> emu::RecordReq {
+        emu::RecordReq {
             dir: self.cfg.video.screenshot_dir(),
             crop: self.cfg.video.crop.clone(),
             palette: self.cfg.video.palette.clone(),
-        }));
+        }
     }
 
     fn toggle_pause(&mut self) {
@@ -1852,6 +1863,7 @@ CPU threads: {}",
                 Action::Screenshot => self.screenshot(),
                 Action::Rip => self.send(Cmd::Rip(self.cfg.video.screenshot_dir())),
                 Action::Record => self.record(),
+                Action::SaveReplay(gif) => self.save_replay(gif),
                 Action::FetchRoms => {
                     if self.rom_fetch.is_none() {
                         let dir = self.rom_dir();

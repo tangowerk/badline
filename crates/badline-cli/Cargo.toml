@@ -42,7 +42,9 @@ sevenz-rust2 = { version = "0.27", default-features = false }
 openh264 = "0.9"
 chelys-aac = "0.0.2"
 mp4 = "0.14"
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 bytes = "1"
+gif = "0.14.2"
 
 # SIGTERM/SIGINT/SIGHUP end the GUI gracefully (display modes back, resume state).
 [target.'cfg(unix)'.dependencies]

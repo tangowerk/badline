@@ -12,6 +12,7 @@ pub mod licenses;
 pub mod mcp;
 pub mod modem_net;
 pub mod record;
+pub mod replay;
 pub mod rip;
 pub mod roms;
 pub mod screenshot;

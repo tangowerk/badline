@@ -574,6 +574,44 @@ impl Ui {
         ) {
             self.actions.push(Action::Record);
         }
+        const REPLAY: [u32; 5] = [0, 15, 30, 60, 120];
+        let cur = REPLAY
+            .iter()
+            .position(|&s| s == cfg.video.replay_seconds())
+            .unwrap_or(2);
+        if let Some(i) = r.choice(
+            "Instant replay",
+            "Keeps the last seconds of play (a few MB of memory), so a great moment or \
+             a bug can still be saved as a video afterwards.",
+            &["off", "15 s", "30 s", "60 s", "2 min"],
+            cur,
+        ) {
+            cfg.video.replay_secs = REPLAY[i];
+            self.emu(Cmd::ReplayBuffer(cfg.video.replay_seconds()));
+            self.config();
+        }
+        if cfg.video.replay_seconds() > 0 {
+            let key = self.chord(cfg, Hot::SaveReplay);
+            if r.action(
+                "Save instant replay",
+                &format!(
+                    "Saves the last {} s as an MP4 video, like the recording above. \
+                     Hotkey {key}",
+                    cfg.video.replay_seconds()
+                ),
+                "",
+            ) {
+                self.actions.push(Action::SaveReplay(false));
+            }
+            if r.action(
+                "Save instant replay as GIF",
+                "An animated GIF without sound, twice the C64 size – for forums and \
+                 chats that show GIFs right away.",
+                "",
+            ) {
+                self.actions.push(Action::SaveReplay(true));
+            }
+        }
         let mut dir = cfg.video.screenshot_dir().display().to_string();
         if r.text(
             "Folder",

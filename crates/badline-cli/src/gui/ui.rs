@@ -176,6 +176,8 @@ pub enum Action {
     FeedbackPackage(Vec<String>),
     /// Show a file (selected) or folder in the file manager.
     ShowFile(PathBuf),
+    /// Save the instant replay (#56) as MP4 or GIF (true).
+    SaveReplay(bool),
     /// Write the third-party license texts to the data folder and open them.
     OpenLicenses,
     Quit,

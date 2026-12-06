@@ -170,6 +170,21 @@ impl Recorder {
         }
     }
 
+    /// Add one frame like [`Recorder::frame`], but wait for the encoder instead of
+    /// dropping it (saving an instant replay).
+    pub fn frame_wait(&mut self, pixels: Vec<u8>, audio: Vec<f32>) -> bool {
+        debug_assert_eq!(pixels.len(), self.spec.width * self.spec.height);
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        self.frames += 1;
+        if tx.send(Msg::Frame(pixels, audio)).is_err() {
+            self.tx = None;
+            return false;
+        }
+        true
+    }
+
     /// Encode what is queued, write the index and close the file.
     pub fn finish(mut self) -> Result<Summary, String> {
         self.tx = None;

@@ -115,6 +115,8 @@ pub struct VideoConfig {
     pub palette: String,
     /// Folder for screenshots (Ctrl+F11); none = [`default_screenshot_dir`].
     pub screenshot_dir: Option<PathBuf>,
+    /// Instant replay (#56): keep the last `replay_secs` seconds (0 = off).
+    pub replay_secs: u32,
 }
 
 impl Default for VideoConfig {
@@ -130,6 +132,7 @@ impl Default for VideoConfig {
             telemetry: false,
             palette: "colodore".into(),
             screenshot_dir: None,
+            replay_secs: crate::replay::DEFAULT_SECONDS,
         }
     }
 }
@@ -604,6 +607,11 @@ impl Config {
 }
 
 impl VideoConfig {
+    /// Instant replay buffer length (0 = off, at most 2 minutes).
+    pub fn replay_seconds(&self) -> u32 {
+        self.replay_secs.min(120)
+    }
+
     pub fn screenshot_dir(&self) -> PathBuf {
         self.screenshot_dir
             .clone()

@@ -71,6 +71,9 @@ Open **F12 → SYSTEM → TESTER FEEDBACK → Feedback**.
   - *Title* – a few words,
   - *What happened* – what you saw or heard,
   - *Expected* – what should have happened.
+- Something happened that is hard to describe? Press **Alt+Shift+V**: badline
+  saves the last 30 seconds as a video (MP4) into the screenshot folder. Send it
+  along with the package.
 - If badline crashes, it saves a crash report by itself and tells you on the next
   start; you don't need to do anything.
 - **Make the package** writes `badline-feedback-<date>-<time>.zip` into the

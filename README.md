@@ -113,6 +113,7 @@ back. Picture settings fade the menu out for a moment so you see the change.
 | Alt+PageUp / Alt+PageDown / Alt+M | volume up / down / sound on-off |
 | Alt+R | rip graphics and music of the running program (see below) |
 | Alt+V | video recording start / stop (MP4) |
+| Alt+Shift+V | save the last 30 s as MP4 (instant replay) |
 | Alt+← (hold) | rewind: step back through the last 30 seconds, release to play on from there |
 
 Saved states keep the whole machine with its disks, cartridge and tape; loading one
@@ -140,6 +141,11 @@ area: 1536×1088) – at the C64's own frame rate (50.125 fps PAL, 59.83 NTSC), 
 the sound exactly in sync over any length. Warp stretches are left out; the menu,
 OSD and CRT look are not recorded. A red `● REC` badge shows the running time.
 On the command line: `badline c64 … --cycles N --video out.mp4`.
+
+**Instant replay** (Alt+Shift+V or VIDEO → Save instant replay): badline keeps
+the last 30 seconds of play (15 s to 2 min or off in the VIDEO tab, a few MB of
+memory), so a great moment or a bug can still be saved after it happened – as an
+MP4 like the recording, or as an animated GIF without sound at twice the C64 size.
 
 **Asset ripper** (Alt+R or the VIDEO tab): badline watches the next 10 seconds of
 the running program on a copy of the machine – the emulation keeps going – and
