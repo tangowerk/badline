@@ -644,7 +644,9 @@ fn main() -> ExitCode {
             pretend,
         } => run_update(check, dry_run, pretend.as_deref()),
         Cmd::Licenses => {
-            print!("{}", badline_cli::licenses::TEXT);
+            // A closed pipe (`badline licenses | head`) ends the output quietly.
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(badline_cli::licenses::TEXT.as_bytes());
             Ok(())
         }
         Cmd::Roms { action, dir } => {
