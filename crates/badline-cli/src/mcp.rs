@@ -149,6 +149,8 @@ pub struct State {
     telemetry: Option<TelemetryFn>,
     /// Network side of the modem (headless only; the GUI pumps its own).
     net: crate::modem_net::NetModem,
+    /// Debug API (#134): watchpoints, raster breakpoints, conditions, history.
+    dbg: badline_core::c64::debug::Debugger,
 }
 
 /// An in-memory savestate with the host directories its virtual drives write back to.
@@ -172,6 +174,7 @@ impl State {
             slots: std::collections::BTreeMap::new(),
             telemetry: None,
             net: crate::modem_net::NetModem::new(Vec::new()),
+            dbg: Default::default(),
         }
     }
 
@@ -999,6 +1002,10 @@ impl State {
                 out.push_str(&util::regs_line(self.m.dynm().cpu()));
                 return Ok(out);
             }
+            "debug" => {
+                let m = self.m.c64()?;
+                return debug_tool(&mut self.dbg, m, a);
+            }
             "cart" => {
                 let m = self.m.c64()?;
                 if flag("eject") {
@@ -1713,6 +1720,109 @@ fn json_response(v: &Value, status: u16) -> Response<std::io::Cursor<Vec<u8>>> {
         .with_header(header("Content-Type", "application/json"))
 }
 
+/// The `debug` tool (#134).
+fn debug_tool(
+    d: &mut badline_core::c64::debug::Debugger,
+    m: &mut C64,
+    a: &Value,
+) -> Result<String, String> {
+    use badline_core::c64::debug::Kind;
+    let action = a.get("action").and_then(Value::as_str).unwrap_or("list");
+    let id = || -> Result<u32, String> {
+        a.get("id")
+            .and_then(Value::as_u64)
+            .map(|v| v as u32)
+            .ok_or_else(|| "id missing".to_string())
+    };
+    let max = a
+        .get("max_cycles")
+        .map(num)
+        .transpose()?
+        .unwrap_or(10_000_000)
+        .min(MAX_RUN_CYCLES);
+    if let Some(n) = a.get("history_len").and_then(Value::as_u64) {
+        d.history_len = n.min(1_000_000) as usize;
+    }
+    let stopped = |stop: badline_core::c64::debug::Stop, m: &C64| {
+        let (text, _) = disasm::disassemble(m.cpu.pc, |x| m.peek(x));
+        format!(
+            "stop: {}\nnext: {text}\n{}",
+            stop.describe(),
+            util::regs_line(&m.cpu)
+        )
+    };
+    let mut out = String::new();
+    match action {
+        "add" => {
+            let kind = a
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(|k| Kind::from_name(k).ok_or(format!("unknown kind '{k}'")))
+                .transpose()?
+                .unwrap_or(Kind::Exec);
+            let from = opt_addr(a, "from")?
+                .or(opt_addr(a, "address")?)
+                .ok_or("address (or from) missing")?;
+            let to = opt_addr(a, "to")?.unwrap_or(from);
+            let new = d.add(kind, from, to, a.get("cond").and_then(Value::as_str))?;
+            let b = d.get_mut(new).expect("just added");
+            b.ignore = a.get("ignore").and_then(Value::as_u64).unwrap_or(0) as u32;
+            b.temporary = a.get("once").and_then(Value::as_bool).unwrap_or(false);
+            out += &format!("added #{new}\n");
+        }
+        "remove" => {
+            let id = id()?;
+            if !d.remove(id) {
+                return Err(format!("no breakpoint #{id}"));
+            }
+        }
+        "enable" | "disable" => {
+            let id = id()?;
+            d.get_mut(id).ok_or(format!("no breakpoint #{id}"))?.enabled = action == "enable";
+        }
+        "clear" => d.clear(),
+        "run" => return Ok(stopped(d.run(m, max), m)),
+        "step_into" => {
+            let n = a
+                .get("count")
+                .map(num)
+                .transpose()?
+                .unwrap_or(1)
+                .clamp(1, MAX_STEP);
+            return Ok(stopped(d.step_into(m, n), m));
+        }
+        "step_over" => return Ok(stopped(d.step_over(m, max), m)),
+        "step_out" => return Ok(stopped(d.step_out(m, max), m)),
+        "history" => {
+            let n = a
+                .get("count")
+                .map(num)
+                .transpose()?
+                .unwrap_or(40)
+                .clamp(1, 1000) as usize;
+            let len = d.history().len();
+            for e in d.history().skip(len.saturating_sub(n)) {
+                out += &e.line();
+                out.push('\n');
+            }
+            if len == 0 {
+                out += "history empty (it records while the debugger runs)\n";
+            }
+            return Ok(out);
+        }
+        "list" => {}
+        other => return Err(format!("unknown action '{other}'")),
+    }
+    if d.breaks().is_empty() {
+        out += "no debugger breakpoints";
+    }
+    for b in d.breaks() {
+        out += &b.describe();
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 fn num(v: &Value) -> Result<u64, String> {
     match v {
         Value::Number(n) => n.as_u64().ok_or_else(|| format!("invalid number: {n}")),
@@ -1832,6 +1942,8 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"count":{"type":["string","integer"]},"cycles":{"type":"boolean"}}}},
         {"name":"run","description":"Run until breakpoint, trap (jump/branch to self), JAM, or max_cycles (default 10M).",
          "inputSchema":{"type":"object","properties":{"max_cycles":{"type":["string","integer"]}}}},
+        {"name":"debug","description":"C64 debugger (#134). action: 'list' (default) shows the breakpoints; 'add' sets one: kind = exec | read | write | access | raster, address (or from/to for a range; raster: line numbers), cond = condition (A X Y S P PC, LINE, CYC, flags N V B D I Z C, [addr] = memory byte, $hex %bin decimal, == != < > <= >= & | + - && || ! ( ) – e.g. 'A == $20 && [$D012] > 100'), ignore = matches to skip, once = remove after the first stop; 'remove'/'enable'/'disable' with id; 'clear' removes all; 'run' runs until one hits (watchpoints stop after the accessing instruction, raster at the next instruction boundary; also trap/JAM/max_cycles, default 10M); 'step_into' (count), 'step_over' (a JSR runs until it returns), 'step_out' (until the current subroutine/handler returns) – all stop at breakpoints too; 'history' shows the last `count` (default 40, max 1000) instructions the debugger executed with cycle, raster line/cycle and registers (history_len sets how many are kept, default 10000). Runs under the debugger decode accesses per instruction and are slower than `run`; the plain `breakpoints`/`run` tools are separate.",
+         "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove","enable","disable","clear","run","step_into","step_over","step_out","history"]},"kind":{"type":"string","enum":["exec","read","write","access","raster"]},"address":addr,"from":addr,"to":addr,"cond":{"type":"string"},"ignore":{"type":"integer"},"once":{"type":"boolean"},"id":{"type":"integer"},"count":{"type":["string","integer"]},"max_cycles":{"type":["string","integer"]},"history_len":{"type":"integer"}}}},
         {"name":"breakpoints","description":"Add/remove/clear PC breakpoints; returns the list.",
          "inputSchema":{"type":"object","properties":{"add":{"type":"array","items":addr},"remove":{"type":"array","items":addr},"clear":{"type":"boolean"}}}},
         {"name":"disassemble","description":"Disassemble `count` instructions from address (default PC).",

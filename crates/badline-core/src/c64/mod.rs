@@ -5,6 +5,7 @@
 pub mod cart;
 pub mod cia;
 pub mod datasette;
+pub mod debug;
 pub mod flash;
 pub mod input;
 pub mod kernal;

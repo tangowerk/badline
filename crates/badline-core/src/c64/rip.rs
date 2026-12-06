@@ -425,10 +425,10 @@ trait Tracer {
 }
 
 /// Accesses of one instruction: (address, write).
-type Insn = Vec<(u16, bool)>;
+pub(crate) type Insn = Vec<(u16, bool)>;
 
 /// Decode the data accesses of the instruction at PC (registers as they are now).
-fn decode(c64: &C64) -> Insn {
+pub(crate) fn decode(c64: &C64) -> Insn {
     let peek = |a: u16| c64.bus.peek(a);
     let pc = c64.cpu.pc;
     let opcode = peek(pc);
