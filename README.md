@@ -2,7 +2,7 @@
 
 A cycle-exact, modern C64 emulator written in Rust.
 
-> Status: **early development, first preview release (v0.0.1)**. The CPU, memory
+> Status: **early development, tester builds until 1.0**. The CPU, memory
 > map, both CIAs, the VIC-II, the 1541 drive and the SID's digital part are cycle-exact
 > and run real software (games, demos, fast loaders) in a desktop window on Linux,
 > Windows and macOS. Missing: the 8580 filter, the SID's analog non-linearities and
@@ -30,6 +30,9 @@ not signed:
 
 On first start badline asks for the Commodore ROMs – it can download them for you
 (see [ROMs](#roms)).
+
+**Testers**: until 1.0 every release is a tester build – [TESTING.md](TESTING.md)
+explains what to check and how to send feedback (one ZIP, made in the menu).
 
 ## Goals
 

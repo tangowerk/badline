@@ -70,7 +70,7 @@ jobs:
           bin=badline
           [[ "${{ runner.os }}" == "Windows" ]] && bin=badline.exe
           cp "target/${{ matrix.target }}/dist/$bin" "dist/$name/"
-          cp README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          cp README.md TESTING.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
           if [[ "${{ runner.os }}" == "Linux" ]]; then
             # For packagers and manual installs (badline also adds an app menu
             # entry by itself when run from an unpacked archive).
