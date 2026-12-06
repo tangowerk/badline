@@ -158,7 +158,7 @@ impl Ui {
     /// The browser as rows: the folder line, "..", folders, archives, files.
     /// Letters jump to the first entry that starts with them.
     fn browser_rows(&mut self, r: &mut Rows, menu: &mut Menu, more: bool) -> Option<Pick> {
-        let dir = self.browser.dir.display().to_string();
+        let dir = self.browser.title();
         r.note(&dir, SECTION);
         if let Some(e) = &self.browser.error {
             r.note(e, WARN);
@@ -176,7 +176,7 @@ impl Ui {
             }
             self.type_ahead.0.push_str(&menu.typed.to_lowercase());
             self.type_ahead.1 = Some(now);
-            let up = self.browser.dir.parent().is_some() as usize;
+            let up = self.browser.up().is_some() as usize;
             if let Some(i) = self
                 .browser
                 .entries
@@ -188,10 +188,10 @@ impl Ui {
         }
         let mut go = None;
         let mut out = None;
-        if let Some(parent) = self.browser.dir.parent()
+        if let Some(parent) = self.browser.up()
             && r.item("..", "", "RETURN: the folder above.", false) == Act::Accept
         {
-            go = Some(parent.to_path_buf());
+            go = Some(parent);
         }
         let inside = self.browser.in_archive();
         let mut member = None;
@@ -266,6 +266,7 @@ impl Ui {
         let virt = !tape && st.drives[(dev - 8) as usize].mode == DriveMode::Virtual;
         self.browser.dirs_pickable = virt;
         if virt
+            && !self.browser.at_drives()
             && r.action(
                 "Use this folder",
                 "The virtual drive reads and writes the files of this folder.",

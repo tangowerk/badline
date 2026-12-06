@@ -37,6 +37,7 @@ pub mod syscheck;
 pub mod system;
 pub mod ui;
 pub mod video;
+pub mod wintimer;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -104,6 +105,8 @@ pub struct Options {
 /// Open the window and run until it is closed.
 pub fn run(opts: Options) -> Result<(), String> {
     feedback::install_panic_hook();
+    // Fine waits for the pacing (Windows rounds them to 15.6 ms otherwise).
+    let _timer = wintimer::fine();
     let cfg_path = Config::path();
     let (file_cfg, cfg_err) = Config::load(&cfg_path);
     if let Some(e) = &cfg_err {

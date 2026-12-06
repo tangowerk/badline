@@ -1145,6 +1145,19 @@ enum Entry {
     File,
 }
 
+/// Drive roots to offer above a drive's root folder (Windows: the existing drive
+/// letters as `C:\`; elsewhere none – `/` is the top).
+pub fn drives() -> Vec<String> {
+    if cfg!(windows) {
+        (b'A'..=b'Z')
+            .map(|l| format!("{}:\\", l as char))
+            .filter(|d| Path::new(d).exists())
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 /// Where archive members are extracted to before they are opened.
 pub fn archive_cache() -> PathBuf {
     crate::archive::cache_dir()
@@ -1170,11 +1183,42 @@ impl FileBrowser {
         self.dir.is_file() && crate::archive::is_archive(&self.dir)
     }
 
+    /// The drive list (Windows): shown as an empty path above the drive roots.
+    pub fn at_drives(&self) -> bool {
+        self.dir.as_os_str().is_empty()
+    }
+
+    /// The folder above: the parent, or on Windows the drive list above a drive's
+    /// root (`C:\` has no parent – testers could not leave C:).
+    pub fn up(&self) -> Option<PathBuf> {
+        if self.at_drives() {
+            return None;
+        }
+        match self.dir.parent() {
+            Some(p) => Some(p.to_path_buf()),
+            None if !drives().is_empty() => Some(PathBuf::new()),
+            None => None,
+        }
+    }
+
+    /// What the path line shows.
+    pub fn title(&self) -> String {
+        if self.at_drives() {
+            "Drives".into()
+        } else {
+            self.dir.display().to_string()
+        }
+    }
+
     pub fn refresh(&mut self) {
         self.entries.clear();
         self.selected = None;
         self.extracted = None;
         self.error = None;
+        if self.at_drives() {
+            self.entries = drives().into_iter().map(|d| (d, Entry::Dir)).collect();
+            return;
+        }
         if self.in_archive() {
             let exts: Vec<&str> = self.exts.iter().map(String::as_str).collect();
             match crate::archive::media(&self.dir, &exts) {
@@ -1227,6 +1271,7 @@ impl FileBrowser {
             return self.extracted.clone();
         }
         match self.selected {
+            _ if self.at_drives() => None,
             Some(i) => self
                 .entries
                 .get(i)
@@ -1264,9 +1309,9 @@ impl FileBrowser {
                 .small_button(px("Up", 13.0))
                 .on_hover_text("parent folder")
                 .clicked()
-                && let Some(p) = self.dir.parent()
+                && let Some(p) = self.up()
             {
-                go = Some(p.to_path_buf());
+                go = Some(p);
             }
             if ui
                 .small_button(px("Home", 13.0))
@@ -1277,10 +1322,7 @@ impl FileBrowser {
             {
                 go = Some(PathBuf::from(h));
             }
-            ui.add(
-                egui::Label::new(RichText::new(self.dir.display().to_string()).monospace())
-                    .truncate(),
-            );
+            ui.add(egui::Label::new(RichText::new(self.title()).monospace()).truncate());
         });
         ui.horizontal(|ui| {
             ui.label(RichText::new("Filter").color(MUTED));
