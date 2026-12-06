@@ -455,6 +455,18 @@ impl Ui {
         ) {
             self.actions.push(Action::Degauss);
         }
+        let key = self.chord(cfg, Hot::Hitboxes);
+        if let Some(on) = r.toggle(
+            "Sprite hitboxes",
+            &format!(
+                "A frame around every visible sprite with its number (a multiplexed \
+                 sprite gets one per place) – for developers and the curious. Hotkey {key}"
+            ),
+            cfg.video.hitboxes,
+        ) {
+            cfg.video.hitboxes = on;
+            self.config();
+        }
 
         r.section("SMOOTH MOTION");
         if let Some(on) = r.toggle(

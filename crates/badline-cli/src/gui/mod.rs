@@ -16,6 +16,7 @@ pub mod display;
 pub mod emu;
 pub mod feedback;
 pub mod geometry;
+pub mod hitbox;
 pub mod hotkeys;
 pub mod interlace;
 pub mod keymap;
@@ -610,6 +611,7 @@ impl App {
             r.interlace = self.cfg.video.interlace_blend;
         }
         self.send(Cmd::Interlace(self.cfg.video.interlace_blend));
+        self.send(Cmd::Hitboxes(self.cfg.video.hitboxes));
         let prefs = crate::timing::Prefs {
             mode_switch: self.cfg.display.match_refresh
                 && (cfg!(any(windows, target_os = "macos"))
@@ -1171,6 +1173,15 @@ impl App {
             Hot::Reset => self.send(Cmd::Reset),
             Hot::PowerCycle => self.power_cycle(),
             Hot::Degauss => self.degauss(),
+            Hot::Hitboxes => {
+                self.cfg.video.hitboxes = !self.cfg.video.hitboxes;
+                self.save_config();
+                self.apply_config();
+                self.shared.notice(format!(
+                    "sprite hitboxes {}",
+                    if self.cfg.video.hitboxes { "on" } else { "off" }
+                ));
+            }
             Hot::Pause => self.toggle_pause(),
             Hot::Screenshot => self.screenshot(),
             Hot::Rip => self.send(Cmd::Rip(self.cfg.video.screenshot_dir())),
@@ -2420,7 +2431,31 @@ CPU threads: {}",
         let pad_live: Vec<_> = (0..self.pad_names.len())
             .map(|n| self.pads.held(n))
             .collect();
+        let hitboxes: Vec<(u8, egui::Rect)> = if self.cfg.video.hitboxes {
+            let frame = self.shared.frames.lock().unwrap().back().cloned();
+            let (px, py, pw, ph) = r.picture_rect();
+            let [cx, cy, cw, ch] = r.crop_f32();
+            let ppp = self.egui_ctx.pixels_per_point();
+            let (sx, sy) = (pw / cw, ph / ch);
+            frame.map_or_else(Vec::new, |f| {
+                f.boxes
+                    .iter()
+                    .map(|b| {
+                        let x = px + (b.x as f32 - cx) * sx;
+                        let y = py + (b.y as f32 - cy) * sy;
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(x, y) / ppp,
+                            egui::vec2(b.w as f32 * sx, b.h as f32 * sy) / ppp,
+                        );
+                        (b.n, rect)
+                    })
+                    .collect()
+            })
+        } else {
+            Vec::new()
+        };
         let view = View {
+            hitboxes: &hitboxes,
             checks: &checks,
             status: &status,
             speed,

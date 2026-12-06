@@ -122,6 +122,8 @@ pub struct VideoConfig {
     pub interlace_blend: bool,
     /// CRT looks (#29): power-on animation with degauss at start and power cycle.
     pub crt_power_on: bool,
+    /// Sprite hitboxes (#94) over the picture.
+    pub hitboxes: bool,
 }
 
 impl Default for VideoConfig {
@@ -140,6 +142,7 @@ impl Default for VideoConfig {
             replay_secs: crate::replay::DEFAULT_SECONDS,
             interlace_blend: true,
             crt_power_on: true,
+            hitboxes: false,
         }
     }
 }

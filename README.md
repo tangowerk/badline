@@ -119,6 +119,7 @@ back. Picture settings fade the menu out for a moment so you see the change.
 | Alt+R | rip graphics and music of the running program (see below) |
 | Alt+V | video recording start / stop (MP4) |
 | Alt+Shift+V | save the last 30 s as MP4 (instant replay) |
+| Alt+H | sprite hitboxes on / off |
 | Alt+← (hold) | rewind: step back through the last 30 seconds, release to play on from there |
 
 Saved states keep the whole machine with its disks, cartridge and tape; loading one

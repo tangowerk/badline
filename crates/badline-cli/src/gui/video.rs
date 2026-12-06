@@ -352,7 +352,7 @@ impl Renderer {
     }
 
     /// Picture area `[x, y, w, h]` as drawn (fractional while the smart crop eases).
-    fn crop_f32(&self) -> [f32; 4] {
+    pub fn crop_f32(&self) -> [f32; 4] {
         if self.crop_name == "smart"
             && let Some(r) = self.smart.shown(self.model)
         {

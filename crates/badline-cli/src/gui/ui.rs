@@ -245,6 +245,8 @@ pub struct View<'a> {
     pub telemetry: &'a [String],
     /// The C64 picture in the window (points); the status line sits inside it.
     pub picture: egui::Rect,
+    /// Sprite hitboxes (#94) in points: sprite number and rectangle.
+    pub hitboxes: &'a [(u8, egui::Rect)],
 }
 
 pub struct Ui {
@@ -527,6 +529,9 @@ impl Ui {
         }
         if !v.telemetry.is_empty() && !v.setup && !self.open {
             telemetry_box(ctx, v.telemetry);
+        }
+        if !v.hitboxes.is_empty() && !self.open {
+            hitboxes(ctx, v);
         }
         self.start_hints(ctx, cfg, v);
         std::mem::take(&mut self.actions)
@@ -841,6 +846,28 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 
 /// Slim translucent line at the bottom: drive LEDs + tracks, ports, keyboard mode,
 /// speed, FPS, last message.
+/// Sprite hitboxes (#94): a frame in the sprite's colour of the layer map, its
+/// number at the top left.
+fn hitboxes(ctx: &egui::Context, v: &View) {
+    let p = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Background,
+        egui::Id::unique("hitboxes"),
+    ));
+    let p = p.with_clip_rect(v.picture);
+    for &(n, r) in v.hitboxes {
+        let [cr, cg, cb] = crate::screenshot::LAYER_PALETTE[8 + (n as usize & 7)];
+        let c = Color32::from_rgb(cr, cg, cb);
+        p.rect_stroke(r, 0.0, egui::Stroke::new(1.5, c), egui::StrokeKind::Outside);
+        p.text(
+            r.left_top() + egui::vec2(1.0, -1.0),
+            Align2::LEFT_BOTTOM,
+            n.to_string(),
+            egui::FontId::monospace(11.0),
+            c,
+        );
+    }
+}
+
 /// On-screen display at the top left of the picture: warp/pause badges and the
 /// current message (fades out). Not interactable, also in fullscreen.
 fn osd(ctx: &egui::Context, v: &View) {
