@@ -58,6 +58,10 @@ struct GuiArgs {
     /// telemetry); default address 127.0.0.1:6464.
     #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:6464")]
     mcp: Option<String>,
+    /// Remote monitor for IDEs (VICE binary monitor protocol) on the running
+    /// machine; default address 127.0.0.1:6502.
+    #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = badline_cli::binmon::DEFAULT_LISTEN)]
+    binmon: Option<String>,
 }
 
 // Parsed once at start-up: variant size does not matter.
@@ -393,6 +397,19 @@ enum Cmd {
     },
     /// Print the licenses of the third-party components built into badline.
     Licenses,
+    /// Remote monitor for IDEs: VICE's binary monitor protocol on a headless C64
+    /// (VS64, C64 Studio, IceBroLite, … – point them at the address).
+    Monitor {
+        /// File to autostart (PRG, disk, tape, cartridge, archive …).
+        file: Option<PathBuf>,
+        #[arg(long, default_value = badline_cli::binmon::DEFAULT_LISTEN)]
+        listen: String,
+        /// Run as fast as possible instead of real time.
+        #[arg(long)]
+        warp: bool,
+        #[arg(long)]
+        roms: Option<PathBuf>,
+    },
     /// Serve the MCP endpoint (streamable HTTP).
     Mcp {
         #[arg(long, default_value = "127.0.0.1:6464")]
@@ -421,6 +438,7 @@ fn gui(file: Option<PathBuf>, args: GuiArgs) -> Result<(), String> {
         no_anti_stutter: args.no_anti_stutter,
         integer_scale: args.integer_scale,
         mcp: args.mcp,
+        binmon: args.binmon,
     })
 }
 
@@ -729,6 +747,17 @@ fn main() -> ExitCode {
             jobs,
             roms,
         }),
+        Cmd::Monitor {
+            file,
+            listen,
+            warp,
+            roms,
+        } => badline_cli::binmon::serve_headless(
+            &listen,
+            roms::resolve_dir(roms.as_deref()),
+            file,
+            warp,
+        ),
         Cmd::Mcp { listen, roms } => {
             badline_cli::mcp::serve(&listen, roms::resolve_dir(roms.as_deref()))
         }

@@ -191,6 +191,29 @@ impl State {
         self.m = Mach::C64(c64);
     }
 
+    /// Headless state around a C64 (remote monitor host): tools run on it with
+    /// [`tool`](Self::tool), the host runs it through [`c64_mut`](Self::c64_mut).
+    pub fn with_c64(c64: Box<C64>, roms_dir: PathBuf) -> State {
+        State::new(Mach::C64(c64), roms_dir)
+    }
+
+    /// Run one tool directly (no JSON-RPC around it).
+    pub fn tool(&mut self, name: &str, args: &Value) -> Result<String, String> {
+        self.call_tool(name, args)
+    }
+
+    pub fn c64_mut(&mut self) -> Option<&mut C64> {
+        match &mut self.m {
+            Mach::C64(c) => Some(c),
+            Mach::Bare(_) => None,
+        }
+    }
+
+    /// Replace the machine.
+    pub fn set_c64(&mut self, c64: Box<C64>) {
+        self.m = Mach::C64(c64);
+    }
+
     /// The machine after the call (a new one if a tool replaced it).
     pub fn give_back(&mut self) -> Option<Box<C64>> {
         match std::mem::replace(&mut self.m, Mach::Bare(new_bare())) {

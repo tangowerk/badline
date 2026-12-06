@@ -96,6 +96,8 @@ pub struct Options {
     pub integer_scale: bool,
     /// Serve MCP on the running machine at this address.
     pub mcp: Option<String>,
+    /// Serve the VICE binary monitor protocol at this address (#82).
+    pub binmon: Option<String>,
 }
 
 /// Open the window and run until it is closed.
@@ -552,6 +554,13 @@ impl App {
                     });
                     if let Err(e) = r {
                         self.shared.notice(format!("MCP: {e}"));
+                    }
+                }
+                if let Some(listen) = self.opts.binmon.take() {
+                    let tx = tx.clone();
+                    match crate::binmon::listen(&listen, move |e| tx.send(Cmd::Binmon(e)).is_ok()) {
+                        Ok(()) => self.shared.notice(format!("Remote monitor on {listen}")),
+                        Err(e) => self.shared.notice(e),
                     }
                 }
                 self.tx = Some(tx);
@@ -2862,13 +2871,18 @@ enum UpdateMsg {
 
 /// Termination signals end the event loop instead of the process (unix). The loop
 /// wakes at least 20 times a second (paused) or every frame, which polls the flag.
-mod quit_signal {
+pub(crate) mod quit_signal {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     static RECEIVED: AtomicBool = AtomicBool::new(false);
 
     pub fn received() -> bool {
         RECEIVED.load(Ordering::Relaxed)
+    }
+
+    /// Quit as if a termination signal came (remote monitor `quit`).
+    pub fn request() {
+        RECEIVED.store(true, Ordering::Relaxed);
     }
 
     #[cfg(unix)]

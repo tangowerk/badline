@@ -303,6 +303,8 @@ badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
 badline bench [--c64|--heavy]                               # speed vs PAL realtime
 badline mcp                                                  # MCP server on 127.0.0.1:6464/mcp
 badline --mcp [ADDR]                                         # window + MCP on its machine
+badline monitor [file] [--listen ADDR] [--warp]              # remote monitor for IDEs (VICE protocol), headless
+badline --binmon [ADDR] [file]                               # window + remote monitor (default 127.0.0.1:6502)
 ```
 
 ### MCP
@@ -314,7 +316,9 @@ images, CRT, T64, TAP, SID tunes), `screen_text`, `screenshot`, `vic_state`,
 `sid_state`, `audio`, `rip` (asset ripper), `disk`, `cart`, `tape`, `state`
 (savestates to files or named in-memory slots), `type_text`, `keys`, `joystick`, `port_device`, `lightpen`,
 `write_memory`, `read_memory` (also drive RAM), `get_registers`, `set_registers`,
-`step`, `run`, `breakpoints`, `disassemble`.
+`step`, `run`, `breakpoints`, `disassemble`, `debug` (watchpoints on reads/writes,
+raster-line breakpoints, conditions like `A == $20 && [$D012] > 100`, step
+into/over/out, execution history).
 
 `badline --mcp` opens the window and serves the same tools on the running machine
 (plus `display`: the display telemetry); a tool call pauses the emulation while it
@@ -323,6 +327,17 @@ runs.
 ```sh
 claude mcp add --transport http badline http://127.0.0.1:6464/mcp
 ```
+
+### Remote monitor for IDEs
+
+`badline --binmon` (window) and `badline monitor` (headless) speak VICE's binary
+monitor protocol, so debuggers and IDEs made for VICE attach to badline unchanged
+(VS64, C64 Studio, IceBroLite, the cc65 VS Code debugger, …): point them at
+`127.0.0.1:6502` instead of starting x64sc. Checkpoints on execution, loads and
+stores (with conditions), stepping, step over/out, CPU history, memory and
+registers of the C64 and the drives' RAM, screen and palette, keyboard feed,
+joystick, autostart, savestates (badline's own format) and reset work as in VICE.
+A checkpoint at a program's first instruction stops it right after an autostart.
 
 ## ROMs
 

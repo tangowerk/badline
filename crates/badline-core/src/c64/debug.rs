@@ -199,6 +199,12 @@ pub struct Debugger {
     history: VecDeque<TraceEntry>,
     /// History length (0 = off).
     pub history_len: usize,
+    /// Stop at traps (jump/branch to itself); a remote monitor keeps running.
+    pub stop_on_trap: bool,
+    until: Until,
+    /// Cycle count at the last stop: an exec breakpoint at the PC the machine
+    /// stopped at does not stop again when the run continues from there.
+    stopped_at: Option<u64>,
 }
 
 impl Default for Debugger {
@@ -208,22 +214,29 @@ impl Default for Debugger {
             next_id: 1,
             history: VecDeque::new(),
             history_len: 10_000,
+            stop_on_trap: true,
+            until: Until::Free,
+            stopped_at: None,
         }
     }
 }
 
-/// Where a step-over / step-out run ends.
+/// What ends a step (kept across [`Debugger::run`] calls, so a frontend can run a
+/// step in slices).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Until {
     /// Run free (only breakpoints stop).
     Free,
-    /// Back at `pc` with the stack at `s` or above (step over a JSR).
-    Return { pc: u16, s: u8 },
+    /// Count down `n` instructions; with `over` a JSR counts as one (the call runs
+    /// until it is back at `ret` = (JSR + 3, stack at the JSR)).
+    Count {
+        n: u64,
+        over: bool,
+        ret: Option<(u16, u8)>,
+    },
     /// The stack rose above `s` through an RTS/RTI (step out).
     Out { s: u8 },
-    /// Count down instructions (step into).
-    Count(u64),
 }
-
 impl Debugger {
     pub fn new() -> Debugger {
         Debugger::default()
@@ -290,51 +303,66 @@ impl Debugger {
         self.history.clear();
     }
 
-    /// Run until a breakpoint, trap, JAM or `max_cycles`.
+    /// Run until a breakpoint, trap, JAM or `max_cycles`. A step begun with
+    /// `begin_*` continues and ends with [`Stop::Step`].
     pub fn run(&mut self, c64: &mut C64, max_cycles: u64) -> Stop {
-        self.go(c64, max_cycles, Until::Free)
+        let stop = self.go(c64, max_cycles);
+        if stop != Stop::Limit {
+            self.until = Until::Free;
+            self.stopped_at = Some(c64.cpu.cycles);
+        }
+        stop
+    }
+
+    /// A step is under way (begun, not finished yet).
+    pub fn stepping(&self) -> bool {
+        self.until != Until::Free
+    }
+
+    /// Cancel a step begun with `begin_*`.
+    pub fn cancel_step(&mut self) {
+        self.until = Until::Free;
+    }
+
+    /// Begin executing `n` instructions; with `over` a JSR counts as one.
+    pub fn begin_advance(&mut self, n: u64, over: bool) {
+        self.until = Until::Count {
+            n: n.max(1),
+            over,
+            ret: None,
+        };
+    }
+
+    /// Begin running until the current subroutine or interrupt handler returns.
+    pub fn begin_step_out(&mut self, c64: &C64) {
+        self.until = Until::Out { s: c64.cpu.s };
     }
 
     /// Execute `n` instructions (breakpoints still stop earlier).
     pub fn step_into(&mut self, c64: &mut C64, n: u64) -> Stop {
-        self.go(c64, u64::MAX, Until::Count(n.max(1)))
+        self.begin_advance(n, false);
+        self.run(c64, u64::MAX)
     }
 
     /// One instruction; a JSR runs until it returns.
     pub fn step_over(&mut self, c64: &mut C64, max_cycles: u64) -> Stop {
-        let pc = c64.cpu.pc;
-        if c64.bus.peek(pc) == 0x20 {
-            let s = c64.cpu.s;
-            self.go(
-                c64,
-                max_cycles,
-                Until::Return {
-                    pc: pc.wrapping_add(3),
-                    s,
-                },
-            )
-        } else {
-            self.step_into(c64, 1)
-        }
+        self.begin_advance(1, true);
+        self.run(c64, max_cycles)
     }
 
     /// Run until the current subroutine (or interrupt handler) returns.
     pub fn step_out(&mut self, c64: &mut C64, max_cycles: u64) -> Stop {
-        let s = c64.cpu.s;
-        self.go(c64, max_cycles, Until::Out { s })
+        self.begin_step_out(c64);
+        self.run(c64, max_cycles)
     }
 
-    fn go(&mut self, c64: &mut C64, max_cycles: u64, until: Until) -> Stop {
+    fn go(&mut self, c64: &mut C64, max_cycles: u64) -> Stop {
         // Complete an instruction a plain run left half done.
         while !c64.cpu.at_instruction_boundary() && !c64.cpu.is_jammed() {
             c64.tick();
         }
         let start = c64.cpu.cycles;
-        let mut first = true;
-        let mut count = match until {
-            Until::Count(n) => n,
-            _ => 0,
-        };
+        let mut first = self.stopped_at.take() == Some(start);
         let watches = self
             .breaks
             .iter()
@@ -391,6 +419,10 @@ impl Debugger {
                     && op != 0x00
                     && (now == vec(0xFFFE) || now == vec(0xFFFA))
             };
+            if interrupted && self.history_len > 0 {
+                // The instruction did not run: the interrupt sequence took its place.
+                self.history.pop_back();
+            }
             if !interrupted && let Some(stop) = self.check_mem(c64, pc, &accesses) {
                 return stop;
             }
@@ -398,36 +430,47 @@ impl Debugger {
                 return Stop::Raster { id, line };
             }
             if !interrupted {
-                match until {
-                    Until::Count(_) => {
-                        count -= 1;
-                        if count == 0 {
+                let s = c64.cpu.s;
+                match &mut self.until {
+                    Until::Count { n, over, ret } => {
+                        match *ret {
+                            Some((rpc, rs)) => {
+                                if now == rpc && above(s, rs) >= 0 {
+                                    *ret = None;
+                                    *n -= 1;
+                                }
+                            }
+                            None if *over && op == 0x20 => {
+                                *ret = Some((pc.wrapping_add(3), s0));
+                            }
+                            None => *n -= 1,
+                        }
+                        if *n == 0 {
                             return Stop::Step;
                         }
                     }
-                    Until::Return { pc: rpc, s } if now == rpc && above(c64.cpu.s, s) >= 0 => {
-                        return Stop::Step;
-                    }
-                    Until::Out { s } if above(c64.cpu.s, s) > 0 && matches!(op, 0x60 | 0x40) => {
+                    Until::Out { s: base } if above(s, *base) > 0 && matches!(op, 0x60 | 0x40) => {
                         return Stop::Step;
                     }
                     _ => {}
                 }
             }
             // Trap: a jump/branch to itself that stays unmodified.
-            let cycles = c64.cpu.cycles;
-            match trap {
-                Some((tpc, code, since)) => {
-                    if c64.code_at(tpc) != code {
-                        trap = None;
-                    } else if cycles - since >= TRAP_CONFIRM_CYCLES && now == tpc {
-                        return Stop::Trap(tpc);
+            if self.stop_on_trap {
+                let cycles = c64.cpu.cycles;
+                match trap {
+                    Some((tpc, code, since)) => {
+                        if c64.code_at(tpc) != code {
+                            trap = None;
+                        } else if cycles - since >= TRAP_CONFIRM_CYCLES && now == tpc {
+                            return Stop::Trap(tpc);
+                        }
                     }
+                    None if now == pc && c64.self_jump(pc) => {
+                        trap = Some((pc, c64.code_at(pc), cycles))
+                    }
+                    None => {}
                 }
-                None if now == pc && c64.self_jump(pc) => {
-                    trap = Some((pc, c64.code_at(pc), cycles))
-                }
-                None => {}
             }
         }
     }
@@ -573,8 +616,18 @@ enum BinOp {
 
 impl Cond {
     pub fn parse(text: &str) -> Result<Cond, String> {
+        Self::parse_radix(text, false)
+    }
+
+    /// Like [`parse`](Self::parse), but plain numbers are hex (VICE monitor
+    /// conditions: `A == ff`); `#` marks decimal there.
+    pub fn parse_vice(text: &str) -> Result<Cond, String> {
+        Self::parse_radix(text, true)
+    }
+
+    fn parse_radix(text: &str, hex: bool) -> Result<Cond, String> {
         let toks = tokenize(text)?;
-        let mut p = Parser { toks, at: 0 };
+        let mut p = Parser { toks, at: 0, hex };
         let expr = p.or()?;
         if p.at != p.toks.len() {
             return Err(format!("unexpected '{}' in condition", p.toks[p.at]));
@@ -633,7 +686,7 @@ fn tokenize(s: &str) -> Result<Vec<String>, String> {
     let mut i = 0;
     while i < c.len() {
         let ch = c[i];
-        if ch.is_whitespace() {
+        if ch.is_whitespace() || ch == '.' {
             i += 1;
             continue;
         }
@@ -648,7 +701,7 @@ fn tokenize(s: &str) -> Result<Vec<String>, String> {
                 ch.to_string()
             });
             i += 1;
-        } else if ch.is_ascii_alphanumeric() || ch == '$' || ch == '%' || ch == '_' {
+        } else if ch.is_ascii_alphanumeric() || ch == '$' || ch == '%' || ch == '_' || ch == '#' {
             let start = i;
             i += 1;
             while i < c.len() && (c[i].is_ascii_alphanumeric() || c[i] == '_') {
@@ -665,6 +718,8 @@ fn tokenize(s: &str) -> Result<Vec<String>, String> {
 struct Parser {
     toks: Vec<String>,
     at: usize,
+    /// Plain numbers are hex.
+    hex: bool,
 }
 
 impl Parser {
@@ -771,8 +826,16 @@ impl Parser {
         if let Some(r) = reg {
             return Ok(Expr::Reg(r));
         }
-        parse_number(&t)
-            .map(Expr::Num)
+        let num = if self.hex {
+            match t.strip_prefix('#') {
+                Some(d) => d.parse().ok(),
+                None if t.starts_with(['$', '%']) || t.starts_with("0x") => parse_number(&t),
+                None => i64::from_str_radix(&t, 16).ok(),
+            }
+        } else {
+            parse_number(&t)
+        };
+        num.map(Expr::Num)
             .ok_or_else(|| format!("unknown value '{t}' in condition"))
     }
 }
@@ -898,6 +961,34 @@ mod tests {
     }
 
     #[test]
+    fn slices_and_advance_over() {
+        // Running in small slices must not skip an exec breakpoint at a slice edge.
+        let mut m = machine();
+        let mut d = Debugger::new();
+        d.add(Kind::Exec, 0x1008, 0x1008, None).unwrap();
+        let mut stops = 0;
+        for _ in 0..2000 {
+            if d.run(&mut m, 3) != Stop::Limit {
+                stops += 1;
+            }
+        }
+        let x = m.cpu.x;
+        assert!(
+            stops >= 1 && stops as u8 >= x.wrapping_sub(1),
+            "{stops} stops, X={x}"
+        );
+        // Advance 3 with step over from the STX: STX, JSR (whole call), INX.
+        d.clear();
+        let mut m = machine();
+        d.step_into(&mut m, 1);
+        assert_eq!(m.cpu.pc, 0x1002);
+        d.begin_advance(3, true);
+        while d.run(&mut m, 2) == Stop::Limit {}
+        assert_eq!(m.cpu.pc, 0x1009);
+        assert!(!d.stepping());
+    }
+
+    #[test]
     fn conditions() {
         let m = machine();
         let t = |s: &str| Cond::parse(s).unwrap().eval(&m);
@@ -910,5 +1001,8 @@ mod tests {
         assert!(Cond::parse("A ==").is_err());
         assert!(Cond::parse("Q == 1").is_err());
         assert!(Cond::parse("([1)").is_err());
+        let v = |s: &str| Cond::parse_vice(s).unwrap().eval(&m);
+        assert!(v("pc == 1000 && .A < 100 && ff == #255"));
+        assert!(v("[1000] == a2 && #16 == 10"));
     }
 }

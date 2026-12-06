@@ -34,6 +34,8 @@ use crate::util;
 /// Audio latency target (KC: ~20 ms).
 pub const AUDIO_LATENCY: Duration = Duration::from_millis(20);
 /// Cycles per paced chunk (~1 ms): input latency and pacing granularity.
+/// Cycles per debugger slice while a remote monitor client is connected.
+const BINMON_SLICE: u64 = 2_000;
 const CHUNK: u64 = 985;
 /// Falling this far behind the schedule re-bases it instead of racing (s).
 const MAX_LAG: f64 = 0.1;
@@ -402,6 +404,8 @@ pub enum Cmd {
     /// An MCP request (POST body) on the running machine (`badline --mcp`); the
     /// response goes back through `reply`.
     Mcp(String, Sender<crate::mcp::HttpResponse>),
+    /// Remote monitor (#82): a client connected, sent a request or left.
+    Binmon(crate::binmon::Event),
     /// Keep the pitch when the speed follows the display (WSOLA time stretch
     /// instead of rate adjustment).
     KeepPitch(bool),
@@ -523,6 +527,9 @@ pub struct Emu {
     /// Embedded MCP server state and a spare machine to swap in while the real
     /// one is lent to it.
     mcp: Option<(crate::mcp::State, Box<C64>)>,
+    /// Remote monitor client (#82): protocol state and its outgoing channel. While
+    /// connected the machine runs under its debugger.
+    binmon: Option<(crate::binmon::Session, Sender<Vec<u8>>)>,
     stretched: Vec<f32>,
     shared: Arc<Shared>,
     /// Frame being emulated (pacing schedule number) and the cycle it started at.
@@ -620,6 +627,7 @@ impl Emu {
             speed: 1.0,
             wsola: Wsola::new(),
             mcp: None,
+            binmon: None,
             stretched: Vec::new(),
             audio,
             rate,
@@ -878,8 +886,11 @@ impl Emu {
         let mut stat_cycles = self.c64.cpu.cycles;
         let mut work = Duration::ZERO;
         loop {
-            // Paused: sleep until a command arrives (no busy loop, no catch-up after).
-            while self.shared.paused.load(Ordering::Relaxed) {
+            // Paused (or held by the remote monitor): sleep until a command arrives
+            // (no busy loop, no catch-up after).
+            while self.shared.paused.load(Ordering::Relaxed)
+                || self.binmon.as_ref().is_some_and(|b| b.0.stopped())
+            {
                 match rx.recv() {
                     Ok(Cmd::Quit) | Err(_) => return,
                     Ok(cmd) => self.handle(cmd),
@@ -973,9 +984,22 @@ impl Emu {
     fn run_chunk(&mut self, max: u64) {
         let frame = self.c64.bus.vic.frame;
         let mut n = 0;
-        while n < max && self.c64.bus.vic.frame == frame {
-            self.c64.tick();
-            n += 1;
+        if let Some((s, out)) = &mut self.binmon {
+            // Under the remote monitor's debugger, in slices (breakpoints stop it).
+            while n < max && self.c64.bus.vic.frame == frame && !s.stopped() {
+                let before = self.c64.cpu.cycles;
+                s.run(&mut self.c64, BINMON_SLICE.min(max - n));
+                n += self.c64.cpu.cycles - before;
+            }
+            let o = s.take_output();
+            if !o.is_empty() {
+                let _ = out.send(o);
+            }
+        } else {
+            while n < max && self.c64.bus.vic.frame == frame {
+                self.c64.tick();
+                n += 1;
+            }
         }
         self.c64.sync_drives();
         // (Not while the display setup's test machine runs: the call stays up.)
@@ -1432,6 +1456,68 @@ impl Emu {
         *self.shared.status.lock().unwrap() = s;
     }
 
+    /// Remote monitor (#82) traffic.
+    fn binmon_event(&mut self, ev: crate::binmon::Event) {
+        use crate::binmon::{Action, Event, Session};
+        match ev {
+            Event::Connected(out) => {
+                let ntsc = self.c64.bus.vic.timing().mains_hz == 60;
+                let palette =
+                    badline_core::c64::palette::for_machine("colodore", ntsc).expect("built in");
+                let mut s = Session::new(palette);
+                s.warp = self.user_warp;
+                self.binmon = Some((s, out));
+                self.shared
+                    .notice("Remote monitor: debugger connected".into());
+            }
+            Event::Disconnected => {
+                if self.binmon.take().is_some_and(|b| b.0.stopped()) {
+                    self.rebase();
+                }
+                self.shared.notice("Remote monitor: debugger left".into());
+            }
+            Event::Request(req) => {
+                let Some((s, out)) = &mut self.binmon else {
+                    return;
+                };
+                let was = s.stopped();
+                let action = s.command(&mut self.c64, &req);
+                let now = s.stopped();
+                let _ = out.send(s.take_output());
+                if !was && now {
+                    self.shared.notice(format!(
+                        "Remote monitor: stopped at ${:04X}",
+                        self.c64.cpu.pc
+                    ));
+                    self.publish();
+                }
+                match action {
+                    Action::None => {}
+                    Action::Autostart { path, .. } => self.handle(Cmd::Open(path)),
+                    Action::PowerCycle => self.handle(Cmd::HardReset),
+                    Action::Quit => super::quit_signal::request(),
+                    Action::Joy { port, value } => {
+                        self.joy[port] = value;
+                        self.c64.bus.input.joy1 = self.joy[0];
+                        self.c64.bus.input.joy2 = self.joy[1];
+                    }
+                    Action::Warp(on) => self.handle(Cmd::Warp(on)),
+                    Action::Replace(m) => {
+                        self.auto_ahead.cancel();
+                        self.c64 = m;
+                        self.c64.set_audio_rate(self.audio.rate);
+                        self.c64.retune_audio_rate(self.rate);
+                        self.rebase();
+                        self.publish();
+                    }
+                }
+                if was && !now {
+                    self.rebase();
+                }
+            }
+        }
+    }
+
     /// Answer an MCP request on the running machine: lend it to the MCP state,
     /// take it back (a tool may have replaced it), re-apply the GUI's audio setup
     /// and restart the pacing (the call took real time).
@@ -1758,6 +1844,10 @@ impl Emu {
                     self.net.reset();
                     self.modem_sfx.clear();
                 }
+                Ok(())
+            }
+            Cmd::Binmon(ev) => {
+                self.binmon_event(ev);
                 Ok(())
             }
             Cmd::Mcp(body, reply) => {
