@@ -8,7 +8,8 @@ struct Uniforms {
     crop: vec4<f32>,
     // Picture rectangle in output pixels: x, y, w, h.
     view: vec4<f32>,
-    // x = blend weight of tex_b, y/z = output pixels per texel (edge sharpness).
+    // x = blend weight of tex_b, y/z = output pixels per texel (edge sharpness),
+    // w = 1 when the interlace blender marks colours to mix (high nibble).
     params: vec4<f32>,
     // BFI: x = mode (0 off, 1 lit refresh, 2 rolling scan), y = phase, z = k,
     // w = lit refreshes per frame.
@@ -46,7 +47,18 @@ fn texel(t: texture_2d<u32>, p: vec2<i32>) -> vec4<f32> {
     let o = vec2<i32>(floor(u.crop.xy));
     let size = vec2<i32>(ceil(u.crop.xy + u.crop.zw)) - o;
     let c = clamp(p, vec2<i32>(0), size - vec2<i32>(1)) + o;
-    return u.palette[textureLoad(t, c, 0).r & 15u];
+    let v = textureLoad(t, c, 0).r;
+    let a = u.palette[v & 15u];
+    let m = (v >> 4u) & 15u;
+    if (u.params.w < 0.5 || m == (v & 15u)) {
+        return a;
+    }
+    // Interlace blender: the eye's average of the two flickering colours.
+    let b = u.palette[m];
+    if (u.bfi2.z > 0.5) {
+        return vec4<f32>(to_srgb(0.5 * (to_linear(a.rgb) + to_linear(b.rgb))), 1.0);
+    }
+    return 0.5 * (a + b);
 }
 
 // Bilinear between the four nearest texels with the weights squeezed to a one

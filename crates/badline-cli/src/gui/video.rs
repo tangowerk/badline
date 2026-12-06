@@ -82,6 +82,8 @@ pub struct Renderer {
     pub force_43: bool,
     /// CRT look (#22); `None` = sharp pixels.
     pub crt: Option<super::crt::Look>,
+    /// Interlace blender (#26): frames carry a colour to mix with in the high nibble.
+    pub interlace: bool,
     /// Smart crop state (crop name `smart`) and the frame it saw last.
     smart: super::smartcrop::SmartCrop,
     smart_seq: u64,
@@ -244,6 +246,7 @@ impl Renderer {
             integer: false,
             force_43: false,
             crt: None,
+            interlace: false,
             smart: super::smartcrop::SmartCrop::new(),
             smart_seq: u64::MAX,
             reserve_bottom: 0,
@@ -424,7 +427,12 @@ impl Renderer {
         let u = Uniforms {
             crop,
             view: [x, y, vw, vh],
-            params: [w, vw / crop[2], vh / crop[3], 0.0],
+            params: [
+                w,
+                vw / crop[2],
+                vh / crop[3],
+                if self.interlace { 1.0 } else { 0.0 },
+            ],
             bfi: [mode, light.phase as f32, light.k as f32, light.lit as f32],
             bfi2: [
                 light.gain(compensation),

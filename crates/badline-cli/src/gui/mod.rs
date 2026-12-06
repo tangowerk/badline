@@ -17,6 +17,7 @@ pub mod emu;
 pub mod feedback;
 pub mod geometry;
 pub mod hotkeys;
+pub mod interlace;
 pub mod keymap;
 pub mod mouse;
 pub mod padmap;
@@ -606,7 +607,9 @@ impl App {
             r.force_43 = self.cfg.video.force_43;
             r.crt = crt::look(&self.cfg.video.crt);
             r.set_palette(&self.cfg.video.palette);
+            r.interlace = self.cfg.video.interlace_blend;
         }
+        self.send(Cmd::Interlace(self.cfg.video.interlace_blend));
         let prefs = crate::timing::Prefs {
             mode_switch: self.cfg.display.match_refresh
                 && (cfg!(any(windows, target_os = "macos"))

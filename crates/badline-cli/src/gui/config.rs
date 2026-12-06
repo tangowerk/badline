@@ -117,6 +117,9 @@ pub struct VideoConfig {
     pub screenshot_dir: Option<PathBuf>,
     /// Instant replay (#56): keep the last `replay_secs` seconds (0 = off).
     pub replay_secs: u32,
+    /// Interlace blender (#26): show pixels that flicker between two colours as
+    /// their mix.
+    pub interlace_blend: bool,
 }
 
 impl Default for VideoConfig {
@@ -133,6 +136,7 @@ impl Default for VideoConfig {
             palette: "colodore".into(),
             screenshot_dir: None,
             replay_secs: crate::replay::DEFAULT_SECONDS,
+            interlace_blend: true,
         }
     }
 }

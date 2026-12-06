@@ -445,6 +445,16 @@ impl Ui {
             self.config();
         }
         if let Some(on) = r.toggle(
+            "Interlace blending",
+            "Pixels that flicker between two colours every frame (interlaced pictures \
+             like IFLI and NUFLI, flicker sprites) are shown as their mix – calm, as on \
+             a CRT. Everything else stays sharp.",
+            cfg.video.interlace_blend,
+        ) {
+            cfg.video.interlace_blend = on;
+            self.config();
+        }
+        if let Some(on) = r.toggle(
             "Switch display mode",
             "While badline's window is on a display, that display runs the mode that \
              shows every C64 frame evenly (50 Hz, 100 Hz …), also one it does not \

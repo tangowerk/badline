@@ -77,7 +77,10 @@ follows the emulation speed, so there is no crackling. When a different refresh
 rate or turning VRR on would help, the display setup (Alt+D) offers the change – for
 fullscreen only, until badline quits, or permanently (with a Reset button). badline
 only changes display settings you agreed to and puts session changes back when it
-quits, also after a crash (on the next start).
+quits, also after a crash (on the next start). The interlace blender (VIDEO tab, on
+by default) shows pixels that flicker between two colours every frame – interlaced
+pictures such as IFLI and NUFLI, flicker sprites – as their mix, as calm as on a
+CRT; everything else stays sharp.
 
 On a fixed 100 Hz+ display locked to the emulation, **black frame insertion**
 (Alt+B, VIDEO tab) shows each frame for one refresh and black for the rest –

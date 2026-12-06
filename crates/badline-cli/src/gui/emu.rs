@@ -417,6 +417,8 @@ pub enum Cmd {
     Rewind(bool),
     /// Instant replay buffer length in seconds (#56, 0 = off).
     ReplayBuffer(u32),
+    /// Interlace blender (#26) on / off.
+    Interlace(bool),
     /// Save the instant replay as a video (folder, picture area, palette), or as
     /// an animated GIF (true).
     SaveReplay(RecordReq, bool),
@@ -572,6 +574,8 @@ pub struct Emu {
     /// the frame being made.
     replay: crate::replay::Replay,
     replay_audio: Vec<f32>,
+    /// Interlace blender (#26), when on.
+    interlace: Option<super::interlace::Interlace>,
     /// Network side of the modem and its pending sound samples.
     net: crate::modem_net::NetModem,
     modem_sfx: std::collections::VecDeque<f32>,
@@ -650,6 +654,7 @@ impl Emu {
             rec: None,
             replay: crate::replay::Replay::new(replay_seconds, 50.0),
             replay_audio: Vec::new(),
+            interlace: None,
             net: crate::modem_net::NetModem::new(phonebook),
             modem_sfx: std::collections::VecDeque::new(),
             rewinding: false,
@@ -1259,7 +1264,7 @@ impl Emu {
     fn publish(&mut self) {
         self.seq += 1;
         self.published_at = self.shared.epoch.elapsed();
-        let frame = Arc::new(Frame {
+        let mut frame = Frame {
             seq: self.seq,
             n: self.frame_no - 1,
             at: self.shared.epoch.elapsed(),
@@ -1278,7 +1283,11 @@ impl Emu {
                     self.c64.bus.vic.timing(),
                 )
             },
-        });
+        };
+        if let Some(il) = &mut self.interlace {
+            il.apply(&mut frame.pixels);
+        }
+        let frame = Arc::new(frame);
         let mut q = self.shared.frames.lock().unwrap();
         q.push_back(frame);
         while q.len() > KEEP_FRAMES {
@@ -1459,6 +1468,7 @@ impl Emu {
                     | Cmd::RunAhead(_)
                     | Cmd::RewindBuffer(_)
                     | Cmd::ReplayBuffer(_)
+                    | Cmd::Interlace(_)
                     | Cmd::SaveReplay(..)
                     | Cmd::Setup(_)
                     | Cmd::Quit
@@ -1804,6 +1814,12 @@ impl Emu {
                 Ok(())
             }
             Cmd::SaveReplay(req, gif) => self.save_replay(&req, gif),
+            Cmd::Interlace(on) => {
+                if on != self.interlace.is_some() {
+                    self.interlace = on.then(Default::default);
+                }
+                Ok(())
+            }
             Cmd::Rewind(on) => {
                 if on && !self.rewinding {
                     if self.rewind.enabled() && self.parked.is_none() {
