@@ -21,6 +21,9 @@ about() {
 }
 about about.hbs crates.txt
 about overview.hbs overview.txt
+# Texts that differ only in blank lines (two versions of one crate) are grouped
+# with either text, in no fixed order: squeeze blank lines so both read the same.
+cat -s "$tmp/crates.txt" > "$tmp/crates.sq" && mv "$tmp/crates.sq" "$tmp/crates.txt"
 
 {
   cat <<'HEAD'
