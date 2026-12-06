@@ -1952,7 +1952,7 @@ impl Emu {
                         .map(|f| DirEntry {
                             blocks: f.data.len().div_ceil(254) as u16,
                             raw: f.name.clone(),
-                            name: petscii_name(&f.name),
+                            name: petscii_display(&f.name),
                             kind: file_kind(f.ftype).into(),
                         })
                         .collect(),
@@ -2299,8 +2299,8 @@ fn image_listing(img: &badline_core::vdrive::fs::Image) -> Listing {
     let h = img.header();
     let title = format!(
         "{} {}",
-        petscii_name(&h[..16]).trim_end(),
-        petscii_name(&h[18..23])
+        petscii_display(&h[..16]).trim_end(),
+        petscii_display(&h[18..23])
     );
     Listing {
         title,
@@ -2310,7 +2310,7 @@ fn image_listing(img: &badline_core::vdrive::fs::Image) -> Listing {
             .map(|e| DirEntry {
                 blocks: e.blocks,
                 raw: e.name.clone(),
-                name: petscii_name(&e.name),
+                name: petscii_display(&e.name),
                 kind: format!(
                     "{}{}{}",
                     if e.closed() { "" } else { "*" },
@@ -2339,6 +2339,98 @@ pub fn petscii_name(raw: &[u8]) -> String {
             0xC1..=0xDA => (b - 0x80) as char,
             0xA0 => ' ',
             _ => '?',
+        })
+        .collect()
+}
+
+/// PETSCII graphics $A0-$BF as the C64 shows them in its start-up (upper case /
+/// graphics) set; $E0-$FE repeat them.
+const PETSCII_A0: [char; 32] = [
+    ' ',
+    '▌',
+    '▄',
+    '▔',
+    '▁',
+    '▏',
+    '▒',
+    '▕',
+    '\u{1FB8F}',
+    '◤',
+    '\u{1FB87}',
+    '├',
+    '▗',
+    '└',
+    '┐',
+    '▂',
+    '┌',
+    '┴',
+    '┬',
+    '┤',
+    '▎',
+    '▍',
+    '\u{1FB88}',
+    '\u{1FB82}',
+    '\u{1FB83}',
+    '▃',
+    '\u{1FB7F}',
+    '▖',
+    '▝',
+    '┘',
+    '▘',
+    '▚',
+];
+/// PETSCII $C0-$DF (= $60-$7F) in the upper case / graphics set.
+const PETSCII_C0: [char; 32] = [
+    '─',
+    '♠',
+    '│',
+    '\u{1FB78}',
+    '\u{1FB77}',
+    '\u{1FB76}',
+    '\u{1FB7A}',
+    '\u{1FB71}',
+    '\u{1FB74}',
+    '╮',
+    '╰',
+    '╯',
+    '\u{1FB7C}',
+    '╲',
+    '╱',
+    '\u{1FB7D}',
+    '\u{1FB7E}',
+    '●',
+    '\u{1FB7B}',
+    '♥',
+    '\u{1FB70}',
+    '╭',
+    '╳',
+    '○',
+    '♣',
+    '\u{1FB75}',
+    '♦',
+    '┼',
+    '\u{1FB8C}',
+    '│',
+    'π',
+    '◥',
+];
+
+/// PETSCII → text as a directory listing shows it on the C64 (upper case /
+/// graphics set, with the graphics characters as Unicode – the menu font has
+/// them all). Control codes, which LIST shows reversed, become `·`.
+pub fn petscii_display(raw: &[u8]) -> String {
+    raw.iter()
+        .map(|&b| match b {
+            0x5C => '£',
+            0x5E => '↑',
+            0x5F => '←',
+            0x20..=0x5F => b as char,
+            0x60..=0x7F => PETSCII_C0[b as usize - 0x60],
+            0xA0..=0xBF => PETSCII_A0[b as usize - 0xA0],
+            0xC0..=0xDF => PETSCII_C0[b as usize - 0xC0],
+            0xE0..=0xFE => PETSCII_A0[b as usize - 0xE0],
+            0xFF => 'π',
+            _ => '·',
         })
         .collect()
 }
@@ -2450,6 +2542,10 @@ mod tests {
     fn petscii_names_and_load_typing() {
         assert_eq!(petscii_name(b"HELLO WORLD"), "HELLO WORLD");
         assert_eq!(petscii_name(&[0xC1, 0x42, 0xA0, 0x05]), "AB ?");
+        assert_eq!(
+            petscii_display(&[0x41, 0xC1, 0xA0, 0xB0, 0xC0, 0xAE, 0x5C, 0x12, 0xFF]),
+            "A♠ ┌─┐£·π"
+        );
         // The raw name sits between the quotes untouched.
         let t = name_typing("LOAD\"A?B\",8,1", &[0x41, 0xC1, 0x42]);
         assert_eq!(&t[..5], &ascii_to_petscii("LOAD\"")[..]);

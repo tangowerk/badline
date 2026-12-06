@@ -58,6 +58,7 @@ pub fn setup(ctx: &egui::Context) {
     // there come from Hack.
     let prop = fonts.families.entry(FontFamily::Proportional).or_default();
     prop.insert(0, "departure".into());
+    prop.insert(1, "petscii".into());
     prop.push("Hack".into());
     let fam = prop.clone();
     fonts.families.insert(pixel(), fam);
@@ -74,13 +75,27 @@ pub fn setup(ctx: &egui::Context) {
             "../../assets/fonts/DepartureMono-Regular.otf"
         ))),
     );
+    // PETSCII graphics Departure Mono lacks (own font on its pixel grid, built by
+    // `assets/fonts/petscii-supplement.py`) – directory art.
+    fonts.font_data.insert(
+        "petscii".into(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../../assets/fonts/BadlinePetscii.ttf"
+        ))),
+    );
     fonts.families.insert(
         menu::title_family(),
-        vec!["pressstart".into(), "departure".into(), "Hack".into()],
+        vec![
+            "pressstart".into(),
+            "departure".into(),
+            "petscii".into(),
+            "Hack".into(),
+        ],
     );
-    fonts
-        .families
-        .insert(menu::body_family(), vec!["departure".into(), "Hack".into()]);
+    fonts.families.insert(
+        menu::body_family(),
+        vec!["departure".into(), "petscii".into(), "Hack".into()],
+    );
     ctx.set_fonts(fonts);
 
     // C64 screen colours, square corners (M24) – the same look as the menu.
