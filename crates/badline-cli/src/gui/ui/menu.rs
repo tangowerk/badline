@@ -384,6 +384,22 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    /// One step smaller than the menu (cards over the running picture).
+    pub fn card(screen: Rect, ppp: f32) -> Metrics {
+        let m = Metrics::for_screen(screen, ppp);
+        let k = (m.body * ppp / 11.0).round();
+        if k <= 1.0 {
+            return m;
+        }
+        let body = 11.0 * (k - 1.0) / ppp;
+        Metrics {
+            body,
+            ch: body * 7.0 / 11.0,
+            title: 8.0 * (k - 1.0) / ppp,
+            row: body * 1.6,
+        }
+    }
+
     /// Whole pixel multiples of the fonts' design sizes (Departure Mono 11 px,
     /// Press Start 2P 8 px) so the pixel fonts stay crisp; the scale follows the
     /// window.

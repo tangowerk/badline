@@ -24,6 +24,9 @@ pub(super) const PANEL: Color32 = Color32::from_rgba_premultiplied(13, 13, 21, 2
 pub(super) const MUTED: Color32 = Color32::from_rgb(0x88, 0x88, 0x99);
 const LED_RED: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x30);
 const WARN: Color32 = Color32::from_rgb(0xFF, 0xCF, 0x7A);
+/// Traffic lights in the C64 look: yellow (palette 7) and light red (10).
+const WARN_C64: Color32 = menu::WARN;
+const BAD_C64: Color32 = Color32::from_rgb(0xD0, 0x7C, 0x70);
 /// Status line height (points).
 pub const STATUS_H: f32 = 24.0;
 
@@ -547,39 +550,10 @@ impl Ui {
         }
     }
 
-    fn system_check(&mut self, ui: &mut egui::Ui, v: &View) {
-        use super::syscheck::Level;
-        egui::Grid::new(ui.next_auto_id())
-            .num_columns(3)
-            .spacing([10.0, 4.0])
-            .show(ui, |ui| {
-                for c in v.checks {
-                    let color = match c.level {
-                        Level::Ok => Color32::from_rgb(0x4C, 0xD9, 0x64),
-                        Level::Warn => WARN,
-                        Level::Bad => LED_RED,
-                    };
-                    led_color(ui, color, 9.0);
-                    ui.label(RichText::new(c.what).color(Color32::WHITE));
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(&c.detail).color(MUTED));
-                        if let Some(a) = c.advice {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(format!("→ {a}")).color(color).small());
-                                if c.fetch_roms && ui.small_button("Download ROMs").clicked() {
-                                    self.actions.push(Action::FetchRoms);
-                                }
-                            });
-                        }
-                    });
-                    ui.end_row();
-                }
-            });
-    }
-
-    /// The card shown after start: system-check problems (always) and the hotkeys
-    /// (opt-out in the card and on the keys page).
+    /// The card shown after start (menu look, M24): system-check problems
+    /// (always) and the hotkeys (opt-out in the card and in INPUT → Hotkeys).
     fn start_hints(&mut self, ctx: &egui::Context, cfg: &mut Config, v: &View) {
+        use super::syscheck::Level;
         let Some(until) = self.hints_until else {
             return;
         };
@@ -591,11 +565,8 @@ impl Ui {
             self.hints_until = None;
             return;
         }
-        let issues = v
-            .checks
-            .iter()
-            .any(|c| c.level != super::syscheck::Level::Ok);
-        if !cfg.ui.start_hints && !issues {
+        let issues: Vec<_> = v.checks.iter().filter(|c| c.level != Level::Ok).collect();
+        if !cfg.ui.start_hints && issues.is_empty() {
             return;
         }
         let bottom = if cfg.video.status_line {
@@ -603,6 +574,10 @@ impl Ui {
         } else {
             0.0
         } + 12.0;
+        let m = menu::Metrics::card(ctx.content_rect(), ctx.pixels_per_point());
+        let body = egui::FontId::new(m.body, menu::body_family());
+        let title = egui::FontId::new(m.title, menu::title_family());
+        let text = |t: &str, c: Color32| RichText::new(t).font(body.clone()).color(c);
         let mut close = false;
         egui::Area::new(egui::Id::unique("start-hints"))
             .anchor(Align2::RIGHT_BOTTOM, [-12.0, -bottom])
@@ -610,56 +585,109 @@ impl Ui {
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(menu::SCREEN)
-                    .stroke(Stroke::new(2.0, menu::LABEL))
-                    .inner_margin(Margin::same(12))
+                    .stroke(Stroke::new(m.title / 4.0, menu::BORDER))
+                    .inner_margin(Margin::same((m.ch * 2.0) as i8))
                     .show(ui, |ui| {
-                        if issues {
-                            ui.set_max_width(460.0);
-                            ui.label(px("System check", 15.0).color(Color32::WHITE));
-                            ui.add_space(4.0);
-                            let only = super::syscheck::Check::clone;
-                            let bad: Vec<_> = v
-                                .checks
-                                .iter()
-                                .filter(|c| c.level != super::syscheck::Level::Ok)
-                                .map(only)
-                                .collect();
-                            let sub = View { checks: &bad, ..*v };
-                            self.system_check(ui, &sub);
-                            ui.add_space(8.0);
+                        ui.set_max_width(m.ch * 52.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(m.ch, m.body * 0.35);
+                        let heading = |ui: &mut egui::Ui, t: &str| {
+                            ui.label(RichText::new(t).font(title.clone()).color(menu::SECTION));
+                            ui.add_space(m.body * 0.3);
+                        };
+                        if !issues.is_empty() {
+                            heading(ui, "SYSTEM CHECK");
+                            for c in &issues {
+                                let color = match c.level {
+                                    Level::Ok => menu::TEXT,
+                                    Level::Warn => WARN_C64,
+                                    Level::Bad => BAD_C64,
+                                };
+                                ui.horizontal_top(|ui| {
+                                    // Square LED on the first text line.
+                                    let led = m.body * 0.6;
+                                    let (r, _) = ui.allocate_exact_size(
+                                        Vec2::new(led, m.body * 1.2),
+                                        egui::Sense::hover(),
+                                    );
+                                    let r = egui::Rect::from_center_size(
+                                        egui::pos2(r.center().x, r.top() + m.body * 0.6),
+                                        Vec2::splat(led),
+                                    );
+                                    ui.painter().rect_filled(r, 0.0, color);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(m.ch * 8.0, m.body * 1.2),
+                                        egui::Layout::left_to_right(egui::Align::Min),
+                                        |ui| {
+                                            ui.set_min_width(m.ch * 8.0);
+                                            ui.label(text(c.what, menu::LABEL));
+                                        },
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.label(text(&c.detail, menu::TEXT));
+                                        if let Some(a) = c.advice {
+                                            ui.label(text(&format!("→ {a}"), color));
+                                        }
+                                        if c.fetch_roms
+                                            && ui
+                                                .button(text("Download ROMs", menu::TEXT))
+                                                .clicked()
+                                        {
+                                            self.actions.push(Action::FetchRoms);
+                                        }
+                                    });
+                                });
+                            }
+                            ui.add_space(m.body * 0.6);
                         }
                         if cfg.ui.start_hints {
-                            ui.label(px("Hotkeys", 15.0).color(Color32::WHITE));
-                            ui.add_space(4.0);
+                            heading(ui, "HOTKEYS");
                             use super::hotkeys::Hot;
-                            let rows: Vec<(String, &str)> = [
-                                Hot::Menu,
-                                Hot::Warp,
-                                Hot::Fullscreen,
-                                Hot::SwapPorts,
-                                Hot::Reset,
-                                Hot::Paste,
-                                Hot::Pause,
-                            ]
-                            .into_iter()
-                            .filter_map(|h| {
-                                let k = cfg.hotkeys.chords(h).join(" / ");
-                                (!k.is_empty()).then_some((k, h.label()))
-                            })
-                            .collect();
-                            let rows: Vec<(&str, &str)> =
-                                rows.iter().map(|(k, l)| (k.as_str(), *l)).collect();
-                            table(ui, "start-hot", &rows);
-                            ui.add_space(6.0);
+                            egui::Grid::new("start-hot")
+                                .num_columns(2)
+                                .spacing([m.ch * 2.0, m.body * 0.2])
+                                .show(ui, |ui| {
+                                    for h in [
+                                        Hot::Menu,
+                                        Hot::Warp,
+                                        Hot::Fullscreen,
+                                        Hot::SwapPorts,
+                                        Hot::Reset,
+                                        Hot::Paste,
+                                        Hot::Pause,
+                                    ] {
+                                        let k = cfg.hotkeys.chords(h).join(" / ");
+                                        if k.is_empty() {
+                                            continue;
+                                        }
+                                        ui.label(text(&k, menu::TEXT));
+                                        ui.label(text(h.label(), menu::LABEL));
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.add_space(m.body * 0.6);
                         }
                         ui.horizontal(|ui| {
+                            let on = if cfg.ui.start_hints { "On" } else { "Off" };
                             if ui
-                                .checkbox(&mut cfg.ui.start_hints, "Show hotkeys at start")
-                                .changed()
+                                .add(
+                                    egui::Button::new(text(
+                                        &format!("Hotkeys at start  < {on} >"),
+                                        menu::TEXT,
+                                    ))
+                                    .frame(false),
+                                )
+                                .clicked()
                             {
+                                cfg.ui.start_hints = !cfg.ui.start_hints;
                                 self.actions.push(Action::Config);
                             }
-                            if ui.small_button("OK").clicked() {
+                            ui.add_space(m.ch * 2.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(text(" OK ", menu::SCREEN)).fill(menu::LABEL),
+                                )
+                                .clicked()
+                            {
                                 close = true;
                             }
                         });
@@ -696,28 +724,10 @@ pub fn volume(cfg: &Config) -> f32 {
     }
 }
 
-fn table(ui: &mut egui::Ui, id: &str, rows: &[(&str, &str)]) {
-    egui::Grid::new(id).striped(true).show(ui, |ui| {
-        for (k, v) in rows {
-            ui.label(RichText::new(*k).monospace());
-            ui.label(*v);
-            ui.end_row();
-        }
-    });
-}
-
 fn primary(text: &str) -> egui::Button<'static> {
     egui::Button::new(px(text.to_string(), 14.0).color(Color32::WHITE))
         .fill(LBLUE)
         .stroke(Stroke::new(1.0, ACCENT))
-}
-
-/// Drive LED with brightness 0..=1.
-fn led_color(ui: &mut egui::Ui, color: Color32, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-    ui.painter()
-        .circle_filled(rect.center(), size * 0.8, color.gamma_multiply(0.25));
-    ui.painter().circle_filled(rect.center(), size / 2.0, color);
 }
 
 fn led(ui: &mut egui::Ui, level: f32, size: f32) {
