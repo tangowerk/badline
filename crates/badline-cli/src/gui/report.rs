@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::setup::{Assistant, SetupMode};
+use super::setup::Assistant;
 use super::sync::DisplaySync;
 use crate::timing::presentlog::{HEADER, Report};
 
@@ -79,7 +79,7 @@ fn civil(secs: u64) -> (i64, u8, u8, u8, u8, u8) {
 }
 
 /// UTC date and time from Unix seconds: (`YYYY-MM-DD`, `HH:MM:SS`).
-fn utc(secs: u64) -> (String, String) {
+pub(super) fn utc(secs: u64) -> (String, String) {
     let (y, m, d, hh, mm, ss) = civil(secs);
     (
         format!("{y:04}-{m:02}-{d:02}"),
@@ -87,7 +87,7 @@ fn utc(secs: u64) -> (String, String) {
     )
 }
 
-fn os_name() -> String {
+pub(super) fn os_name() -> String {
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut s = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     #[cfg(target_os = "linux")]
@@ -135,7 +135,7 @@ fn report_json(r: &Report) -> Value {
 /// The report: JSON, summary text, and files for the present logs.
 pub fn build(
     s: &DisplaySync,
-    m: &SetupMode,
+    assistant: Option<&Assistant>,
     host: &Host,
     unix_secs: u64,
 ) -> (Value, String, Vec<(String, Vec<u8>)>) {
@@ -166,7 +166,7 @@ pub fn build(
     let edid_hex = host.edid.as_deref().map(|e| hex(&anonymise_edid(e)));
     let overshoot = s.overshoot();
     let mut logs = Vec::new();
-    let assistant = m.assistant.as_ref().map(|a| assistant_json(a, &mut logs));
+    let assistant_j = assistant.map(|a| assistant_json(a, &mut logs));
     let json = json!({
         "badline": env!("CARGO_PKG_VERSION"),
         "date_utc": format!("{date}T{time}Z"),
@@ -212,9 +212,9 @@ pub fn build(
             "fill": host.audio_fill,
             "underruns": host.underruns,
         },
-        "assistant": assistant,
+        "assistant": assistant_j,
     });
-    let summary = summary(&json, m);
+    let summary = summary(&json, assistant);
     (json, summary, logs)
 }
 
@@ -248,7 +248,7 @@ fn assistant_json(a: &Assistant, logs: &mut Vec<(String, Vec<u8>)>) -> Value {
     })
 }
 
-fn summary(j: &Value, m: &SetupMode) -> String {
+fn summary(j: &Value, assistant: Option<&Assistant>) -> String {
     let mut s = String::new();
     let f = short;
     let _ = writeln!(s, "badline display test report");
@@ -306,7 +306,7 @@ fn summary(j: &Value, m: &SetupMode) -> String {
     let _ = writeln!(s, "Presented {}", f(&t["presented"]));
     let _ = writeln!(s, "Overshoot {}", f(&t["overshoot_ms"]));
     let _ = writeln!(s, "Audio {}", f(&j["audio"]));
-    if let Some(a) = &m.assistant {
+    if let Some(a) = assistant {
         let _ = writeln!(
             s,
             "\nTest assistant ({} of {} strategies)",

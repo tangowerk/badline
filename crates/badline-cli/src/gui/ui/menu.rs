@@ -118,6 +118,9 @@ pub enum Sub {
     Keymap,
     /// Mapping of connected pad n (#15).
     Pad(usize),
+    /// Tester feedback: topic list, one topic (index).
+    Feedback,
+    Topic(usize),
     /// Note of a saved state (id).
     Note(String),
 }

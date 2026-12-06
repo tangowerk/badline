@@ -168,6 +168,11 @@ pub enum Action {
     RestartUpdated,
     /// Quit and start the installed version (after the media prompt).
     RestartNow,
+    /// Save the C64 picture as a feedback topic's picture.
+    FeedbackPicture(PathBuf),
+    /// Write the tester feedback ZIP (the system check lines as shown).
+    FeedbackPackage(Vec<String>),
+    OpenFolder(PathBuf),
     Quit,
 }
 
@@ -237,6 +242,9 @@ pub struct Ui {
     pub open: bool,
     /// Updater state (set by the app).
     pub update: UpdateView,
+    /// Tester feedback topics (loaded on first use) and the last package written.
+    pub(super) feedback: Option<super::feedback::Store>,
+    pub feedback_last: Option<Result<PathBuf, String>>,
     /// Keys page: waiting for a key chord (false) or pad button (true) to bind.
     capture: Option<(super::hotkeys::Hot, bool)>,
     /// Keys page keymap (#16): C64 target waiting for the PC key to put it on.
@@ -296,6 +304,8 @@ impl Ui {
             type_ahead: (String::new(), None),
             capture_ended: false,
             pad_test: None,
+            feedback: None,
+            feedback_last: None,
             charset_rom: None,
             charset: None,
             actions: Vec::new(),

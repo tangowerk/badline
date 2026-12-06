@@ -14,6 +14,7 @@ pub mod crt;
 pub mod desktop;
 pub mod display;
 pub mod emu;
+pub mod feedback;
 pub mod geometry;
 pub mod hotkeys;
 pub mod keymap;
@@ -97,6 +98,7 @@ pub struct Options {
 
 /// Open the window and run until it is closed.
 pub fn run(opts: Options) -> Result<(), String> {
+    feedback::install_panic_hook();
     let cfg_path = Config::path();
     let (file_cfg, cfg_err) = Config::load(&cfg_path);
     if let Some(e) = &cfg_err {
@@ -121,6 +123,14 @@ pub fn run(opts: Options) -> Result<(), String> {
     let shared = Arc::new(Shared::new());
     if let Some(e) = cfg_err {
         shared.notice(e);
+    }
+    if feedback::tester_mode() {
+        let n = feedback::Store::load(&feedback::dir()).crashes().len();
+        if n > 0 {
+            shared.notice(format!(
+                "badline crashed before – the crash report waits in SYSTEM → Feedback ({n})"
+            ));
+        }
     }
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     quit_signal::install();
@@ -758,11 +768,8 @@ impl App {
         }
     }
 
-    /// Write the display test report (ZIP) into the screenshot folder.
-    fn export_report(&mut self) {
-        let Some(m) = &self.setup else {
-            return;
-        };
+    /// Host facts for the display report.
+    fn report_host(&self) -> report::Host {
         let (adapter, feedback, edid) = match &self.renderer {
             Some(r) => (
                 r.adapter.clone(),
@@ -775,20 +782,31 @@ impl App {
             let st = self.shared.status.lock().unwrap();
             (st.audio_rate, st.fill, st.underruns)
         };
-        let host = report::Host {
+        report::Host {
             adapter,
             feedback,
             edid,
             audio_rate,
             audio_fill,
             underruns,
+        }
+    }
+
+    /// Write the display test report (ZIP) into the screenshot folder.
+    fn export_report(&mut self) {
+        if self.setup.is_none() {
+            return;
+        }
+        let host = self.report_host();
+        let Some(m) = &self.setup else {
+            return;
         };
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let (json, summary, logs) = {
             let s = self.shared.sync.lock().unwrap();
-            report::build(&s, m, &host, secs)
+            report::build(&s, m.assistant.as_ref(), &host, secs)
         };
         let dir = self.cfg.video.screenshot_dir();
         match report::write(&dir, secs, &json, &summary, &logs) {
@@ -1309,6 +1327,127 @@ impl App {
 
     /// Save the newest frame as PNG (picture area of the video settings) into the
     /// screenshot folder.
+    /// The C64 picture now as PNG (crop and palette as shown).
+    fn frame_png(&self) -> Result<Vec<u8>, String> {
+        let Some(frame) = self.shared.frames.lock().unwrap().back().cloned() else {
+            return Err("no picture yet".into());
+        };
+        let crop = match &self.renderer {
+            Some(r) if self.cfg.video.crop == "smart" => r.crop(),
+            _ => geometry::crop(&self.cfg.video.crop, frame.model)
+                .unwrap_or_else(|_| geometry::crop("visible", frame.model).unwrap()),
+        };
+        let rgb = palette_rgb(&self.cfg.video.palette, frame.model.is_ntsc());
+        crate::screenshot::png_stride(&frame.pixels, frame.width(), crop, 1, rgb)
+    }
+
+    /// System report for the tester feedback package (no names, no paths
+    /// except the names of inserted media).
+    fn system_report(&self, checks: &[String]) -> String {
+        use std::fmt::Write as _;
+        let st = self.status();
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "badline {}
+OS: {}
+CPU threads: {}",
+            crate::update::CURRENT,
+            report::os_name(),
+            std::thread::available_parallelism().map_or(0, |n| n.get())
+        );
+        if let Some(r) = &self.renderer {
+            let _ = writeln!(s, "GPU: {}", r.adapter);
+        }
+        let _ = writeln!(
+            s,
+            "\nMachine: {}  SID {}  run-ahead {}  rewind {}",
+            st.model.preset_label(),
+            self.cfg.machine.sid,
+            st.run_ahead,
+            self.cfg.machine.rewind
+        );
+        let _ = writeln!(
+            s,
+            "Speed: {:.1} %  busy {:.0} %  display {:.0} fps  sync {}",
+            self.shared.speed.load(Ordering::Relaxed) as f32 / 10.0,
+            self.shared.busy.load(Ordering::Relaxed) as f32 / 10.0,
+            self.fps,
+            self.sync_label
+        );
+        let _ = writeln!(
+            s,
+            "Audio: {} Hz  buffer {}/{}  underruns {}",
+            st.audio_rate, st.fill, st.target, st.underruns
+        );
+        let name = |p: &Option<PathBuf>| {
+            p.as_ref()
+                .and_then(|p| p.file_name())
+                .map_or("-".to_string(), |n| n.to_string_lossy().into_owned())
+        };
+        for (i, d) in st.drives.iter().enumerate() {
+            let _ = writeln!(s, "Drive {}: {:?}  {}", 8 + i, d.mode, name(&d.media));
+        }
+        if let Some(t) = &st.tape {
+            let _ = writeln!(s, "Tape: {}", name(&t.path));
+        }
+        if let Some((n, kind)) = &st.cart {
+            let _ = writeln!(s, "Cartridge: {n} ({kind})");
+        }
+        if let Some(p) = &st.program {
+            let _ = writeln!(s, "Program: {p}");
+        }
+        let _ = writeln!(
+            s,
+            "Keyboard: {:?}  ports: {} / {}",
+            self.cfg.input.keyboard,
+            self.cfg.input.port_device(0).name(),
+            self.cfg.input.port_device(1).name()
+        );
+        for (n, p) in self.pad_names.iter().enumerate() {
+            let _ = writeln!(s, "Pad {}: {p}", n + 1);
+        }
+        let _ = writeln!(s, "\nSystem check:");
+        for c in checks {
+            let _ = writeln!(s, "  {c}");
+        }
+        s
+    }
+
+    fn feedback_package(&mut self, checks: &[String]) {
+        let system = self.system_report(checks);
+        let config = feedback::anonymised_config(&self.cfg);
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let host = self.report_host();
+        let (json, summary, mut extra) = {
+            let s = self.shared.sync.lock().unwrap();
+            report::build(&s, None, &host, secs)
+        };
+        extra.push((
+            "report.json".into(),
+            serde_json::to_string_pretty(&json)
+                .unwrap_or_default()
+                .into_bytes(),
+        ));
+        extra.push(("summary.txt".into(), summary.into_bytes()));
+        let store = feedback::Store::load(&feedback::dir());
+        let res = feedback::package(
+            &self.cfg.video.screenshot_dir(),
+            &store,
+            &system,
+            &config,
+            &extra,
+            secs,
+        );
+        self.shared.notice(match &res {
+            Ok(p) => format!("feedback package: {}", p.display()),
+            Err(e) => format!("feedback package failed: {e}"),
+        });
+        self.ui.feedback_last = Some(res);
+    }
+
     fn screenshot(&self) {
         let Some(frame) = self.shared.frames.lock().unwrap().back().cloned() else {
             return;
@@ -1719,6 +1858,19 @@ impl App {
                     let st = self.status();
                     self.ui.request_restart(&st);
                 }
+                Action::FeedbackPicture(path) => {
+                    let res = self.frame_png().and_then(|png| {
+                        if let Some(d) = path.parent() {
+                            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+                        }
+                        std::fs::write(&path, png).map_err(|e| e.to_string())
+                    });
+                    if let Err(e) = res {
+                        self.shared.notice(format!("picture not saved: {e}"));
+                    }
+                }
+                Action::FeedbackPackage(checks) => self.feedback_package(&checks),
+                Action::OpenFolder(dir) => report::open_folder(&dir),
                 Action::RestartNow => {
                     self.restart_exe = self.installed_exe.clone();
                     self.exit = true;

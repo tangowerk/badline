@@ -1217,6 +1217,33 @@ impl Ui {
         v: &View,
     ) {
         use crate::gui::syscheck::Level;
+        match _menu.sub() {
+            Sub::Feedback => return self.feedback_page(r, _menu, v),
+            Sub::Topic(i) => return self.topic_page(r, _menu, v, i),
+            _ => {}
+        }
+        if crate::gui::feedback::tester_mode() {
+            let store = self.feedback_store();
+            let (n, crashes) = (store.topics.len(), store.crashes().len());
+            r.section("TESTER FEEDBACK");
+            let mut summary = match n {
+                0 => "none yet".to_string(),
+                1 => "1 topic".to_string(),
+                n => format!("{n} topics"),
+            };
+            if crashes > 0 {
+                summary.push_str(&format!(", {crashes} crash report(s)"));
+            }
+            if r.go(
+                "Feedback",
+                "badline is being tested until 1.0. Note anything odd as a topic, then \
+                 make one package (ZIP) with your topics and a system report and send \
+                 it to whoever gave you badline.",
+                &summary,
+            ) {
+                _menu.open(Sub::Feedback);
+            }
+        }
         r.section("SYSTEM CHECK");
         for c in v.checks {
             let color = if c.level == Level::Ok { TEXT } else { WARN };
@@ -1315,6 +1342,188 @@ impl Ui {
             "",
         ) {
             self.request_quit(v.status);
+        }
+    }
+
+    fn feedback_store(&mut self) -> &mut crate::gui::feedback::Store {
+        self.feedback
+            .get_or_insert_with(|| crate::gui::feedback::Store::load(&crate::gui::feedback::dir()))
+    }
+
+    /// Tester feedback: topics, crash reports, the package.
+    fn feedback_page(&mut self, r: &mut Rows, menu: &mut Menu, v: &View) {
+        let checks: Vec<String> = v
+            .checks
+            .iter()
+            .map(|c| {
+                let mut s = format!("{:?} {}: {}", c.level, c.what, c.detail);
+                if let Some(a) = c.advice {
+                    s.push_str(&format!(" -> {a}"));
+                }
+                s
+            })
+            .collect();
+        let program = v
+            .status
+            .program
+            .clone()
+            .or_else(|| {
+                v.status.drives[0]
+                    .media
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let store = self.feedback_store();
+        let topics = store.topics.clone();
+        let crashes = store.crashes();
+        r.section("YOUR TOPICS");
+        let mut open = None;
+        for (i, t) in topics.iter().enumerate() {
+            let title = if t.title.is_empty() {
+                "(no title yet)"
+            } else {
+                t.title.as_str()
+            };
+            if r.item(
+                &format!("{}. {title}", i + 1),
+                if t.picture { "with picture" } else { "" },
+                "RETURN opens the topic.",
+                false,
+            ) == Act::Accept
+            {
+                open = Some(i);
+            }
+        }
+        if r.action(
+            "New topic",
+            "Notes what you saw – with a picture of the C64 screen as it is now and the \
+             program that runs.",
+            "",
+        ) {
+            let id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let store = self.feedback_store();
+            let i = store.add(id, program);
+            store.topics[i].picture = true;
+            let path = store.picture_path(id);
+            let _ = store.save();
+            self.actions.push(Action::FeedbackPicture(path));
+            open = Some(i);
+        }
+        if let Some(i) = open {
+            menu.open(Sub::Topic(i));
+        }
+        if !crashes.is_empty() {
+            r.section("CRASH REPORTS");
+            r.info(
+                "Crashes",
+                &format!("{} – go into the package", crashes.len()),
+            );
+        }
+
+        r.section("PACKAGE");
+        let last = match &self.feedback_last {
+            Some(Ok(p)) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            Some(Err(e)) => e.clone(),
+            None => String::new(),
+        };
+        if r.action(
+            "Make the package",
+            "A ZIP in the screenshot folder: topics, pictures, crash reports and a \
+             system report (no folder names). Nothing is sent – you send the file.",
+            &last,
+        ) {
+            self.actions.push(Action::FeedbackPackage(checks));
+        }
+        if let Some(Ok(p)) = &self.feedback_last
+            && let Some(dir) = p.parent()
+            && r.action("Show the package", "Opens its folder.", "")
+        {
+            self.actions.push(Action::OpenFolder(dir.to_path_buf()));
+        }
+        if (!topics.is_empty() || !crashes.is_empty())
+            && r.action(
+                "Start over",
+                "Removes all topics and crash reports (after you sent the package).",
+                "",
+            )
+        {
+            self.feedback_store().clear();
+            self.feedback_last = None;
+        }
+    }
+
+    /// One topic: title, what happened, what was expected, picture.
+    fn topic_page(&mut self, r: &mut Rows, menu: &mut Menu, v: &View, i: usize) {
+        let _ = v;
+        let store = self.feedback_store();
+        let Some(mut t) = store.topics.get(i).cloned() else {
+            menu.close_sub();
+            return;
+        };
+        let before = t.clone();
+        r.section(&format!("TOPIC {}", i + 1));
+        r.text(
+            "Title",
+            "A few words: what is it about?",
+            &mut t.title,
+            "(type)",
+        );
+        r.text(
+            "What happened",
+            "What you did and what badline did.",
+            &mut t.happened,
+            "(type)",
+        );
+        if t.happened.len() > 40 {
+            r.note(&format!("  {}", t.happened), TEXT);
+        }
+        r.text(
+            "Expected",
+            "What you expected instead (or how it looks on a real C64).",
+            &mut t.expected,
+            "(type)",
+        );
+        if t.expected.len() > 40 {
+            r.note(&format!("  {}", t.expected), TEXT);
+        }
+        r.text(
+            "Program",
+            "What ran (filled in when the topic was made).",
+            &mut t.program,
+            "(type)",
+        );
+        r.space();
+        if r.action(
+            "Take a new picture",
+            "Replaces the topic's picture with the C64 screen as it is now.",
+            if t.picture { "picture attached" } else { "" },
+        ) {
+            t.picture = true;
+            let path = self.feedback_store().picture_path(t.id);
+            self.actions.push(Action::FeedbackPicture(path));
+        }
+        if t.picture && r.action("Remove the picture", "", "") {
+            t.picture = false;
+            let _ = std::fs::remove_file(self.feedback_store().picture_path(t.id));
+        }
+        if r.action("Delete this topic", "", "") {
+            let store = self.feedback_store();
+            store.remove(i);
+            let _ = store.save();
+            menu.close_sub();
+            return;
+        }
+        if t != before {
+            let store = self.feedback_store();
+            store.topics[i] = t;
+            let _ = store.save();
         }
     }
 

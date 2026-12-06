@@ -154,6 +154,11 @@ All hotkeys can be rebound in INPUT → Hotkeys, to other keys or to gamepad but
   fire on the POT lines (two-button joysticks) or a C64 key (SPACE, RETURN,
   RUN/STOP, F1-F7, Y/N, 1-4 …); a live test shows what the C64 gets. Standard: A
   fire, B jump, X autofire, Y SPACE.
+- **Tester feedback** (until 1.0): SYSTEM → Feedback collects topics (what happened,
+  what you expected, a picture of the C64 screen, the running program) and crash
+  reports; *Make the package* writes one ZIP with them and a system report (version,
+  OS, graphics, display measurements, settings without folder names) into the
+  screenshot folder. Nothing is sent automatically – send the ZIP yourself.
 - **Mouse and paddles**: with a 1351 mouse or paddles in a control port (INPUT
   tab), a click into the picture captures the host mouse; middle click or Alt+G
   releases it.
