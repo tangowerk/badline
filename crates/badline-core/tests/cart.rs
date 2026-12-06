@@ -415,3 +415,157 @@ fn easyflash_eapi_injection_only_when_blank() {
     assert_eq!(d[0x1810], 0x42);
     assert_eq!(d[0x1804], 0xFF);
 }
+
+/// 8K bank `b` filled with `b`, no CBM80 signature (BASIC boots), and in bank 0 a
+/// freeze handler at $1F00 behind the NMI vector at $1FFA: it marks $0334 and jumps
+/// to $0340 in RAM (the test puts the acknowledge + RTI there; Ultimax mode only has
+/// RAM below $1000).
+fn freeze_bank(b: u8) -> Vec<u8> {
+    freeze_bank_filled(b, b)
+}
+
+fn freeze_bank_filled(b: u8, fill: u8) -> Vec<u8> {
+    let mut r = vec![fill; 0x2000];
+    if b == 0 {
+        // LDA #$AA; STA $0334; TSX; STX $0335; JMP $0340
+        r[0x1F00..0x1F0C].copy_from_slice(&[
+            0xA9, 0xAA, 0x8D, 0x34, 0x03, 0xBA, 0x8E, 0x35, 0x03, 0x4C, 0x40, 0x03,
+        ]);
+        r[0x1FFA..0x1FFC].copy_from_slice(&[0x00, 0xFF]);
+    }
+    r
+}
+
+/// Freeze a running machine, acknowledge from RAM with `ack` (address, value) and
+/// check that BASIC carries on.
+fn freeze_and_resume(m: &mut C64, ack: (u16, u8), basic: bool) {
+    use badline_core::machine::Machine;
+    // 10 A=A+1:GOTO10 – the interpreter runs in BASIC ROM, which is gone in Ultimax
+    // mode: the freeze mapping must wait until the CPU has taken the NMI.
+    let prg = [
+        0x0F, 0x08, 0x0A, 0x00, 0x41, 0xB2, 0x41, 0xAA, 0x31, 0x3A, 0x89, 0x31, 0x30, 0x00, 0x00,
+        0x00,
+    ];
+    m.load(0x0801, &prg);
+    m.bus.ram[0x2D] = 0x11;
+    m.bus.ram[0x2E] = 0x08;
+    if basic {
+        m.bus.ram[0x277..0x27B].copy_from_slice(b"RUN\r");
+        m.bus.ram[0xC6] = 4;
+    }
+    m.run_cycles(500_000);
+    // Variable A after the program: name (2 bytes), then the float.
+    let counter = |m: &C64| m.bus.ram[0x0813..0x0818].to_vec();
+    let before = counter(m);
+    // LDA #ack; STA ack.addr; RTI
+    let [lo, hi] = ack.0.to_le_bytes();
+    m.load(0x0340, &[0xA9, ack.1, 0x8D, lo, hi, 0x40]);
+    assert!(m.bus.freeze_cart());
+    m.run_cycles(2_000);
+    assert_eq!(m.bus.ram[0x0334], 0xAA, "freeze handler did not run");
+    // The interrupt frame holds the interrupted PC and an NMI status (B clear).
+    let sp = m.bus.ram[0x0335] as usize;
+    let pc = u16::from_le_bytes([m.bus.ram[0x100 + sp + 2], m.bus.ram[0x100 + sp + 3]]);
+    assert!(
+        !(0x0100..0xA000).contains(&pc),
+        "interrupted PC ${pc:04X} is not in ROM or CHRGET"
+    );
+    assert_eq!(
+        m.bus.ram[0x100 + sp + 1] & 0x10,
+        0,
+        "B set: the CPU ran into cartridge bytes before taking the NMI"
+    );
+    assert!(!m.bus.cart.as_ref().unwrap().nmi, "NMI still pulled");
+    let jiffy = m.bus.ram[0xA2];
+    m.run_cycles(100_000);
+    assert_ne!(m.bus.ram[0xA2], jiffy, "machine did not resume");
+    if basic {
+        assert_ne!(counter(m), before, "the BASIC loop does not count");
+    }
+    // KERNAL ROM is back at $E000.
+    assert_eq!(m.peek(0xFFFC), 0xE2);
+}
+
+#[test]
+fn action_replay_banks_ram_and_freeze() {
+    use badline_core::machine::Machine;
+    let Some(roms) = load_roms() else { return };
+    let mut m = C64::new(roms);
+    let chips = (0..4).map(|b| (b, 0x8000, freeze_bank(b as u8))).collect();
+    plug(&mut m, &crt(1, false, true, chips));
+    m.run_cycles(3_000_000);
+    // 8K mode, bank 0; I/O2 shows the bank's last page.
+    assert_eq!(m.peek(0x8000), 0);
+    assert_eq!(m.peek(0xDF00), 0xA9);
+    m.poke(0xDE00, 0x18); // bank 3
+    assert_eq!(m.peek(0x8000), 3);
+    assert_eq!(m.peek(0xDF00), 3);
+    // RAM at ROML and I/O2 (8K, one bank): writes in I/O2 land in RAM $1F00.
+    m.poke(0xDE00, 0x20);
+    m.poke(0xDF10, 0x5A);
+    assert_eq!(m.peek(0x9F10), 0x5A);
+    // The register sits in all of I/O1; bank bit 7 does not exist.
+    m.poke(0xDE80, 0x88);
+    assert_eq!(m.peek(0x8000), 1);
+    m.poke(0xDE00, 0x00);
+    assert_eq!(m.peek(0x8000), 0);
+    freeze_and_resume(&mut m, (0xDE00, 0x40), true);
+    assert_eq!(m.peek(0x8000), 0, "8K mode after the acknowledge");
+}
+
+#[test]
+fn final_cartridge_3_register_and_freeze() {
+    use badline_core::machine::Machine;
+    let Some(roms) = load_roms() else { return };
+    let mut m = C64::new(roms);
+    // 16K banks: ROML part filled with b, ROMH part with $10 + b and the freeze
+    // handler (Ultimax shows ROMH at $E000).
+    let chips = (0..4u16)
+        .map(|b| {
+            let mut d = vec![b as u8; 0x2000];
+            d[0x1F00] = 0xA9;
+            d.extend(freeze_bank_filled(b as u8, 0x10 + b as u8));
+            (b, 0x8000, d)
+        })
+        .collect();
+    plug(&mut m, &crt(3, false, false, chips));
+    m.run_cycles(3_000_000);
+    // 16K mode, bank 0 (no CBM80: BASIC ROM is hidden, but the KERNAL boots).
+    assert_eq!(m.peek(0x8000), 0);
+    assert_eq!(m.peek(0xA000), 0x10);
+    // I/O1/I/O2 show the last two pages of ROML.
+    assert_eq!(m.peek(0xDF00), 0xA9);
+    m.poke(0xDFFF, 0x42); // bank 2, 16K, NMI released
+    assert_eq!(
+        (m.peek(0x8000), m.peek(0xA000), m.peek(0xDE00)),
+        (2, 0x12, 2)
+    );
+    // Lines high: cartridge off, I/O still shows the ROM (its fast loader runs there).
+    m.poke(0xDFFF, 0x71);
+    assert_eq!(m.peek(0xA000), m.bus.roms.basic[0]);
+    assert_eq!(m.peek(0xDE00), 1);
+    // Hidden: the register ignores writes until reset.
+    m.poke(0xDFFF, 0xF0);
+    m.poke(0xDFFF, 0x40);
+    assert_eq!(
+        m.peek(0x8000),
+        m.bus.ram[0x8000],
+        "hidden register changed the lines"
+    );
+    // Freeze reaches the hidden cartridge; the handler releases NMI with bit 6.
+    // (No BASIC here: the 16K mode at power-on hid it from the KERNAL's cold start.)
+    freeze_and_resume(&mut m, (0xDFFF, 0x70), false);
+    assert!(m.bus.cart.as_ref().unwrap().can_freeze());
+}
+
+#[test]
+fn freeze_needs_a_freeze_cartridge() {
+    let Some(roms) = load_roms() else { return };
+    let mut m = C64::new(roms);
+    assert!(!m.bus.freeze_cart());
+    plug(
+        &mut m,
+        &crt(0, false, true, vec![(0, 0x8000, rom8k(&MARK, 0xEA))]),
+    );
+    assert!(!m.bus.freeze_cart());
+}

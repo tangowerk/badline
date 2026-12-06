@@ -33,8 +33,14 @@ pub enum CartKind {
     /// $DE00, control $DE02, 256 bytes RAM at $DF00.
     EasyFlash,
     /// Type 36: Retro Replay (subtype 1: Nordic Replay) – 64K ROM in an Am29F010,
-    /// 32K RAM, $DE00/$DE01 registers, I/O2 (or I/O1) window. No freeze button.
+    /// 32K RAM, $DE00/$DE01 registers, I/O2 (or I/O1) window, freeze button.
     RetroReplay,
+    /// Type 1: Action Replay 4.x-6 – 32K ROM (4 × 8K), 8K RAM, control register in
+    /// I/O1, I/O2 window, freeze button.
+    ActionReplay,
+    /// Type 3: Final Cartridge III – 64K ROM (4 × 16K), register at $DFFF (bank,
+    /// EXROM/GAME, NMI, hide), I/O1/I/O2 show ROM, freeze button.
+    FinalCartridge3,
 }
 
 impl CartKind {
@@ -51,6 +57,8 @@ impl CartKind {
             19 => CartKind::MagicDesk,
             32 => CartKind::EasyFlash,
             36 => CartKind::RetroReplay,
+            1 => CartKind::ActionReplay,
+            3 => CartKind::FinalCartridge3,
             _ => return None,
         })
     }
@@ -68,6 +76,8 @@ impl CartKind {
             CartKind::MagicDesk => "Magic Desk",
             CartKind::EasyFlash => "EasyFlash",
             CartKind::RetroReplay => "Retro Replay",
+            CartKind::ActionReplay => "Action Replay",
+            CartKind::FinalCartridge3 => "Final Cartridge III",
         }
     }
 }
@@ -97,6 +107,11 @@ pub struct Cartridge {
     pub due: u64,
     /// Writable boards (flash/RAM); `Rom` for the plain ROM mappers above.
     board: Board,
+    /// The cartridge pulls NMI (freeze, Final Cartridge III register bit 6).
+    pub nmi: bool,
+    /// Freeze button pressed: NMI pulled, the freeze mapping follows once the CPU has
+    /// pushed its interrupt frame (three writes in a row), see [`Cartridge::freeze_map`].
+    pub freeze_armed: bool,
     /// CRT header fields kept for write-back.
     crt_version: u16,
     crt_subtype: u8,
@@ -138,11 +153,26 @@ struct RetroReplay {
     /// Nordic Replay (CRT subtype 1): $DE00 = RAM + "cart off" lines maps ROM at
     /// $8000 and RAM bank 0 at $A000 in 16K mode (Nordic Power compatibility).
     nordic: bool,
+    /// Action Replay: no $DE01, no bank bit 7, 8K RAM, I/O1 = control register.
+    ar: bool,
+    /// Freeze button pressed, not yet acknowledged ($DE00 bit 6): Ultimax with only
+    /// ROMH driven (rr-freeze real-HW dumps), NMI pulled.
+    frozen: bool,
 }
 
 impl RetroReplay {
     fn bank(&self) -> usize {
         ((self.ctrl >> 3) & 3) as usize | ((self.ctrl >> 5) & 4) as usize
+    }
+    /// ROM bank at ROMH: with the RAM bit set, bank bits 3/4 select the RAM bank only
+    /// unless AllowBank is set (rr-freeze real-HW dumps: ROMH shows ROM banks 0/4 for
+    /// all eight values, with AllowBank all eight banks).
+    fn romh_bank(&self) -> usize {
+        if self.ram_on() && self.ext & 2 == 0 {
+            self.bank() & 4
+        } else {
+            self.bank()
+        }
     }
     fn ram_on(&self) -> bool {
         self.ctrl & 0x20 != 0
@@ -152,7 +182,11 @@ impl RetroReplay {
         self.nordic && self.ctrl & 0x23 == 0x22
     }
     fn ram_l(&self) -> usize {
-        ((self.ctrl >> 3) & 3) as usize * 0x2000
+        if self.ar {
+            0
+        } else {
+            ((self.ctrl >> 3) & 3) as usize * 0x2000
+        }
     }
     /// RAM bank in the I/O window: bank 0 unless AllowBank.
     fn ram_io(&self) -> usize {
@@ -161,9 +195,14 @@ impl RetroReplay {
     fn rom_off(&self, addr: u16) -> u32 {
         (self.bank() * 0x2000) as u32 | (addr & 0x1FFF) as u32
     }
+    fn romh_off(&self, addr: u16) -> u32 {
+        (self.romh_bank() * 0x2000) as u32 | (addr & 0x1FFF) as u32
+    }
     /// Lines for the current $DE00 value.
     fn lines(&self) -> (bool, bool) {
-        if self.disabled {
+        if self.frozen {
+            (false, true)
+        } else if self.disabled {
             (true, true)
         } else if self.nordic_16k() {
             (false, false)
@@ -173,7 +212,7 @@ impl RetroReplay {
     }
     /// Offset inside the 8K bank the I/O window shows, if `addr` is in it.
     fn io_window(&self, addr: u16) -> Option<u16> {
-        if self.disabled {
+        if self.disabled || self.frozen {
             return None;
         }
         let reu = self.ext & 0x40 != 0;
@@ -290,8 +329,13 @@ impl Cartridge {
                 game = false;
                 exrom = true;
             }
-            // Retro Replay: $DE00 = 0 after reset – 8K mode.
-            CartKind::RetroReplay => {
+            // Final Cartridge III: register 0 after reset – 16K mode, bank 0.
+            CartKind::FinalCartridge3 => {
+                game = false;
+                exrom = false;
+            }
+            // Retro Replay, Action Replay: $DE00 = 0 after reset – 8K mode.
+            CartKind::RetroReplay | CartKind::ActionReplay => {
                 game = true;
                 exrom = false;
             }
@@ -324,6 +368,19 @@ impl Cartridge {
                 ext_locked: false,
                 disabled: false,
                 nordic: crt.hw_subtype == 1,
+                ar: false,
+                frozen: false,
+            })),
+            CartKind::ActionReplay => Board::RetroReplay(Box::new(RetroReplay {
+                rom: Flash::new(FlashType::Am29F010, &image(&mut roml, 16)),
+                ram: Box::new([0; 0x8000]),
+                ctrl: 0,
+                ext: 0,
+                ext_locked: false,
+                disabled: false,
+                nordic: false,
+                ar: true,
+                frozen: false,
             })),
             _ => Board::Rom,
         };
@@ -340,6 +397,8 @@ impl Cartridge {
             locked: false,
             due: u64::MAX,
             board,
+            nmi: false,
+            freeze_armed: false,
             crt_version: crt.version,
             crt_subtype: crt.hw_subtype,
             crt_lines: (crt.exrom, crt.game),
@@ -355,6 +414,8 @@ impl Cartridge {
         self.bank = 0;
         self.locked = false;
         self.due = u64::MAX;
+        self.nmi = false;
+        self.freeze_armed = false;
         match &mut self.board {
             Board::EasyFlash(ef) => ef.control = 0,
             Board::RetroReplay(rr) => {
@@ -362,6 +423,7 @@ impl Cartridge {
                 rr.ext = 0;
                 rr.ext_locked = false;
                 rr.disabled = false;
+                rr.frozen = false;
             }
             Board::Rom => {}
         }
@@ -407,7 +469,59 @@ impl Cartridge {
 
     /// Whether the cartridge has writable flash (write-back makes sense).
     pub fn has_flash(&self) -> bool {
-        !matches!(self.board, Board::Rom)
+        match &self.board {
+            Board::Rom => false,
+            Board::RetroReplay(rr) => !rr.ar,
+            Board::EasyFlash(_) => true,
+        }
+    }
+
+    /// The cartridge has a freeze button.
+    pub fn can_freeze(&self) -> bool {
+        matches!(
+            self.kind,
+            CartKind::RetroReplay | CartKind::ActionReplay | CartKind::FinalCartridge3
+        )
+    }
+
+    /// Press the freeze button: the cartridge pulls NMI; its freeze mapping (Ultimax,
+    /// bank 0) follows when the CPU starts the interrupt ([`Cartridge::freeze_map`]) –
+    /// switching at once would pull the ROM from under a program running in BASIC or
+    /// KERNAL ROM before the NMI is taken. Returns false without a freeze button (or
+    /// with the Retro Replay's NoFreeze bit set, rr-freeze readme: a real RR ignores
+    /// the button then).
+    pub fn freeze(&mut self) -> bool {
+        let ok = match &self.board {
+            Board::RetroReplay(rr) => rr.ar || rr.ext & 4 == 0,
+            Board::Rom => self.kind == CartKind::FinalCartridge3,
+            Board::EasyFlash(_) => false,
+        };
+        if ok {
+            self.nmi = true;
+            self.freeze_armed = true;
+        }
+        ok
+    }
+
+    /// The CPU has pushed its interrupt frame after a freeze: map the freeze code.
+    pub fn freeze_map(&mut self) {
+        self.freeze_armed = false;
+        match &mut self.board {
+            Board::RetroReplay(rr) => {
+                rr.frozen = true;
+                rr.disabled = false;
+                rr.ctrl = 0;
+                (self.game, self.exrom) = rr.lines();
+                self.bank = rr.bank();
+            }
+            Board::Rom => {
+                self.bank = 0;
+                self.game = false;
+                self.exrom = true;
+                self.locked = false;
+            }
+            Board::EasyFlash(_) => {}
+        }
     }
 
     /// The cartridge as a CRT image with the current flash contents (`None` for ROM
@@ -433,6 +547,7 @@ impl Cartridge {
                 }
                 32
             }
+            Board::RetroReplay(rr) if rr.ar => return None,
             Board::RetroReplay(rr) => {
                 for b in 0..8 {
                     push(&rr.rom.data[b * 0x2000..(b + 1) * 0x2000], b, 0x8000);
@@ -475,6 +590,7 @@ impl Cartridge {
         match &self.board {
             Board::Rom => self.sel(&self.roml, addr),
             Board::EasyFlash(ef) => Some(ef.lo.peek(self.ef_off(addr), now)),
+            Board::RetroReplay(rr) if rr.frozen => None,
             Board::RetroReplay(rr) if rr.ram_on() && !rr.nordic_16k() => {
                 Some(rr.ram[rr.ram_l() | (addr & 0x1FFF) as usize])
             }
@@ -482,13 +598,37 @@ impl Cartridge {
         }
     }
 
+    /// Ultimax gap ($1000-$7FFF, $A000-$CFFF) driven by the cartridge: the Nordic
+    /// Replay frozen in Nordic Power mode keeps its RAM at $A000 (rr-freeze real-HW
+    /// dumps of the Nordic Replay).
+    pub fn peek_open(&self, addr: u16) -> Option<u8> {
+        match &self.board {
+            Board::RetroReplay(rr) if rr.frozen && rr.nordic_16k() && addr & 0xE000 == 0xA000 => {
+                Some(rr.ram[rr.ram_io() | (addr & 0x1FFF) as usize])
+            }
+            _ => None,
+        }
+    }
+
+    pub fn write_open(&mut self, addr: u16, value: u8) {
+        if let Board::RetroReplay(rr) = &mut self.board
+            && rr.frozen
+            && rr.nordic_16k()
+            && addr & 0xE000 == 0xA000
+        {
+            rr.ram[rr.ram_io() | (addr & 0x1FFF) as usize] = value;
+        }
+    }
+
     /// Side-effect-free ROMH read ($A000-$BFFF or $E000-$FFFF in Ultimax mode).
     pub fn peek_romh(&self, addr: u16, now: u64) -> Option<u8> {
         match &self.board {
             Board::EasyFlash(ef) => Some(ef.hi.peek(self.ef_off(addr), now)),
-            Board::RetroReplay(rr) if rr.nordic_16k() => Some(rr.ram[(addr & 0x1FFF) as usize]),
+            Board::RetroReplay(rr) if rr.nordic_16k() && !rr.frozen => {
+                Some(rr.ram[rr.ram_io() | (addr & 0x1FFF) as usize])
+            }
             // One 8K bank shows at ROML and ROMH.
-            Board::RetroReplay(rr) => Some(rr.rom.peek(rr.rom_off(addr), now)),
+            Board::RetroReplay(rr) => Some(rr.rom.peek(rr.romh_off(addr), now)),
             Board::Rom => match self.kind {
                 // Ocean boards without a separate ROMH chip mirror the ROML bank (verify).
                 CartKind::Ocean => self
@@ -506,7 +646,7 @@ impl Cartridge {
         let off = self.ef_off(addr);
         match &mut self.board {
             Board::EasyFlash(ef) => Some(ef.lo.read(off, now)),
-            Board::RetroReplay(rr) if !(rr.ram_on() && !rr.nordic_16k()) => {
+            Board::RetroReplay(rr) if !rr.frozen && !(rr.ram_on() && !rr.nordic_16k()) => {
                 let o = rr.rom_off(addr);
                 Some(rr.rom.read(o, now))
             }
@@ -518,8 +658,8 @@ impl Cartridge {
         let off = self.ef_off(addr);
         match &mut self.board {
             Board::EasyFlash(ef) => Some(ef.hi.read(off, now)),
-            Board::RetroReplay(rr) if !rr.nordic_16k() => {
-                let o = rr.rom_off(addr);
+            Board::RetroReplay(rr) if !rr.nordic_16k() || rr.frozen => {
+                let o = rr.romh_off(addr);
                 Some(rr.rom.read(o, now))
             }
             _ => self.peek_romh(addr, now),
@@ -532,6 +672,8 @@ impl Cartridge {
             Board::EasyFlash(ef) if addr >= 0xDF00 => Some(ef.ram[(addr & 0xFF) as usize]),
             Board::EasyFlash(_) => None,
             Board::RetroReplay(rr) if rr.disabled => None,
+            // Action Replay: I/O1 is the write-only control register.
+            Board::RetroReplay(rr) if rr.ar && addr < 0xDF00 => None,
             Board::RetroReplay(rr) if addr <= 0xDE01 => Some(rr.status()),
             Board::RetroReplay(rr) => {
                 let o = rr.io_window(addr)?;
@@ -547,6 +689,9 @@ impl Cartridge {
                     .first()?
                     .as_ref()
                     .map(|b| b[0x1F00 | (addr & 0xFF) as usize]),
+                // Final Cartridge III: the last two pages of the ROML bank, whatever
+                // the lines say (its fast loader runs from there with the cart "off").
+                CartKind::FinalCartridge3 => self.sel(&self.roml, 0x1E00 | (addr & 0x1FF)),
                 _ => None,
             },
         }
@@ -588,11 +733,19 @@ impl Cartridge {
                 if rr.disabled {
                     return;
                 }
+                // The Action Replay decodes its register in all of I/O1.
+                let addr = if rr.ar && io1 { 0xDE00 } else { addr };
                 match addr {
                     0xDE00 => {
-                        rr.ctrl = value;
-                        rr.disabled = value & 4 != 0;
+                        rr.ctrl = if rr.ar { value & 0x7F } else { value };
+                        if rr.frozen && value & 0x40 != 0 {
+                            // Freeze acknowledged: back to the lines of the register.
+                            rr.frozen = false;
+                            self.nmi = false;
+                        }
+                        rr.disabled = !rr.frozen && value & 4 != 0;
                     }
+                    0xDE01 if rr.ar => {}
                     0xDE01 => {
                         // Bank bits mirror into $DE00; bits 1/2/6 only once.
                         rr.ctrl = (rr.ctrl & !0x98) | (value & 0x98);
@@ -630,6 +783,13 @@ impl Cartridge {
             }
             CartKind::C64gs if io1 => self.bank = (addr & 0x3F) as usize % n,
             CartKind::SimonsBasic if io1 => self.game = false,
+            CartKind::FinalCartridge3 if addr == 0xDFFF && !self.locked => {
+                self.bank = (value & 3) as usize % n;
+                self.exrom = value & 0x10 != 0;
+                self.game = value & 0x20 != 0;
+                self.nmi = value & 0x40 == 0;
+                self.locked = value & 0x80 != 0;
+            }
             CartKind::SuperGames if !io1 && !self.locked => {
                 self.bank = (value & 3) as usize % n;
                 let off = value & 4 != 0;
@@ -667,8 +827,8 @@ impl Cartridge {
             Board::EasyFlash(ef) if ultimax => ef.hi.write(off, value, now),
             // Nordic Power mode: $A000 writes reach the cartridge RAM only (real Nordic
             // Power and Nordic Replay, VICE `nordicpower` readme).
-            Board::RetroReplay(rr) if rr.nordic_16k() => {
-                rr.ram[(addr & 0x1FFF) as usize] = value;
+            Board::RetroReplay(rr) if rr.nordic_16k() && !rr.frozen => {
+                rr.ram[rr.ram_io() | (addr & 0x1FFF) as usize] = value;
                 return false;
             }
             _ => {}
@@ -723,25 +883,56 @@ crate::unit_enum!(CartKind {
     MagicDesk,
     EasyFlash,
     RetroReplay,
+    ActionReplay,
+    FinalCartridge3,
 });
 
-crate::fields!(Cartridge {
-    kind,
-    name,
-    roml,
-    romh,
-    init_game,
-    init_exrom,
-    game,
-    exrom,
-    bank,
-    locked,
-    due,
-    board,
-    crt_version,
-    crt_subtype,
-    crt_lines,
-});
+impl crate::state::Field for Cartridge {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        let Cartridge {
+            kind,
+            name,
+            roml,
+            romh,
+            init_game,
+            init_exrom,
+            game,
+            exrom,
+            bank,
+            locked,
+            due,
+            board,
+            nmi,
+            freeze_armed,
+            crt_version,
+            crt_subtype,
+            crt_lines,
+        } = self;
+        kind.field(s);
+        name.field(s);
+        roml.field(s);
+        romh.field(s);
+        init_game.field(s);
+        init_exrom.field(s);
+        game.field(s);
+        exrom.field(s);
+        bank.field(s);
+        locked.field(s);
+        due.field(s);
+        board.field(s);
+        crt_version.field(s);
+        crt_subtype.field(s);
+        crt_lines.field(s);
+        // Freeze (format 8).
+        if s.format() >= 8 {
+            nmi.field(s);
+            freeze_armed.field(s);
+        } else if s.loading() {
+            *nmi = false;
+            *freeze_armed = false;
+        }
+    }
+}
 
 impl crate::state::Blank for Cartridge {
     fn blank() -> Self {
@@ -758,6 +949,8 @@ impl crate::state::Blank for Cartridge {
             locked: false,
             due: 0,
             board: Board::Rom,
+            nmi: false,
+            freeze_armed: false,
             crt_version: 0,
             crt_subtype: 0,
             crt_lines: (true, true),
@@ -791,6 +984,8 @@ impl crate::state::Field for Board {
                     ext_locked: false,
                     disabled: false,
                     nordic: false,
+                    ar: false,
+                    frozen: false,
                 })),
             };
         }
@@ -808,15 +1003,36 @@ crate::fields!(EasyFlash {
     ram,
     control
 });
-crate::fields!(RetroReplay {
-    rom,
-    ram,
-    ctrl,
-    ext,
-    ext_locked,
-    disabled,
-    nordic
-});
+impl crate::state::Field for RetroReplay {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        let RetroReplay {
+            rom,
+            ram,
+            ctrl,
+            ext,
+            ext_locked,
+            disabled,
+            nordic,
+            ar,
+            frozen,
+        } = self;
+        rom.field(s);
+        ram.field(s);
+        ctrl.field(s);
+        ext.field(s);
+        ext_locked.field(s);
+        disabled.field(s);
+        nordic.field(s);
+        // Action Replay and freeze (format 8).
+        if s.format() >= 8 {
+            ar.field(s);
+            frozen.field(s);
+        } else if s.loading() {
+            *ar = false;
+            *frozen = false;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -942,6 +1158,6 @@ mod tests {
 
     #[test]
     fn unknown_type_is_an_error() {
-        assert!(Cartridge::from_crt(&crt(1, false, true, vec![(0, 0x8000, 0x2000)])).is_err());
+        assert!(Cartridge::from_crt(&crt(2, false, true, vec![(0, 0x8000, 0x2000)])).is_err());
     }
 }

@@ -88,7 +88,7 @@ pub struct C64Bus {
     tape_next: u64,
     /// Modem on the user port or as a SwiftLink cartridge (#77).
     pub modem: Option<Box<modem::Modem>>,
-    /// The modem's ACIA pulls NMI.
+    /// The modem's ACIA or the cartridge (freeze button, FC3 register) pulls NMI.
     modem_nmi: bool,
     /// One C64 cycle in drive time base units (PAL/NTSC, follows the VIC model; not
     /// saved, see [`C64::apply_clock`]).
@@ -157,19 +157,37 @@ impl C64Bus {
     }
 
     /// Recompute the datasette's next event and sense line after a change.
+    /// Also covers the cartridge's NMI and an armed freeze (served every cycle until
+    /// the CPU has pushed its interrupt frame), so the per-cycle path needs no check
+    /// of its own.
     pub(crate) fn tape_sync(&mut self) {
         let modem = self.modem.as_ref().map_or(u64::MAX, |m| m.next);
-        self.tape_next = self.tape.next_event().min(modem);
+        let armed = self.cart.as_ref().is_some_and(|c| c.freeze_armed);
+        self.tape_next = if armed {
+            0
+        } else {
+            self.tape.next_event().min(modem)
+        };
         self.port.cassette_sense = self.tape.sense();
-        self.modem_nmi = self.modem.as_ref().is_some_and(|m| m.nmi);
+        self.modem_nmi =
+            self.modem.as_ref().is_some_and(|m| m.nmi) || self.cart.as_ref().is_some_and(|c| c.nmi);
     }
 
     /// Datasette event due in cycle `now` (before the CPU access): read pulses go
     /// to CIA1 FLAG.
     #[cold]
     #[inline(never)]
-    fn tape_service(&mut self) {
+    fn tape_service(&mut self, cpu: &crate::cpu::Cpu) {
         let now = self.now;
+        // Freeze: the cartridge maps its freeze code once the CPU has pushed its
+        // interrupt frame (served here, before the vector fetch).
+        if let Some(c) = &mut self.cart
+            && c.freeze_armed
+            && cpu.pushed_for_interrupt()
+        {
+            c.freeze_map();
+            self.sync_cart();
+        }
         if now >= self.tape.next_event() && self.tape.service(now) > 0 {
             self.cia1.sync(now);
             self.cia1.flag();
@@ -236,6 +254,22 @@ impl C64Bus {
             self.exrom = c.exrom;
             self.update_map();
         }
+        // NMI and armed freeze ride on the event mechanism (`tape_sync`).
+        let cart = self.cart.as_ref().is_some_and(|c| c.nmi || c.freeze_armed);
+        if cart || self.modem_nmi || self.tape_next == 0 {
+            self.tape_sync();
+        }
+    }
+
+    /// Press the cartridge's freeze button (Retro Replay, Action Replay, Final
+    /// Cartridge III); false without one.
+    pub fn freeze_cart(&mut self) -> bool {
+        let Some(c) = &mut self.cart else {
+            return false;
+        };
+        let done = c.freeze();
+        self.sync_cart();
+        done
     }
 
     /// Plug in (or with `None` pull out) a cartridge; the lines follow at once. A real
@@ -390,7 +424,8 @@ impl C64Bus {
             Target::Char => self.roms.chargen[(addr & 0x0FFF) as usize],
             Target::Io => self.io_read(addr),
             Target::RomL | Target::RomH => self.cart_peek(t, addr),
-            Target::Open | Target::RamRomL | Target::RamRomH => self.phi1_data,
+            Target::Open => self.open_peek(addr),
+            Target::RamRomL | Target::RamRomH => self.phi1_data,
         }
     }
 
@@ -616,6 +651,17 @@ impl C64Bus {
         .unwrap_or(self.phi1_data)
     }
 
+    /// Ultimax gap: open bus, unless the cartridge drives it (Nordic Replay frozen in
+    /// Nordic Power mode: its RAM at $A000).
+    #[cold]
+    #[inline(never)]
+    fn open_peek(&self, addr: u16) -> u8 {
+        self.cart
+            .as_ref()
+            .and_then(|c| c.peek_open(addr))
+            .unwrap_or(self.phi1_data)
+    }
+
     #[cold]
     #[inline(never)]
     fn cart_write(&mut self, t: Target, addr: u16, value: u8) {
@@ -624,6 +670,10 @@ impl C64Bus {
             let ram = match t {
                 Target::Io => {
                     c.write_io(addr, value);
+                    false
+                }
+                Target::Open => {
+                    c.write_open(addr, value);
                     false
                 }
                 Target::RomL => c.write_roml(addr, value, now, true),
@@ -691,6 +741,7 @@ impl C64Bus {
                 t @ (Target::RomL | Target::RomH) => self.cart_write(t, addr, value),
                 // RAM and the cartridge (which decides about the RAM write).
                 t @ (Target::RamRomL | Target::RamRomH) => self.cart_write(t, addr, value),
+                Target::Open => self.cart_write(Target::Open, addr, value),
                 _ => {}
             },
         }
@@ -1090,7 +1141,7 @@ impl C64 {
         self.bus.now = self.cpu.cycles;
         self.bus.vic_phi1();
         if self.bus.now >= self.bus.tape_next {
-            self.bus.tape_service();
+            self.bus.tape_service(&self.cpu);
         }
         self.cpu.rdy = !self.bus.vic.ba_low;
         self.cpu.irq = self.bus.vic.irq() || self.bus.cia1.irq;

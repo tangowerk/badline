@@ -121,6 +121,7 @@ back. Picture settings fade the menu out for a moment so you see the change.
 | Alt+Shift+V | save the last 30 s as MP4 (instant replay) |
 | Alt+H | sprite hitboxes on / off |
 | Alt+I | inspector: debugger, memory, graphics, cheats |
+| Alt+Z | freeze button of the cartridge (Action/Retro Replay, Final Cartridge III) |
 | Alt+← (hold) | rewind: step back through the last 30 seconds, release to play on from there |
 
 Saved states keep the whole machine with its disks, cartridge and tape; loading one
@@ -255,8 +256,9 @@ All hotkeys can be rebound in INPUT → Hotkeys, to other keys or to gamepad but
   DOS. No fast loaders (no M-E).
 - Cartridges (CRT): normal 8K/16K/Ultimax, Ocean, Magic Desk, C64GS, Dinamic, Fun
   Play, Super Games, Simons' BASIC, Epyx FastLoad, EasyFlash (flash with write-back
-  `--save-cart`, own EasyAPI driver) and Retro/Nordic Replay (no freezer yet); T64
-  archives are injected like PRGs.
+  `--save-cart`, own EasyAPI driver), Retro/Nordic Replay, Action Replay and Final
+  Cartridge III – the freeze button is Alt+Z (also in the cartridge's menu page and
+  MCP `cart freeze=true`); T64 archives are injected like PRGs.
 - Datasette: TAP v0-v2 played pulse-exact into CIA1 FLAG (turbo loaders work),
   recording, motor ramps and seeded wow & flutter:
   `badline c64 --tap game.tap --autoload`, `--save-tap out.tap`.

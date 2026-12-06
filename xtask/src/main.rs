@@ -52,6 +52,20 @@ const INTERACTIVE_FILES: &[&str] = &[
     "tape/tap204060/tap204060inv.prg",
     "tape/tap204060/tap204060once.prg",
     "tape/tap204060/tap204060invonce.prg",
+    // Freeze (`badline-core/tests/freeze.rs`): real-HW dumps of rr-freeze.
+    "C64/carts/rr-freeze/dumps/dump_rr_00_impetigo.prg",
+    "C64/carts/rr-freeze/dumps/dump_rr_00_sample_cz.prg",
+    "C64/carts/rr-freeze/dumps/dump_nr_00_cz.prg",
+    "C64/carts/rr-freeze/dumps/dump_rr_02_impetigo.prg",
+    "C64/carts/rr-freeze/dumps/dump_rr_02_sample_cz.prg",
+    "C64/carts/rr-freeze/dumps/dump_nr_02_cz.prg",
+    "C64/carts/rr-freeze/dumps/dump_rr_40_impetigo.prg",
+    "C64/carts/rr-freeze/dumps/dump_rr_40_sample_cz.prg",
+    "C64/carts/rr-freeze/dumps/dump_nr_40_cz.prg",
+    "C64/carts/rr-freeze/dumps/dump_rr_42_impetigo.prg",
+    "C64/carts/rr-freeze/dumps/dump_rr_42_sample_cz.prg",
+    "C64/carts/rr-freeze/dumps/dump_nr_42_cz.prg",
+    "C64/carts/rr-freeze/nr-freeze.crt",
 ];
 
 fn root() -> PathBuf {

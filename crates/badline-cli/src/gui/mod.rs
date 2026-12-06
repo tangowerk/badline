@@ -1186,6 +1186,7 @@ impl App {
             Hot::Reset => self.send(Cmd::Reset),
             Hot::PowerCycle => self.power_cycle(),
             Hot::Degauss => self.degauss(),
+            Hot::Freeze => self.send(Cmd::Freeze),
             Hot::Inspector => {
                 self.inspector.open = !self.inspector.open;
                 self.send(Cmd::Inspector(self.inspector.open));

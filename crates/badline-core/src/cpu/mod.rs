@@ -717,6 +717,15 @@ impl Cpu {
         }
     }
 
+    /// The interrupt (or BRK) sequence has just pushed PC and P – three write cycles
+    /// in a row – and fetches the vector next. Freeze cartridges switch their
+    /// mapping here so the vector comes from them (Action Replay logic).
+    pub fn pushed_for_interrupt(&self) -> bool {
+        self.step == 5
+            && !self.done
+            && (self.seq == Seq::Interrupt || (self.seq == Seq::None && self.op == 0x00))
+    }
+
     /// BRK, IRQ/NMI and RESET share one 7-cycle sequence (cycle 1 = opcode fetch).
     fn interrupt_seq<B: Bus>(&mut self, bus: &mut B) {
         let sp = 0x0100 | self.s as u16;

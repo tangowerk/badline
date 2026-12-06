@@ -529,6 +529,17 @@ impl Ui {
         r.section("CARTRIDGE");
         r.info("Name", name);
         r.info("Type", kind);
+        if st.cart_freeze
+            && r.action(
+                "Freeze",
+                "Presses the freeze button: the cartridge stops the program and shows its menu.",
+                "",
+            )
+        {
+            self.emu(Cmd::Freeze);
+            menu.close_sub();
+            self.open = false;
+        }
         if r.action_on(
             "Save the flash",
             "Writes what the program flashed back into the CRT file.",

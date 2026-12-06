@@ -166,6 +166,8 @@ pub struct Status {
     pub cart: Option<(String, String)>,
     /// The cartridge's flash differs from its file (EasyFlash, Retro Replay).
     pub cart_modified: bool,
+    /// The cartridge has a freeze button (#67/#135).
+    pub cart_freeze: bool,
     /// File the cartridge came from (write-back target).
     pub cart_path: Option<PathBuf>,
     /// Last opened T64 archive and its entry names (pick another entry from it).
@@ -362,6 +364,8 @@ pub enum Cmd {
     Eject(u8),
     /// Pull the cartridge out (power cycle without it).
     EjectCart,
+    /// Press the cartridge's freeze button (#67).
+    Freeze,
     /// Write the cartridge's flash back to its CRT file.
     SaveCart,
     /// Forget the cartridge's flash changes (no prompt any more).
@@ -1442,6 +1446,7 @@ impl Emu {
                 .as_ref()
                 .map(|c| (c.name.clone(), c.kind.name().to_string())),
             cart_modified: self.c64.bus.cart.as_ref().is_some_and(|c| c.dirty()),
+            cart_freeze: self.c64.bus.cart.as_ref().is_some_and(|c| c.can_freeze()),
             cart_path: self.cart_path.clone(),
             t64: self.t64.clone(),
             tape: self.c64.bus.tape.inserted().then(|| {
@@ -1888,6 +1893,21 @@ impl Emu {
             Cmd::DiscardCart => {
                 if let Some(c) = self.c64.bus.cart.as_deref_mut() {
                     c.mark_saved();
+                }
+                Ok(())
+            }
+            Cmd::Freeze => {
+                if self.c64.bus.freeze_cart() {
+                    self.shared.notice("freeze".into());
+                    if self.shared.paused.load(Ordering::Relaxed) {
+                        self.shared.paused.store(false, Ordering::Relaxed);
+                        self.rebase();
+                    }
+                } else if self.c64.bus.cart.as_ref().is_some_and(|c| c.can_freeze()) {
+                    self.shared
+                        .notice("freeze is switched off on the cartridge (NoFreeze)".into());
+                } else {
+                    self.shared.notice("no freeze cartridge plugged in".into());
                 }
                 Ok(())
             }
