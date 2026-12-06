@@ -419,6 +419,8 @@ pub enum Cmd {
     ReplayBuffer(u32),
     /// Interlace blender (#26) on / off.
     Interlace(bool),
+    /// The CRT degauss sound (#29), mixed into the C64's sound.
+    DegaussSound,
     /// Save the instant replay as a video (folder, picture area, palette), or as
     /// an animated GIF (true).
     SaveReplay(RecordReq, bool),
@@ -1469,6 +1471,7 @@ impl Emu {
                     | Cmd::RewindBuffer(_)
                     | Cmd::ReplayBuffer(_)
                     | Cmd::Interlace(_)
+                    | Cmd::DegaussSound
                     | Cmd::SaveReplay(..)
                     | Cmd::Setup(_)
                     | Cmd::Quit
@@ -1814,6 +1817,13 @@ impl Emu {
                 Ok(())
             }
             Cmd::SaveReplay(req, gif) => self.save_replay(&req, gif),
+            Cmd::DegaussSound => {
+                if !self.warp {
+                    self.modem_sfx
+                        .extend(super::crt::degauss_sound(self.audio.rate));
+                }
+                Ok(())
+            }
             Cmd::Interlace(on) => {
                 if on != self.interlace.is_some() {
                     self.interlace = on.then(Default::default);

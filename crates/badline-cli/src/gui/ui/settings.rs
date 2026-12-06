@@ -433,6 +433,28 @@ impl Ui {
         if let Some(_on) = r.toggle("Fullscreen", &format!("Hotkey {key}"), v.fullscreen) {
             self.actions.push(Action::Fullscreen);
         }
+        let crt_on = crate::gui::crt::look(&cfg.video.crt).is_some();
+        if let Some(on) = r.toggle(
+            "CRT power-on",
+            "With a CRT look: at the start and on power cycle the tube lights up from a \
+             line and degausses (wobble, colours swim, the coil's hum).",
+            cfg.video.crt_power_on,
+        ) {
+            cfg.video.crt_power_on = on;
+            self.config();
+        }
+        let key = self.chord(cfg, Hot::Degauss);
+        if r.action_on(
+            "Degauss",
+            &format!(
+                "The monitor's degauss button – just for the fun of it. Needs a CRT look. \
+                 Hotkey {key}"
+            ),
+            "",
+            crt_on,
+        ) {
+            self.actions.push(Action::Degauss);
+        }
 
         r.section("SMOOTH MOTION");
         if let Some(on) = r.toggle(

@@ -150,8 +150,70 @@ pub fn uniforms(look: Option<Look>) -> [[f32; 4]; 3] {
     ]
 }
 
+/// Length of the power-on animation (#29): line, then the picture opens up.
+pub const POWER_ON_SECS: f32 = 0.9;
+/// Length of the degauss wobble (#29).
+pub const DEGAUSS_SECS: f32 = 1.8;
+
+/// Shader values of the CRT effects: x = power-on progress (0 = just switched on,
+/// 1 = done), y = degauss strength (1 → 0), z = seconds since the degauss started
+/// (wobble phase). `power`/`degauss` = seconds since each started.
+pub fn effects(power: Option<f32>, degauss: Option<f32>) -> [f32; 4] {
+    let p = power.map_or(1.0, |t| (t / POWER_ON_SECS).clamp(0.0, 1.0));
+    let (d, t) = match degauss {
+        Some(t) if t < DEGAUSS_SECS => {
+            let x = t / DEGAUSS_SECS;
+            // Strong at once, dying away like the coil's current.
+            ((1.0 - x) * (1.0 - x), t)
+        }
+        _ => (0.0, 0.0),
+    };
+    [p, d, t, 0.0]
+}
+
+/// Whether the effects are still running (the picture needs redraws).
+pub fn effects_running(power: Option<f32>, degauss: Option<f32>) -> bool {
+    power.is_some_and(|t| t < POWER_ON_SECS) || degauss.is_some_and(|t| t < DEGAUSS_SECS)
+}
+
+/// The degauss sound: a thump, then the coil's hum dying away (mono, `rate` Hz).
+pub fn degauss_sound(rate: u32) -> Vec<f32> {
+    let rate = rate.max(8000) as f32;
+    let n = (DEGAUSS_SECS * rate) as usize;
+    let tau = std::f32::consts::TAU;
+    (0..n)
+        .map(|i| {
+            let t = i as f32 / rate;
+            let attack = (t / 0.004).min(1.0);
+            let thump = (tau * 55.0 * t).sin() * (-t / 0.06).exp() * 0.5;
+            let hum = ((tau * 100.0 * t).sin() * 0.6
+                + (tau * 200.0 * t).sin() * 0.25
+                + (tau * 300.0 * t).sin() * 0.15)
+                * (-t / 0.45).exp();
+            let fade = ((DEGAUSS_SECS - t) / 0.05).min(1.0);
+            (thump + hum * 0.6) * attack * fade * 0.18
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn effects_run_and_end() {
+        use super::*;
+        assert_eq!(effects(None, None), [1.0, 0.0, 0.0, 0.0]);
+        let e = effects(Some(0.0), Some(0.0));
+        assert_eq!((e[0], e[1]), (0.0, 1.0));
+        let e = effects(Some(POWER_ON_SECS / 2.0), Some(DEGAUSS_SECS / 2.0));
+        assert!((e[0] - 0.5).abs() < 1e-6 && (e[1] - 0.25).abs() < 1e-6);
+        assert_eq!(effects(Some(5.0), Some(5.0)), [1.0, 0.0, 0.0, 0.0]);
+        assert!(effects_running(Some(0.1), None) && !effects_running(Some(5.0), Some(5.0)));
+        let s = degauss_sound(48_000);
+        assert_eq!(s.len(), (DEGAUSS_SECS * 48_000.0) as usize);
+        assert!(s.iter().all(|v| v.abs() < 0.3));
+        assert!(s.last().unwrap().abs() < 1e-3);
+    }
+
     use super::*;
 
     #[test]

@@ -178,6 +178,8 @@ pub enum Action {
     ShowFile(PathBuf),
     /// Save the instant replay (#56) as MP4 or GIF (true).
     SaveReplay(bool),
+    /// Degauss the CRT look (#29).
+    Degauss,
     /// Write the third-party license texts to the data folder and open them.
     OpenLicenses,
     Quit,

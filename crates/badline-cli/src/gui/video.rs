@@ -43,6 +43,7 @@ struct Uniforms {
     bfi: [f32; 4],
     bfi2: [f32; 4],
     crt: [[f32; 4]; 3],
+    fx: [f32; 4],
     palette: [[f32; 4]; 16],
 }
 
@@ -84,6 +85,11 @@ pub struct Renderer {
     pub crt: Option<super::crt::Look>,
     /// Interlace blender (#26): frames carry a colour to mix with in the high nibble.
     pub interlace: bool,
+    /// CRT power-on animation and degauss (#29): when each started.
+    pub power_on: Option<std::time::Instant>,
+    pub degauss: Option<std::time::Instant>,
+    /// Power-on asked for: starts with the next picture shown.
+    power_pending: bool,
     /// Smart crop state (crop name `smart`) and the frame it saw last.
     smart: super::smartcrop::SmartCrop,
     smart_seq: u64,
@@ -247,6 +253,9 @@ impl Renderer {
             force_43: false,
             crt: None,
             interlace: false,
+            power_on: None,
+            degauss: None,
+            power_pending: false,
             smart: super::smartcrop::SmartCrop::new(),
             smart_seq: u64::MAX,
             reserve_bottom: 0,
@@ -255,6 +264,20 @@ impl Renderer {
 
     /// Switch the colour palette by name (`palette::NAMES`; "colodore" follows the
     /// video standard of the frames shown).
+    /// Start the CRT power-on animation (with degauss) at the next picture.
+    pub fn start_power_on(&mut self) {
+        self.power_pending = true;
+    }
+
+    /// The CRT power-on or degauss effect is still running.
+    pub fn effects_running(&self) -> bool {
+        self.crt.is_some()
+            && super::crt::effects_running(
+                self.power_on.map(|t| t.elapsed().as_secs_f32()),
+                self.degauss.map(|t| t.elapsed().as_secs_f32()),
+            )
+    }
+
     pub fn set_palette(&mut self, name: &str) {
         self.palette_name = name.into();
         self.refresh_palette();
@@ -414,6 +437,11 @@ impl Renderer {
         } else {
             newer
         };
+        if self.power_pending {
+            self.power_pending = false;
+            let now = std::time::Instant::now();
+            (self.power_on, self.degauss) = (Some(now), Some(now));
+        }
         self.upload(0, older);
         self.upload(1, newer);
         self.model = newer.model;
@@ -441,6 +469,10 @@ impl Renderer {
                 0.0,
             ],
             crt: super::crt::uniforms(self.crt),
+            fx: super::crt::effects(
+                self.power_on.map(|t| t.elapsed().as_secs_f32()),
+                self.degauss.map(|t| t.elapsed().as_secs_f32()),
+            ),
             palette: self.palette,
         };
         self.queue

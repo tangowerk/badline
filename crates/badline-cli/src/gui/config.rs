@@ -120,6 +120,8 @@ pub struct VideoConfig {
     /// Interlace blender (#26): show pixels that flicker between two colours as
     /// their mix.
     pub interlace_blend: bool,
+    /// CRT looks (#29): power-on animation with degauss at start and power cycle.
+    pub crt_power_on: bool,
 }
 
 impl Default for VideoConfig {
@@ -137,6 +139,7 @@ impl Default for VideoConfig {
             screenshot_dir: None,
             replay_secs: crate::replay::DEFAULT_SECONDS,
             interlace_blend: true,
+            crt_power_on: true,
         }
     }
 }

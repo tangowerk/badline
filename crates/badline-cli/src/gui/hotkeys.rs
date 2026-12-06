@@ -54,10 +54,12 @@ pub enum Hot {
     Record,
     /// Save the last seconds as a video (instant replay, #56).
     SaveReplay,
+    /// Degauss the CRT look (#29).
+    Degauss,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 36] = [
+    pub const ALL: [Hot; 37] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -72,6 +74,7 @@ impl Hot {
         Hot::CycleCrop,
         Hot::CyclePalette,
         Hot::CycleCrt,
+        Hot::Degauss,
         Hot::DisplaySetup,
         Hot::Bfi,
         Hot::Telemetry,
@@ -124,6 +127,7 @@ impl Hot {
             Hot::Rip => "rip",
             Hot::Record => "record",
             Hot::SaveReplay => "save_replay",
+            Hot::Degauss => "degauss",
             Hot::Rewind => "rewind",
             Hot::CycleRunAhead => "cycle_run_ahead",
             Hot::LoadState(n) => {
@@ -170,6 +174,7 @@ impl Hot {
             Hot::Rip => "rip graphics and music (next 10 s)",
             Hot::Record => "video recording start / stop",
             Hot::SaveReplay => "save the last seconds as video (replay)",
+            Hot::Degauss => "degauss the CRT look",
             Hot::Rewind => "rewind (hold)",
             Hot::CycleRunAhead => "run-ahead frames (0-4)",
             Hot::LoadState(n) => {
@@ -217,6 +222,7 @@ impl Hot {
             Hot::Rip => (&["Alt+R"], ""),
             Hot::Record => (&["Alt+V"], ""),
             Hot::SaveReplay => (&["Alt+Shift+V"], ""),
+            Hot::Degauss => (&[], ""),
             Hot::Rewind => (&["Alt+Left"], ""),
             Hot::CycleRunAhead => (&["Alt+A"], ""),
             Hot::LoadState(n) => {

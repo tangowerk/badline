@@ -1169,7 +1169,8 @@ impl App {
                 self.shared.notice(format!("pad 1 → port {p}"));
             }
             Hot::Reset => self.send(Cmd::Reset),
-            Hot::PowerCycle => self.send(Cmd::HardReset),
+            Hot::PowerCycle => self.power_cycle(),
+            Hot::Degauss => self.degauss(),
             Hot::Pause => self.toggle_pause(),
             Hot::Screenshot => self.screenshot(),
             Hot::Rip => self.send(Cmd::Rip(self.cfg.video.screenshot_dir())),
@@ -1492,6 +1493,38 @@ CPU threads: {}",
     /// Start or stop the video recording (#57).
     fn record(&mut self) {
         self.send(Cmd::Record(self.record_req()));
+    }
+
+    /// Switch the C64 off and on; with a CRT look the monitor goes along (#29).
+    fn power_cycle(&mut self) {
+        self.send(Cmd::HardReset);
+        self.crt_power_on();
+    }
+
+    /// CRT power-on animation with degauss, when a CRT look is on and wanted.
+    fn crt_power_on(&mut self) {
+        if !self.cfg.video.crt_power_on {
+            return;
+        }
+        if let Some(r) = &mut self.renderer
+            && r.crt.is_some()
+        {
+            r.start_power_on();
+            self.send(Cmd::DegaussSound);
+        }
+    }
+
+    /// Degauss button of the CRT look (#29).
+    fn degauss(&mut self) {
+        match &mut self.renderer {
+            Some(r) if r.crt.is_some() => {
+                r.degauss = Some(Instant::now());
+                self.send(Cmd::DegaussSound);
+            }
+            _ => self
+                .shared
+                .notice("degauss: choose a CRT look first (VIDEO tab)".to_string()),
+        }
     }
 
     fn save_replay(&mut self, gif: bool) {
@@ -1860,6 +1893,7 @@ CPU threads: {}",
                     self.warp = on;
                     self.send(Cmd::Warp(on));
                 }
+                Action::Emu(Cmd::HardReset) => self.power_cycle(),
                 Action::Emu(c) => self.send(c),
                 Action::Fullscreen => self.fullscreen(),
                 Action::DisplaySetup => self.enter_setup(),
@@ -1867,6 +1901,7 @@ CPU threads: {}",
                 Action::Rip => self.send(Cmd::Rip(self.cfg.video.screenshot_dir())),
                 Action::Record => self.record(),
                 Action::SaveReplay(gif) => self.save_replay(gif),
+                Action::Degauss => self.degauss(),
                 Action::FetchRoms => {
                     if self.rom_fetch.is_none() {
                         let dir = self.rom_dir();
@@ -2641,6 +2676,7 @@ impl ApplicationHandler for App {
                 r.window.request_redraw();
                 self.renderer = Some(r);
                 self.apply_config();
+                self.crt_power_on();
             }
             Err(e) => {
                 self.error = Some(format!("graphics: {e}"));
@@ -2746,7 +2782,8 @@ impl ApplicationHandler for App {
         // Render continuously; presentation blocks on VSync. While paused the picture
         // stands still: redraw only after window events (input for the overlay,
         // resize, expose), so a paused emulator costs next to no CPU.
-        if self.shared.paused.load(Ordering::Relaxed) && !self.dirty {
+        let effects = self.renderer.as_ref().is_some_and(|r| r.effects_running());
+        if self.shared.paused.load(Ordering::Relaxed) && !self.dirty && !effects {
             // Still listen to the pads (a pad button may resume), 20 times a second.
             if self.pads.poll() {
                 self.pad_names = self.pads.names();

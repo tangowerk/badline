@@ -26,6 +26,9 @@ struct Uniforms {
     // x = curvature, y = vignette, z = corner radius (share of the height),
     // w = 1 when the CRT path is on.
     crt3: vec4<f32>,
+    // CRT effects (#29): x = power-on progress (1 = done), y = degauss strength,
+    // z = seconds since the degauss started.
+    fx: vec4<f32>,
     palette: array<vec4<f32>, 16>,
 }
 
@@ -242,7 +245,32 @@ fn crt_fs(pos: vec2<f32>) -> vec4<f32> {
     if (alpha <= 0.0) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
-    let uv = w * u.crop.zw + fract(u.crop.xy);
+    // Power-on: a bright line opens up into the picture.
+    let p = u.fx.x;
+    var ws = w;
+    var gain = 1.0;
+    var line = 0.0;
+    if (p < 1.0) {
+        let sy = max(smoothstep(0.12, 0.7, p), 0.002);
+        let sx = smoothstep(0.0, 0.15, p);
+        ws = vec2<f32>(0.5) + (w - vec2<f32>(0.5)) / vec2<f32>(max(sx, 0.002), sy);
+        gain = 1.0 + 2.0 * (1.0 - smoothstep(0.1, 0.8, p));
+        let dy = (w.y - 0.5) / max(sy * 0.5, 0.004);
+        line = exp(-dy * dy) * (1.0 - smoothstep(0.1, 0.35, p)) * step(abs(w.x - 0.5), sx * 0.5) * 3.0;
+    }
+    // Degauss: the picture wobbles and its colours swim while the coil dies down.
+    let dg = u.fx.y;
+    var tint = vec3<f32>(1.0);
+    if (dg > 0.0) {
+        let t = u.fx.z;
+        ws += dg * vec2<f32>(
+            0.010 * sin(ws.y * 23.0 + t * 37.0) + 0.004 * sin(ws.y * 7.0 - t * 61.0),
+            0.006 * sin(ws.x * 17.0 + t * 29.0)
+        );
+        let ph = t * 9.0 + ws.y * 6.0 + ws.x * 4.0;
+        tint = vec3<f32>(1.0) + dg * 0.7 * vec3<f32>(sin(ph), sin(ph + 2.094), sin(ph + 4.189));
+    }
+    let uv = ws * u.crop.zw + fract(u.crop.xy);
     var l: vec3<f32>;
     if (u.bfi.x < 0.5) {
         if (u.params.x <= 0.0) {
@@ -258,6 +286,10 @@ fn crt_fs(pos: vec2<f32>) -> vec4<f32> {
         let sw = scan_weights(q.y);
         l = (crt_beam(tex_b, uv) * sw.x + crt_beam(tex_a, uv) * sw.y) * u.bfi2.x;
     }
+    if (p < 1.0 && (any(ws < vec2<f32>(0.0)) || any(ws > vec2<f32>(1.0)))) {
+        l = vec3<f32>(0.0);
+    }
+    l = max(l * gain * tint, vec3<f32>(0.0)) + vec3<f32>(line);
     let v = 1.0 - u.crt3.y * r2 * 2.0;
     return crt_out(l * crt_mask(pos) * v * alpha);
 }
