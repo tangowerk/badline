@@ -74,6 +74,32 @@ pub fn png_with(
 }
 
 /// [`png_with`] for a frame of `width` columns.
+/// Colours of the layer map PNG (#133): background dark, foreground white, border
+/// grey, sprites 0-7 in distinct colours.
+pub const LAYER_PALETTE: [[u8; 3]; 16] = [
+    [24, 28, 48],
+    [240, 240, 240],
+    [96, 96, 96],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [0, 0, 0],
+    [230, 50, 50],
+    [50, 200, 60],
+    [60, 110, 240],
+    [240, 200, 40],
+    [200, 60, 220],
+    [40, 210, 210],
+    [250, 130, 30],
+    [150, 230, 120],
+];
+
+/// PNG of a layer map ([`badline_core::c64::vic::Vic::last_layers`]).
+pub fn layers_png(layers: &[u8], t: &Timing, crop: Crop, scale: usize) -> Result<Vec<u8>, String> {
+    png_stride(layers, t.fb_width, crop, scale, LAYER_PALETTE)
+}
+
 pub fn png_stride(
     fb: &[u8],
     width: usize,

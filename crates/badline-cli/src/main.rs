@@ -101,6 +101,11 @@ enum Cmd {
         /// Write a PNG of the last complete frame.
         #[arg(long)]
         screenshot: Option<PathBuf>,
+        /// Write a PNG of the frame's layers (#133: background dark, foreground white,
+        /// border grey, each sprite its own colour). Runs two more frames with the
+        /// layer map on; `--screenshot` then shows that same frame.
+        #[arg(long)]
+        layers: Option<PathBuf>,
         /// Screenshot region: visible (384×272), full (504×312 raw) or window (320×200).
         #[arg(long, default_value = "visible")]
         crop: String,
@@ -452,6 +457,7 @@ fn main() -> ExitCode {
             text,
             cycles,
             screenshot,
+            layers,
             crop,
             scale,
             roms,
@@ -538,6 +544,26 @@ fn main() -> ExitCode {
                     video: video.map(|p| (p, crop.clone())),
                 },
             )
+            .and_then(|mut m| match &layers {
+                Some(path) => {
+                    m.bus.vic.set_layers(true);
+                    let t = m.bus.vic.timing();
+                    let frame = m.bus.vic.frame;
+                    while m.bus.vic.frame < frame + 2 {
+                        m.tick();
+                    }
+                    let png = screenshot::layers_png(
+                        m.bus.vic.last_layers().unwrap_or_default(),
+                        t,
+                        screenshot::Crop::for_timing(&crop, t)?,
+                        scale,
+                    )?;
+                    std::fs::write(path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+                    eprintln!("layers: {}", path.display());
+                    Ok(m)
+                }
+                None => Ok(m),
+            })
             .and_then(|m| match screenshot {
                 Some(path) => {
                     let t = m.bus.vic.timing();

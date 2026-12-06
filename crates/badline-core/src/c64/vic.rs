@@ -773,6 +773,33 @@ pub struct Vic {
     pub fb: Box<[u8]>,
     /// Last completed frame.
     pub last_frame: Box<[u8]>,
+    /// Layer map (#133), only while asked for ([`Vic::set_layers`]): which layer
+    /// each pixel of the frame comes from. Not part of savestates.
+    layers: Option<Box<LayerMaps>>,
+}
+
+/// Layer of a pixel in [`Vic::last_layers`] (#133).
+pub mod layer {
+    /// Background colour ($D021, or the background bits of multicolor/ECM graphics).
+    pub const BACKGROUND: u8 = 0;
+    /// Foreground graphics: character or bitmap pixels that sprites with priority
+    /// go behind (the bits that count for sprite-background collisions).
+    pub const FOREGROUND: u8 = 1;
+    /// Border.
+    pub const BORDER: u8 = 2;
+    /// Sprite n (the visible one, after priorities) = `SPRITE + n`.
+    pub const SPRITE: u8 = 8;
+}
+
+/// Layer maps of the frame being drawn and the last completed one.
+#[derive(Clone)]
+struct LayerMaps {
+    cur: Box<[u8]>,
+    last: Box<[u8]>,
+    /// Sprite pixels drawn in the current window (byte masks as in `draw_sprites`)
+    /// and the sprites with a pixel there (bit n of byte i).
+    sp_draw: u64,
+    sp_hits: u64,
 }
 
 impl Default for Vic {
@@ -866,6 +893,7 @@ impl Vic {
             frame: 0,
             fb: vec![0; PAL.fb_len()].into_boxed_slice(),
             last_frame: vec![0; PAL.fb_len()].into_boxed_slice(),
+            layers: None,
         }
     }
 
@@ -885,6 +913,9 @@ impl Vic {
             self.t = t;
             self.fb = vec![0; t.fb_len()].into_boxed_slice();
             self.last_frame = vec![0; t.fb_len()].into_boxed_slice();
+            if self.layers.is_some() {
+                self.set_layers(true);
+            }
             self.line = 0;
             self.cycle = 1;
             self.raster_y = 0;
@@ -1165,6 +1196,7 @@ impl Vic {
             && self.sp_armed | self.sp_shifting == 0
             && c != self.pen_cycle
             && !self.no_defer
+            && self.layers.is_none()
         {
             if self.pend_from == 0 {
                 self.pend_from = c;
@@ -1512,13 +1544,23 @@ impl Vic {
             out = border;
             self.advance_hidden(mode, load_at);
             self.gmode = mode;
+            if self.layers.is_some() {
+                self.store_layers(0, 0xFF, 8, 8);
+            }
         } else {
             let fg;
             (out, fg) = self.draw_gfx(mode, load_at, left_at, &cols);
+            if let Some(l) = &mut self.layers {
+                (l.sp_draw, l.sp_hits) = (0, 0);
+            }
             if sprites {
                 out = self.draw_sprites(out, fg, sp_starts, load_p, load_s, &cols);
             }
+            let border_before = self.main_border;
             out = self.border_overlay(out, left_at, right_at, border);
+            if self.layers.is_some() {
+                self.store_layers(fg, border_before as u8, left_at, right_at);
+            }
         }
         if self.col_split {
             out = self.resolve_colors(out);
@@ -1875,6 +1917,68 @@ impl Vic {
         }
     }
 
+    /// Layer map (#133) on or off. While on, every window is drawn directly (no
+    /// deferred line batching) – slower, the pixels stay the same.
+    pub fn set_layers(&mut self, on: bool) {
+        self.flush();
+        self.layers = on.then(|| {
+            let n = self.t.fb_len();
+            Box::new(LayerMaps {
+                cur: vec![layer::BORDER; n].into_boxed_slice(),
+                last: vec![layer::BORDER; n].into_boxed_slice(),
+                sp_draw: 0,
+                sp_hits: 0,
+            })
+        });
+    }
+
+    /// Layer of every pixel of [`Vic::last_frame`] (see [`layer`]), when on.
+    pub fn last_layers(&self) -> Option<&[u8]> {
+        self.layers.as_ref().map(|l| &l.last[..])
+    }
+
+    /// Layers of the window just drawn: `fg` = foreground bits, `border` = the main
+    /// border flip-flop before the window (0xFF: the whole window is border),
+    /// `left_at`/`right_at` = its edges as in [`Self::border_overlay`].
+    #[cold]
+    fn store_layers(&mut self, fg: u8, border: u8, left_at: usize, right_at: usize) {
+        let base = self.line as usize * self.t.fb_width + (self.cycle as usize - 1) * 8;
+        let vert = self.vert_border;
+        let Some(l) = &mut self.layers else {
+            return;
+        };
+        let mut px = [0u8; 8];
+        let mut in_border = border != 0;
+        for (i, p) in px.iter_mut().enumerate() {
+            if border != 0xFF {
+                if i == right_at {
+                    in_border = true;
+                } else if i == left_at && !vert {
+                    in_border = false;
+                }
+            }
+            let hits = (l.sp_hits >> (8 * i)) as u8;
+            *p = if in_border {
+                layer::BORDER
+            } else if (l.sp_draw >> (8 * i)) as u8 != 0 && hits != 0 {
+                layer::SPRITE + hits.trailing_zeros() as u8
+            } else if fg & (1 << i) != 0 {
+                layer::FOREGROUND
+            } else {
+                layer::BACKGROUND
+            };
+        }
+        if base >= 4 {
+            l.cur[base - 4..base + 4].copy_from_slice(&px);
+        } else {
+            // Cycle 1 of line 0 straddles the frames like `new_frame`.
+            let n = l.cur.len();
+            l.cur[n - 4..].copy_from_slice(&px[..4]);
+            std::mem::swap(&mut l.cur, &mut l.last);
+            l.cur[..4].copy_from_slice(&px[4..]);
+        }
+    }
+
     /// Cycle 1 of line 0: finish the frame with the window's first half, swap buffers.
     #[cold]
     fn new_frame(&mut self, px: &[u8; 8]) {
@@ -2183,6 +2287,9 @@ impl Vic {
         // Only the topmost sprite's priority bit counts.
         let draw = (any_all & !(top_behind & fg_px)) * 0xFF;
         out = (out & !draw) | (color & draw);
+        if let Some(l) = &mut self.layers {
+            (l.sp_draw, l.sp_hits) = (draw, hits);
+        }
         let ss = hits & (multi * 0xFF);
         let sb = hits & (fg_px * 0xFF);
         if ss | sb != 0 {
@@ -2529,6 +2636,7 @@ impl crate::state::Field for Vic {
             frame,
             fb,
             last_frame,
+            layers,
         } = self;
         model.field(s);
         // The geometry follows the model; the framebuffers are saved as raw bytes of
@@ -2538,6 +2646,13 @@ impl crate::state::Field for Vic {
             if fb.len() != t.fb_len() {
                 *fb = vec![0; t.fb_len()].into_boxed_slice();
                 *last_frame = vec![0; t.fb_len()].into_boxed_slice();
+            }
+            // Not saved: a layer map asked for keeps running in the new geometry.
+            if let Some(l) = layers
+                && l.cur.len() != t.fb_len()
+            {
+                l.cur = vec![layer::BORDER; t.fb_len()].into_boxed_slice();
+                l.last = vec![layer::BORDER; t.fb_len()].into_boxed_slice();
             }
         }
         regs.field(s);
@@ -3125,7 +3240,10 @@ mod tests {
         let mut a = Vic::new();
         let mut b = Vic::new();
         b.no_defer = true;
-        for v in [&mut a, &mut b] {
+        // The layer map (#133) must not change a pixel either.
+        let mut c = Vic::new();
+        c.set_layers(true);
+        for v in [&mut a, &mut b, &mut c] {
             v.model = model;
             v.write(0x11, 0x1B);
             v.write(0x16, 0x08);
@@ -3144,6 +3262,7 @@ mod tests {
             for _ in 0..63 * 312 {
                 a.phi1(&m.view());
                 b.phi1(&m.view());
+                c.phi1(&m.view());
                 if density != 0 && rnd() % density == 0 {
                     let r = regs[(rnd() % regs.len() as u64) as usize];
                     let mut val = rnd() as u8;
@@ -3153,9 +3272,11 @@ mod tests {
                     }
                     a.write(r, val);
                     b.write(r, val);
+                    c.write(r, val);
                 }
                 a.phi2(&m.view());
                 b.phi2(&m.view());
+                c.phi2(&m.view());
                 if rnd() % 5000 == 0 {
                     a.flush();
                     assert!(
@@ -3167,7 +3288,47 @@ mod tests {
                 }
             }
             assert!(a.last_frame[..] == b.last_frame[..], "frame {frame}");
+            assert!(
+                a.last_frame[..] == c.last_frame[..],
+                "layers, frame {frame}"
+            );
         }
+    }
+
+    #[test]
+    fn layer_map_names_the_sources() {
+        let (mut v, mut m) = sprite_setup(0xFF);
+        // Every character: left half foreground.
+        m.chargen.fill(0xF0);
+        v.set_layers(true);
+        assert!(v.last_layers().is_some());
+        run(&mut v, &m, 63 * 312 * 3);
+        let t = v.t;
+        let at =
+            |v: &Vic, x: u16, y: usize| v.last_layers().unwrap()[y * t.fb_width + t.column_of_x(x)];
+        assert_eq!(at(&v, 24, 0x40), layer::FOREGROUND);
+        assert_eq!(at(&v, 27, 0x40), layer::FOREGROUND);
+        assert_eq!(at(&v, 28, 0x40), layer::BACKGROUND);
+        assert_eq!(at(&v, 110, 70), layer::SPRITE);
+        assert_eq!(at(&v, 10, 0x40), layer::BORDER, "left border");
+        assert_eq!(at(&v, 100, 0x20), layer::BORDER, "top border");
+        // Sprite 0 behind the foreground, sprite 3 in front, overlapping: only the
+        // topmost (lowest-numbered) sprite's priority counts, so on character pixels
+        // the foreground hides both.
+        v.write(0x1B, 0x01);
+        v.write(0x00, 24);
+        v.write(0x06, 40);
+        v.write(0x07, 60);
+        m.ram[0x07FB] = 13;
+        v.write(0x15, 0x09);
+        run(&mut v, &m, 63 * 312 * 2);
+        assert_eq!(at(&v, 24, 70), layer::FOREGROUND);
+        assert_eq!(at(&v, 28, 70), layer::SPRITE);
+        assert_eq!(at(&v, 40, 70), layer::FOREGROUND, "sprite 0 on top, behind");
+        assert_eq!(at(&v, 44, 70), layer::SPRITE, "sprite 0 wins over 3");
+        assert_eq!(at(&v, 50, 70), layer::SPRITE + 3);
+        v.set_layers(false);
+        assert!(v.last_layers().is_none());
     }
 
     #[test]
