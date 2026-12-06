@@ -205,6 +205,8 @@ pub struct Debugger {
     /// Cycle count at the last stop: an exec breakpoint at the PC the machine
     /// stopped at does not stop again when the run continues from there.
     stopped_at: Option<u64>,
+    /// Profile per instruction address: [executions, cycles incl. RDY stalls].
+    profile: Option<Box<[[u64; 2]]>>,
 }
 
 impl Default for Debugger {
@@ -217,6 +219,7 @@ impl Default for Debugger {
             stop_on_trap: true,
             until: Until::Free,
             stopped_at: None,
+            profile: None,
         }
     }
 }
@@ -314,6 +317,32 @@ impl Debugger {
         stop
     }
 
+    /// Profiling on/off (counts restart when switched on).
+    pub fn set_profiling(&mut self, on: bool) {
+        self.profile = on.then(|| vec![[0; 2]; 0x10000].into_boxed_slice());
+    }
+
+    /// Profile counts, indexed by address: [executions, cycles].
+    pub fn profile(&self) -> Option<&[[u64; 2]]> {
+        self.profile.as_deref()
+    }
+
+    /// The `n` addresses with the most cycles: (address, executions, cycles).
+    pub fn profile_top(&self, n: usize) -> Vec<(u16, u64, u64)> {
+        let Some(p) = &self.profile else {
+            return Vec::new();
+        };
+        let mut v: Vec<(u16, u64, u64)> = p
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c[0] > 0)
+            .map(|(a, c)| (a as u16, c[0], c[1]))
+            .collect();
+        v.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        v.truncate(n);
+        v
+    }
+
     /// A step is under way (begun, not finished yet).
     pub fn stepping(&self) -> bool {
         self.until != Until::Free
@@ -396,6 +425,7 @@ impl Debugger {
             // Execute one instruction (cycle by cycle when the raster is watched).
             // A fetch stalled by RDY leaves the CPU at the boundary: the instruction
             // has only run once the CPU left it.
+            let t0 = c64.cpu.cycles;
             let mut line_hit = None;
             let mut started = false;
             let mut n = 0;
@@ -419,6 +449,11 @@ impl Debugger {
                     && op != 0x00
                     && (now == vec(0xFFFE) || now == vec(0xFFFA))
             };
+            if !interrupted && let Some(p) = &mut self.profile {
+                let e = &mut p[pc as usize];
+                e[0] += 1;
+                e[1] += c64.cpu.cycles - t0;
+            }
             if interrupted && self.history_len > 0 {
                 // The instruction did not run: the interrupt sequence took its place.
                 self.history.pop_back();
@@ -986,6 +1021,19 @@ mod tests {
         while d.run(&mut m, 2) == Stop::Limit {}
         assert_eq!(m.cpu.pc, 0x1009);
         assert!(!d.stepping());
+    }
+
+    #[test]
+    fn profile_counts_cycles() {
+        let mut m = machine();
+        let mut d = Debugger::new();
+        d.set_profiling(true);
+        d.step_into(&mut m, 1 + 6 * 10);
+        // Ten loop rounds: STX abs 4, JSR 6, LDA abs 4, RTS 6, INX 2, JMP 3 cycles.
+        let p = d.profile().unwrap();
+        assert_eq!(p[0x1002], [10, 40]);
+        assert_eq!(p[0x1013][0], 10);
+        assert_eq!(d.profile_top(1)[0].0, 0x1005);
     }
 
     #[test]
