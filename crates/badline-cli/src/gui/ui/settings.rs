@@ -733,6 +733,19 @@ impl Ui {
             self.emu(Cmd::KeepPitch(on));
             self.config();
         }
+        let key = self.chord(cfg, Hot::Scope);
+        if let Some(on) = r.toggle(
+            "SID oscilloscope",
+            &format!(
+                "The three voices and the mixed output as traces over the picture, \
+                 triggered so a steady tone stands still. Hotkey {key}"
+            ),
+            cfg.audio.scope,
+        ) {
+            cfg.audio.scope = on;
+            self.emu(Cmd::Scope(on));
+            self.config();
+        }
         r.section("NOW");
         let st = v.status;
         let ms = st.fill as f32 * 1000.0 / st.audio_rate.max(1) as f32;
@@ -1441,6 +1454,15 @@ impl Ui {
             cfg.ui.start_hints,
         ) {
             cfg.ui.start_hints = on;
+            self.config();
+        }
+        if let Some(on) = r.toggle(
+            "Easter eggs",
+            "Now and then a little joke about Commodore and the 80s as a notice. \
+             Nothing changes in the emulation.",
+            cfg.ui.easter_eggs,
+        ) {
+            cfg.ui.easter_eggs = on;
             self.config();
         }
         r.space();

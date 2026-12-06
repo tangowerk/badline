@@ -13,6 +13,7 @@ pub mod config;
 pub mod crt;
 pub mod desktop;
 pub mod display;
+pub mod eggs;
 pub mod emu;
 pub mod feedback;
 pub mod geometry;
@@ -152,6 +153,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     let mut app = App {
         ui: Ui::new(&cfg),
         inspector: inspector::Inspector::default(),
+        eggs: eggs::Eggs::default(),
         session: session_overrides(&opts),
         file_cfg,
         cfg,
@@ -290,6 +292,8 @@ struct App {
     ui: Ui,
     /// Inspector panel (#80/#81).
     inspector: inspector::Inspector,
+    /// Easter eggs (#146).
+    eggs: eggs::Eggs,
     keyboard: Keyboard,
     mods: ModifiersState,
     /// Key held for rewind (#49): its release ends rewinding, whatever modifiers.
@@ -628,6 +632,7 @@ impl App {
         }
         self.send(Cmd::Interlace(self.cfg.video.interlace_blend));
         self.send(Cmd::Hitboxes(self.cfg.video.hitboxes));
+        self.send(Cmd::Scope(self.cfg.audio.scope));
         let prefs = crate::timing::Prefs {
             mode_switch: self.cfg.display.match_refresh
                 && (cfg!(any(windows, target_os = "macos"))
@@ -1195,6 +1200,15 @@ impl App {
                 self.send(Cmd::Inspector(self.inspector.open));
                 self.dirty = true;
             }
+            Hot::Scope => {
+                self.cfg.audio.scope = !self.cfg.audio.scope;
+                self.save_config();
+                self.apply_config();
+                self.shared.notice(format!(
+                    "SID oscilloscope {}",
+                    if self.cfg.audio.scope { "on" } else { "off" }
+                ));
+            }
             Hot::Hitboxes => {
                 self.cfg.video.hitboxes = !self.cfg.video.hitboxes;
                 self.save_config();
@@ -1532,6 +1546,16 @@ CPU threads: {}",
     fn power_cycle(&mut self) {
         self.send(Cmd::HardReset);
         self.crt_power_on();
+        let now = self.shared.now();
+        if let Some(m) = self
+            .cfg
+            .ui
+            .easter_eggs
+            .then(|| self.eggs.power_cycle(now))
+            .flatten()
+        {
+            self.shared.notice(m.to_string());
+        }
     }
 
     /// CRT power-on animation with degauss, when a CRT look is on and wanted.
@@ -1553,6 +1577,16 @@ CPU threads: {}",
             Some(r) if r.crt.is_some() => {
                 r.degauss = Some(Instant::now());
                 self.send(Cmd::DegaussSound);
+                let now = self.shared.now();
+                if let Some(m) = self
+                    .cfg
+                    .ui
+                    .easter_eggs
+                    .then(|| self.eggs.degauss(now))
+                    .flatten()
+                {
+                    self.shared.notice(m.to_string());
+                }
             }
             _ => self
                 .shared
@@ -1814,6 +1848,21 @@ CPU threads: {}",
             return;
         };
         let down = ev.state == ElementState::Pressed;
+        if down && !ev.repeat && self.cfg.ui.easter_eggs {
+            use eggs::Key;
+            let k = match code {
+                KeyCode::ArrowUp => Key::Up,
+                KeyCode::ArrowDown => Key::Down,
+                KeyCode::ArrowLeft => Key::Left,
+                KeyCode::ArrowRight => Key::Right,
+                KeyCode::KeyB => Key::B,
+                KeyCode::KeyA => Key::A,
+                _ => Key::Other,
+            };
+            if let Some(m) = self.eggs.key(k) {
+                self.shared.notice(m.to_string());
+            }
+        }
         let modifier = matches!(
             code,
             KeyCode::ControlLeft
@@ -2455,6 +2504,12 @@ CPU threads: {}",
         let pad_live: Vec<_> = (0..self.pad_names.len())
             .map(|n| self.pads.held(n))
             .collect();
+        if self.cfg.ui.easter_eggs {
+            let at = status.at_prompt && !paused && !warp;
+            if let Some(m) = self.eggs.prompt(at, self.shared.now()) {
+                self.shared.notice(m.to_string());
+            }
+        }
         let hitboxes: Vec<(u8, egui::Rect)> = if self.cfg.video.hitboxes {
             let frame = self.shared.frames.lock().unwrap().back().cloned();
             let (px, py, pw, ph) = r.picture_rect();
@@ -2480,6 +2535,11 @@ CPU threads: {}",
         };
         let view = View {
             hitboxes: &hitboxes,
+            scope: if self.cfg.audio.scope {
+                self.shared.scope.lock().unwrap().clone()
+            } else {
+                None
+            },
             checks: &checks,
             status: &status,
             speed,

@@ -62,10 +62,12 @@ pub enum Hot {
     Inspector,
     /// Press the cartridge's freeze button (#67).
     Freeze,
+    /// SID oscilloscope on / off (#39).
+    Scope,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 40] = [
+    pub const ALL: [Hot; 41] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -84,6 +86,7 @@ impl Hot {
         Hot::Hitboxes,
         Hot::Inspector,
         Hot::Freeze,
+        Hot::Scope,
         Hot::DisplaySetup,
         Hot::Bfi,
         Hot::Telemetry,
@@ -140,6 +143,7 @@ impl Hot {
             Hot::Hitboxes => "hitboxes",
             Hot::Inspector => "inspector",
             Hot::Freeze => "freeze",
+            Hot::Scope => "scope",
             Hot::Rewind => "rewind",
             Hot::CycleRunAhead => "cycle_run_ahead",
             Hot::LoadState(n) => {
@@ -188,6 +192,7 @@ impl Hot {
             Hot::SaveReplay => "save the last seconds as video (replay)",
             Hot::Degauss => "degauss the CRT look",
             Hot::Hitboxes => "sprite hitboxes on / off",
+            Hot::Scope => "SID oscilloscope on / off",
             Hot::Inspector => "inspector (debugger, memory, graphics, cheats) on / off",
             Hot::Freeze => {
                 "freeze button of the cartridge (Action/Retro Replay, Final Cartridge III)"
@@ -243,6 +248,7 @@ impl Hot {
             Hot::Hitboxes => (&["Alt+H"], ""),
             Hot::Inspector => (&["Alt+I"], ""),
             Hot::Freeze => (&["Alt+Z"], ""),
+            Hot::Scope => (&["Alt+O"], ""),
             Hot::Rewind => (&["Alt+Left"], ""),
             Hot::CycleRunAhead => (&["Alt+A"], ""),
             Hot::LoadState(n) => {

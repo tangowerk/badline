@@ -120,6 +120,7 @@ back. Picture settings fade the menu out for a moment so you see the change.
 | Alt+V | video recording start / stop (MP4) |
 | Alt+Shift+V | save the last 30 s as MP4 (instant replay) |
 | Alt+H | sprite hitboxes on / off |
+| Alt+O | SID oscilloscope: the three voices and the mix as traces over the picture |
 | Alt+I | inspector: debugger, memory, graphics, cheats |
 | Alt+Z | freeze button of the cartridge (Action/Retro Replay, Final Cartridge III) |
 | Alt+← (hold) | rewind: step back through the last 30 seconds, release to play on from there |

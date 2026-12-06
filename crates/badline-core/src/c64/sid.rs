@@ -814,6 +814,21 @@ pub struct Sid {
     board: Board,
     lp: BoardLp,
     samples: Vec<f32>,
+    /// Per-voice tap for an oscilloscope (off unless the host asks).
+    pub scope: Scope,
+}
+
+/// Oscilloscope tap (#39): each voice's digital output (waveform × envelope, before
+/// the mixer and filter) once per output sample. A view of the chip, not machine
+/// state – never saved, off by default, so the sound path is unchanged.
+#[derive(Clone, Debug, Default)]
+pub struct Scope {
+    pub on: bool,
+    pub voices: [Vec<i16>; 3],
+}
+
+impl crate::state::Field for Scope {
+    fn field(&mut self, _: &mut crate::state::Snap) {}
 }
 
 impl Default for Sid {
@@ -861,6 +876,7 @@ impl Sid {
             board: Board::Auto,
             lp: BoardLp::default(),
             samples: Vec::new(),
+            scope: Scope::default(),
         };
         let scale = [0, 1, 2].map(|i| sid.output.out_scale(i));
         sid.filter.set_out_scale(scale);
@@ -882,6 +898,7 @@ impl Sid {
             self.digiboost,
         );
         let samples = std::mem::take(&mut self.samples);
+        let scope = std::mem::take(&mut self.scope);
         let model = self.model();
         let filter = *self.filter.profile;
         let output = self.output.clone();
@@ -899,6 +916,7 @@ impl Sid {
         self.filter = Filter::new(filter);
         self.output = output;
         self.samples = samples;
+        self.scope = scope;
         self.set_model(model);
     }
 
@@ -1103,8 +1121,21 @@ impl Sid {
             self.hp_y = self.hp_a * (self.hp_y + x - self.hp_x);
             self.hp_x = x;
             self.samples.push(self.hp_y as f32);
+            if self.scope.on {
+                self.tap_scope();
+            }
             self.sum = 0.0;
             self.n = 0;
+        }
+    }
+
+    /// One oscilloscope point per voice: waveform centred, scaled by the envelope.
+    #[cold]
+    #[inline(never)]
+    fn tap_scope(&mut self) {
+        for (v, buf) in self.voices.iter().zip(&mut self.scope.voices) {
+            let x = (v.out as i32 & 0xFFF) - 2048;
+            buf.push(((x * v.env as i32) >> 4) as i16);
         }
     }
 
@@ -1512,6 +1543,7 @@ crate::fields!(Sid {
     board,
     lp,
     samples,
+    scope,
 });
 
 #[cfg(test)]

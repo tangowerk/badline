@@ -160,6 +160,8 @@ pub struct AudioConfig {
     /// Keep the pitch when the emulation speed follows the display (WSOLA time
     /// stretch); off: the pitch follows the speed (≤ ±1 %).
     pub keep_pitch: bool,
+    /// SID oscilloscope (#39) over the picture.
+    pub scope: bool,
 }
 
 impl AudioConfig {
@@ -176,6 +178,7 @@ impl Default for AudioConfig {
             board: "auto".into(),
             digiboost: false,
             keep_pitch: false,
+            scope: false,
         }
     }
 }
@@ -335,6 +338,8 @@ pub struct UiConfig {
     pub start_hints: bool,
     /// Linux: keep an app menu entry for this binary (added at start).
     pub app_menu: bool,
+    /// Little jokes about Commodore and the 80s as notices (#146).
+    pub easter_eggs: bool,
 }
 
 impl Default for UiConfig {
@@ -342,6 +347,7 @@ impl Default for UiConfig {
         UiConfig {
             start_hints: true,
             app_menu: true,
+            easter_eggs: true,
         }
     }
 }

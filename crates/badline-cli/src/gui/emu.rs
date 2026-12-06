@@ -145,6 +145,8 @@ impl DriveStatus {
 /// Snapshot of the emulation for the UI.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
+    /// The C64 sits in the BASIC editor's key wait (READY prompt, nothing typed).
+    pub at_prompt: bool,
     /// VIC-II revision (= machine preset) of the running machine.
     pub model: VicModel,
     pub drives: [DriveStatus; 2],
@@ -282,7 +284,14 @@ pub struct Shared {
     pub status: Mutex<Status>,
     /// Machine state for the inspector panel (#80/#81) while it is open.
     pub debug: Mutex<Option<Arc<super::inspector::Snap>>>,
+    /// SID oscilloscope (#39) while it is on: the last [`SCOPE_LEN`] samples of
+    /// voices 1-3 and the mixed output.
+    pub scope: Mutex<Option<Arc<[Vec<i16>; 4]>>>,
 }
+
+/// Samples kept per oscilloscope trace (43 ms at 48 kHz; the view picks a
+/// triggered window inside).
+pub const SCOPE_LEN: usize = 2048;
 
 impl Shared {
     pub fn new() -> Self {
@@ -305,6 +314,7 @@ impl Shared {
             message: Mutex::new(None),
             status: Mutex::new(Status::default()),
             debug: Mutex::new(None),
+            scope: Mutex::new(None),
         }
     }
 
@@ -450,6 +460,8 @@ pub enum Cmd {
     Interlace(bool),
     /// Sprite hitboxes (#94) on / off.
     Hitboxes(bool),
+    /// SID oscilloscope (#39) on / off.
+    Scope(bool),
     /// The CRT degauss sound (#29), mixed into the C64's sound.
     DegaussSound,
     /// Save the instant replay as a video (folder, picture area, palette), or as
@@ -617,6 +629,9 @@ pub struct Emu {
     interlace: Option<super::interlace::Interlace>,
     /// Sprite hitboxes (#94): the VIC keeps its layer map.
     hitboxes: bool,
+    /// SID oscilloscope (#39): traces being collected, publish counter.
+    scope: Option<[VecDeque<i16>; 4]>,
+    scope_tick: u32,
     /// Network side of the modem and its pending sound samples.
     net: crate::modem_net::NetModem,
     modem_sfx: std::collections::VecDeque<f32>,
@@ -625,6 +640,35 @@ pub struct Emu {
 }
 
 impl Emu {
+    /// Append this chunk to the oscilloscope traces and publish them about once a
+    /// frame. A replaced machine (state load, power cycle) gets the tap switched on
+    /// again here.
+    fn feed_scope(&mut self, samples: &[f32]) {
+        if !self.c64.bus.sid.scope.on {
+            self.c64.set_scope(true);
+        }
+        let voices = self.c64.take_scope();
+        let Some(tr) = &mut self.scope else { return };
+        for (t, v) in tr.iter_mut().zip(&voices) {
+            t.extend(v.iter().copied());
+        }
+        tr[3].extend(
+            samples
+                .iter()
+                .map(|&x| (x * 32767.0).clamp(-32768.0, 32767.0) as i16),
+        );
+        for t in tr.iter_mut() {
+            let n = t.len().saturating_sub(SCOPE_LEN);
+            t.drain(..n);
+        }
+        self.scope_tick += 1;
+        if self.scope_tick >= 16 {
+            self.scope_tick = 0;
+            let snap = tr.clone().map(Vec::from);
+            *self.shared.scope.lock().unwrap() = Some(Arc::new(snap));
+        }
+    }
+
     pub fn new(setup: Setup, shared: Arc<Shared>) -> Emu {
         let setup_states_dir = setup.states_dir.clone();
         let auto_warp = setup.auto_warp;
@@ -700,6 +744,8 @@ impl Emu {
             replay_audio: Vec::new(),
             interlace: None,
             hitboxes: false,
+            scope: None,
+            scope_tick: 0,
             net: crate::modem_net::NetModem::new(phonebook),
             modem_sfx: std::collections::VecDeque::new(),
             rewinding: false,
@@ -1079,6 +1125,9 @@ impl Emu {
         }
         if !self.warp {
             let mut samples = self.c64.take_audio();
+            if self.scope.is_some() {
+                self.feed_scope(&samples);
+            }
             if !self.modem_sfx.is_empty() {
                 for s in &mut samples {
                     *s += self.modem_sfx.pop_front().unwrap_or(0.0);
@@ -1428,6 +1477,7 @@ impl Emu {
         }
         self.track_title();
         let mut s = Status {
+            at_prompt: (0xE5CD..=0xE5D6).contains(&self.c64.cpu.pc) && self.c64.bus.ram[0xC6] == 0,
             model: self.c64.bus.vic.model,
             dos_rom: self.setup.dos.is_some(),
             has_audio: self.audio.has_device(),
@@ -1774,6 +1824,7 @@ impl Emu {
                     | Cmd::ReplayBuffer(_)
                     | Cmd::Interlace(_)
                     | Cmd::Hitboxes(_)
+                    | Cmd::Scope(_)
                     | Cmd::DegaussSound
                     | Cmd::SaveReplay(..)
                     | Cmd::Setup(_)
@@ -2165,6 +2216,16 @@ impl Emu {
                 if !self.warp {
                     self.modem_sfx
                         .extend(super::crt::degauss_sound(self.audio.rate));
+                }
+                Ok(())
+            }
+            Cmd::Scope(on) => {
+                if on != self.scope.is_some() {
+                    self.scope = on.then(Default::default);
+                    self.c64.set_scope(on);
+                    if !on {
+                        *self.shared.scope.lock().unwrap() = None;
+                    }
                 }
                 Ok(())
             }

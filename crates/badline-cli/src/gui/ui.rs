@@ -247,6 +247,8 @@ pub struct View<'a> {
     pub picture: egui::Rect,
     /// Sprite hitboxes (#94) in points: sprite number and rectangle.
     pub hitboxes: &'a [(u8, egui::Rect)],
+    /// SID oscilloscope traces (#39): voices 1-3 and the mix, when shown.
+    pub scope: Option<std::sync::Arc<[Vec<i16>; 4]>>,
 }
 
 pub struct Ui {
@@ -532,6 +534,11 @@ impl Ui {
         }
         if !v.hitboxes.is_empty() && !self.open {
             hitboxes(ctx, v);
+        }
+        if let Some(tr) = &v.scope
+            && !self.open
+        {
+            scope(ctx, v.picture, tr);
         }
         self.start_hints(ctx, cfg, v);
         std::mem::take(&mut self.actions)
@@ -865,6 +872,89 @@ fn hitboxes(ctx: &egui::Context, v: &View) {
             egui::FontId::monospace(11.0),
             c,
         );
+    }
+}
+
+/// Samples shown per oscilloscope trace (≈ 17 ms at 48 kHz: a few periods of a
+/// bass note, many of a lead).
+const SCOPE_WINDOW: usize = 800;
+
+/// Start of the shown window: the latest rising zero crossing that still leaves a
+/// whole window behind it, so periodic signals stand still.
+pub(crate) fn scope_trigger(t: &[i16], window: usize) -> usize {
+    let last = t.len().saturating_sub(window);
+    (1..=last)
+        .rev()
+        .take(window)
+        .find(|&i| t[i - 1] < 0 && t[i] >= 0)
+        .unwrap_or(last)
+}
+
+/// SID oscilloscope (#39): four traces at the bottom right of the picture.
+fn scope(ctx: &egui::Context, picture: egui::Rect, tr: &[Vec<i16>; 4]) {
+    const COLORS: [Color32; 4] = [
+        Color32::from_rgb(0x9A, 0xE2, 0x9B),
+        Color32::from_rgb(0x6C, 0x9E, 0xFF),
+        Color32::from_rgb(0xED, 0xF1, 0x71),
+        Color32::from_rgb(0xF0, 0xF0, 0xF0),
+    ];
+    const LABELS: [&str; 4] = ["1", "2", "3", "Σ"];
+    let (w, row) = (280.0f32.min(picture.width() * 0.45), 46.0);
+    let h = row * 4.0 + 8.0;
+    let rect = egui::Rect::from_min_size(
+        picture.right_bottom() - egui::vec2(w + 12.0, h + 34.0),
+        egui::vec2(w, h),
+    );
+    let p = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::unique("scope"),
+        ))
+        .with_clip_rect(rect);
+    p.rect_filled(rect, 6.0, Color32::from_black_alpha(170));
+    for (n, t) in tr.iter().enumerate() {
+        let top = rect.top() + 4.0 + n as f32 * row;
+        let mid = top + row / 2.0;
+        let x0 = rect.left() + 18.0;
+        let span = rect.right() - 6.0 - x0;
+        p.line_segment(
+            [egui::pos2(x0, mid), egui::pos2(x0 + span, mid)],
+            egui::Stroke::new(1.0, Color32::from_white_alpha(28)),
+        );
+        p.text(
+            egui::pos2(rect.left() + 6.0, mid),
+            Align2::LEFT_CENTER,
+            LABELS[n],
+            egui::FontId::monospace(11.0),
+            COLORS[n],
+        );
+        if t.len() < 2 {
+            continue;
+        }
+        let start = scope_trigger(t, SCOPE_WINDOW);
+        let win = &t[start..t.len().min(start + SCOPE_WINDOW)];
+        // Voices use their full range; the mix is scaled to its own peak.
+        let full = if n == 3 {
+            win.iter()
+                .map(|&x| (x as i32).abs())
+                .max()
+                .unwrap_or(0)
+                .max(1600) as f32
+        } else {
+            32768.0
+        };
+        let amp = row / 2.0 - 3.0;
+        let pts: Vec<egui::Pos2> = win
+            .iter()
+            .enumerate()
+            .map(|(i, &x)| {
+                egui::pos2(
+                    x0 + i as f32 * span / (SCOPE_WINDOW - 1) as f32,
+                    mid - x as f32 / full * amp,
+                )
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, egui::Stroke::new(1.3, COLORS[n])));
     }
 }
 
@@ -1484,5 +1574,24 @@ impl RomDialog {
             });
         });
         act
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scope_trigger;
+
+    #[test]
+    fn scope_trigger_finds_the_latest_rising_crossing_with_a_full_window() {
+        // Square wave, period 100: rises at 50, 150, 250 …
+        let t: Vec<i16> = (0..1000)
+            .map(|i| if i % 100 < 50 { -100 } else { 100 })
+            .collect();
+        let s = scope_trigger(&t, 300);
+        assert_eq!(s, 650);
+        assert!(s + 300 <= t.len());
+        // No crossing: the newest window.
+        assert_eq!(scope_trigger(&[5; 500], 300), 200);
+        assert_eq!(scope_trigger(&[1, 2], 300), 0);
     }
 }

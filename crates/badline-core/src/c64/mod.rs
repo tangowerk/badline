@@ -1187,6 +1187,20 @@ impl C64 {
         self.bus.sid.take_samples()
     }
 
+    /// Oscilloscope tap (#39): per-voice output alongside the audio samples while
+    /// on. Take it right after [`C64::take_audio`] (same samples).
+    pub fn set_scope(&mut self, on: bool) {
+        let sc = &mut self.bus.sid.scope;
+        sc.on = on;
+        if !on {
+            sc.voices = Default::default();
+        }
+    }
+
+    pub fn take_scope(&mut self) -> [Vec<i16>; 3] {
+        std::mem::take(&mut self.bus.sid.scope.voices)
+    }
+
     /// Run-ahead (#35): a copy of the machine `frames` completed frames further on,
     /// without audio. Its last frame is what a program with that many frames of
     /// input lag will show for the input as it is now; the machine itself does not
