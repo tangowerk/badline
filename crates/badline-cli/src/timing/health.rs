@@ -222,14 +222,16 @@ impl Health {
         }
         let p = 1.0 / self.refresh?;
         let mut sorted: Vec<f64> = iv.iter().copied().filter(|&d| d < 1.5 * p).collect();
-        if sorted.len() < 8 {
-            return None;
+        if sorted.len() >= 8 {
+            sorted.sort_by(f64::total_cmp);
+            let median = sorted[sorted.len() / 2];
+            if ((median - p) / p).abs() > RATE_CHANGE {
+                return Some(Verdict::RefreshChanged(1.0 / median));
+            }
         }
-        sorted.sort_by(f64::total_cmp);
-        let median = sorted[sorted.len() / 2];
-        if ((median - p) / p).abs() > RATE_CHANGE {
-            return Some(Verdict::RefreshChanged(1.0 / median));
-        }
+        // Also when (nearly) every interval is long: a display that takes only
+        // every third picture (21 Hz on a 60 Hz panel) must not keep pacing the
+        // emulation (KC 2026-12-06: 43 % speed, the host idle).
         if matches!(kind, Kind::Lock | Kind::ModeSwitch) {
             let stalls = iv.iter().filter(|&&d| (d / p).round() >= 2.0).count();
             let allowed = MAX_STALLS.max((iv.len() as f64 * MAX_STALL_SHARE) as usize);
@@ -483,6 +485,18 @@ mod tests {
         let mut f = f;
         v.unwrap().apply(&mut f);
         assert_eq!(decide(&f, &Prefs::default()).to_string(), "blend");
+    }
+
+    #[test]
+    fn a_display_taking_every_third_picture_fails_the_lock() {
+        // 60 Hz panel locked, but acquires come at 21.44 Hz only: no interval
+        // is short, the rate check has nothing to judge – the stall rule must.
+        let f = facts(Target::PAL, 50.0, None);
+        let d = decide(&f, &Prefs::default());
+        assert_eq!(d.strategy.kind(), Kind::Lock);
+        let mut h = Health::new(d, Target::PAL, f.refresh);
+        let v = feed(&mut h, (0..120).map(|i| i as f64 / 21.44));
+        assert_eq!(v, Some(Verdict::Failed(Kind::Lock, "VSyncs missed")));
     }
 
     #[test]

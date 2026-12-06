@@ -373,7 +373,7 @@ impl App {
     fn capture_mouse(&mut self) {
         let Some(port) = self.mouse_port() else {
             self.shared
-                .notice("no mouse or paddles in a control port (Input page)".into());
+                .notice("no mouse or paddles in a control port (INPUT tab)".into());
             return;
         };
         let Some(r) = &self.renderer else { return };
@@ -1028,7 +1028,7 @@ impl App {
             .chords(Hot::DisplaySetup)
             .first()
             .cloned()
-            .unwrap_or_else(|| "the Video page".into());
+            .unwrap_or_else(|| "the VIDEO tab".into());
         self.shared
             .notice(format!("smoother with a display change – {chord}: {what}"));
     }
@@ -1706,7 +1706,7 @@ impl App {
         match desktop::ensure() {
             Ok(desktop::Outcome::Created) => self
                 .shared
-                .notice("badline added to the app menu (Machine page to remove)".into()),
+                .notice("badline added to the app menu (SYSTEM tab to remove)".into()),
             Ok(_) => {}
             Err(e) => self.shared.notice(format!("app menu: {e}")),
         }
@@ -2076,7 +2076,7 @@ impl App {
                     .chords(Hot::DisplaySetup)
                     .first()
                     .cloned()
-                    .unwrap_or_else(|| "the Video page".into());
+                    .unwrap_or_else(|| "the VIDEO tab".into());
                 self.shared.notice(format!(
                     "picture not quite smooth? {chord} opens the display setup"
                 ));
@@ -2110,6 +2110,7 @@ impl App {
             pads: self.pad_names.len(),
             numpad_joystick: self.cfg.input.numpad_joystick,
             speed: steady.then_some(speed),
+            busy: self.shared.busy.load(Ordering::Relaxed) as f32 / 10.0,
         };
         // Nothing to judge before the emulation published its first status.
         let checks = if status.audio_rate == 0 {

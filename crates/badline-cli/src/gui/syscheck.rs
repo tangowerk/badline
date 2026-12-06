@@ -40,7 +40,14 @@ pub struct Facts {
     /// Emulation speed in % of PAL realtime while neither warp nor paused (`None`
     /// = not measured, e.g. right after start).
     pub speed: Option<f32>,
+    /// Share of the time the emulation thread worked, in % (same window as
+    /// `speed`).
+    pub busy: f32,
 }
+
+/// Above this busy share a too low speed is the host's fault; below it the
+/// emulation waited (paced by the display).
+const BUSY_LIMIT: f32 = 85.0;
 
 /// Dropouts tolerated per steady stretch (a device starting up may miss a buffer).
 const UNDERRUN_LIMIT: u64 = 2;
@@ -108,7 +115,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             what: "Display",
             level: Level::Warn,
             detail: format!("{}{hz} – not a multiple of 50 Hz", f.adapter),
-            advice: Some("switch Anti-Micro-Stuttering on (Video page) for smooth motion"),
+            advice: Some("switch Anti-Micro-Stuttering on (VIDEO tab) for smooth motion"),
             fetch_roms: false,
         }
     } else {
@@ -123,7 +130,7 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             what: "Input",
             level: Level::Warn,
             detail: "keyboard only – no joystick".into(),
-            advice: Some("connect a gamepad or switch the numpad joystick on (Input page)"),
+            advice: Some("connect a gamepad or switch the numpad joystick on (INPUT tab)"),
             fetch_roms: false,
         }
     });
@@ -133,9 +140,13 @@ pub fn checks(f: &Facts) -> Vec<Check> {
                 what: "Speed",
                 level: Level::Bad,
                 detail: format!("{s:.0} % of a real C64"),
-                advice: Some(
-                    "the host is too slow: close other programs, plug in the power supply",
-                ),
+                advice: Some(if f.busy >= BUSY_LIMIT {
+                    "the host is too slow: close other programs, plug in the power supply"
+                } else {
+                    "the display takes fewer pictures than needed (the computer is not \
+                     busy): move the window to the focused screen, or try another \
+                     display sync on the VIDEO tab"
+                }),
                 fetch_roms: false,
             }
         } else {
@@ -164,6 +175,7 @@ mod tests {
             anti_stutter: true,
             pads: 1,
             speed: Some(100.0),
+            busy: 20.0,
             ..Facts::default()
         }
     }
@@ -216,5 +228,19 @@ mod tests {
         assert_eq!(checks(&f)[2].level, Level::Ok);
         f.refresh_hz = None;
         assert_eq!(checks(&f)[2].level, Level::Ok);
+    }
+
+    #[test]
+    fn slow_speed_blames_the_host_only_when_busy() {
+        let advice = |busy| {
+            let f = Facts {
+                speed: Some(43.0),
+                busy,
+                ..good()
+            };
+            checks(&f).last().unwrap().advice.unwrap()
+        };
+        assert!(advice(95.0).contains("host is too slow"));
+        assert!(advice(8.0).contains("display"));
     }
 }

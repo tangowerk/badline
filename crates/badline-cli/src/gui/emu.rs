@@ -202,6 +202,9 @@ pub struct Shared {
     pub paused: AtomicBool,
     /// Emulation speed in ‰ of PAL realtime (updated twice a second).
     pub speed: AtomicU32,
+    /// Share of wall time the emulation thread spent emulating, in ‰ (same
+    /// window as `speed`): low with a low speed = something else paces it.
+    pub busy: AtomicU32,
     /// Last error or notice (status line / title bar).
     pub message: Mutex<Option<(Instant, String)>>,
     pub status: Mutex<Status>,
@@ -224,6 +227,7 @@ impl Shared {
             warp: AtomicBool::new(false),
             paused: AtomicBool::new(false),
             speed: AtomicU32::new(0),
+            busy: AtomicU32::new(0),
             message: Mutex::new(None),
             status: Mutex::new(Status::default()),
         }
@@ -781,6 +785,7 @@ impl Emu {
         let stats = std::env::var_os("BADLINE_GUI_STATS").is_some();
         let mut stat_t = Instant::now();
         let mut stat_cycles = self.c64.cpu.cycles;
+        let mut work = Duration::ZERO;
         loop {
             // Paused: sleep until a command arrives (no busy loop, no catch-up after).
             while self.shared.paused.load(Ordering::Relaxed) {
@@ -843,8 +848,10 @@ impl Emu {
                     self.rebase();
                 }
             }
+            let t0 = Instant::now();
             self.run_chunk(if self.warp { u64::MAX } else { CHUNK });
             self.step_autostart();
+            work += t0.elapsed();
             if self.status_t.elapsed() >= STATUS_INTERVAL {
                 self.publish_status();
             }
@@ -853,6 +860,9 @@ impl Emu {
                 let cycles = self.c64.cpu.cycles - stat_cycles;
                 let permille = cycles as f64 / self.clock_hz / dt.as_secs_f64() * 1000.0;
                 self.shared.speed.store(permille as u32, Ordering::Relaxed);
+                let busy = work.as_secs_f64() / dt.as_secs_f64() * 1000.0;
+                self.shared.busy.store(busy as u32, Ordering::Relaxed);
+                work = Duration::ZERO;
                 if stats {
                     eprintln!(
                         "speed {:.1} % fill {} rate {} underruns {}",
@@ -1547,7 +1557,7 @@ impl Emu {
                         self.rewind_t = Instant::now() - REWIND_STEP;
                     } else if !self.rewind.enabled() {
                         self.shared
-                            .notice("rewind is off (Machine page)".to_string());
+                            .notice("rewind is off (MACHINE tab)".to_string());
                     }
                 } else if !on && self.rewinding {
                     self.rewinding = false;
