@@ -92,6 +92,24 @@ impl Pads {
         b
     }
 
+    /// Names of the mappable buttons pad `n` holds (`padmap::BUTTONS` names) and
+    /// its left stick (x right, y up).
+    pub fn held(&self, n: usize) -> (Vec<&'static str>, (f32, f32)) {
+        let (Some(g), Some(&id)) = (&self.gilrs, self.order.get(n)) else {
+            return (Vec::new(), (0.0, 0.0));
+        };
+        let pad = g.gamepad(id);
+        let held = super::padmap::BUTTONS
+            .iter()
+            .filter(|(_, b)| pad.is_pressed(*b))
+            .map(|(name, _)| *name)
+            .collect();
+        (
+            held,
+            (pad.value(Axis::LeftStickX), pad.value(Axis::LeftStickY)),
+        )
+    }
+
     /// Names of the connected pads in order.
     pub fn names(&self) -> Vec<String> {
         let Some(g) = &self.gilrs else {

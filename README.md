@@ -148,7 +148,12 @@ All hotkeys can be rebound in INPUT → Hotkeys, to other keys or to gamepad but
   *Keyrah* – for real C64 keyboards on a Keyrah V2 adapter. Any PC key can be
   put on another C64 key per mode in INPUT → Keyboard mapping (click the C64 key on the
   keyboard picture, press the PC key).
-- **Joysticks**: gamepads (gilrs) and the numpad.
+- **Joysticks**: gamepads (gilrs) and the numpad. Each pad model has its own
+  mapping in INPUT → Pad n: d-pad and left stick (8 directions, adjustable dead
+  zone) move; buttons can be fire, jump (= up), autofire (adjustable rate), 2nd/3rd
+  fire on the POT lines (two-button joysticks) or a C64 key (SPACE, RETURN,
+  RUN/STOP, F1-F7, Y/N, 1-4 …); a live test shows what the C64 gets. Standard: A
+  fire, B jump, X autofire, Y SPACE.
 - **Mouse and paddles**: with a 1351 mouse or paddles in a control port (INPUT
   tab), a click into the picture captures the host mouse; middle click or Alt+G
   releases it.

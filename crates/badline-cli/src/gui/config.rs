@@ -534,6 +534,9 @@ pub struct Config {
     pub input: InputConfig,
     /// Keymap overrides per keyboard mode (#16).
     pub keymap: KeymapConfig,
+    /// Gamepad mappings per pad model name (#15); models without one use the
+    /// default mapping.
+    pub pads: std::collections::BTreeMap<String, super::padmap::PadMap>,
     pub video: VideoConfig,
     pub display: DisplayConfig,
     pub audio: AudioConfig,
@@ -548,6 +551,11 @@ pub struct Config {
 }
 
 impl Config {
+    /// The mapping of a pad model (its own or the default).
+    pub fn pad_map(&self, model: &str) -> super::padmap::PadMap {
+        self.pads.get(model).cloned().unwrap_or_default()
+    }
+
     /// Platform config file path.
     pub fn path() -> PathBuf {
         config_dir().join("config.toml")

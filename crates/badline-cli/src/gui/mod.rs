@@ -18,6 +18,7 @@ pub mod geometry;
 pub mod hotkeys;
 pub mod keymap;
 pub mod mouse;
+pub mod padmap;
 pub mod pads;
 pub mod presented;
 pub mod report;
@@ -158,6 +159,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         pad_names: Vec::new(),
         menu_repeat: ui::menu::PadRepeat::default(),
         joy: [0; 2],
+        pad_keys: Vec::new(),
+        pad_pots: [[false; 2]; 2],
         warp: false,
         presents: 0,
         refresh_hz: None,
@@ -278,6 +281,10 @@ struct App {
     /// Held pad direction in the menu (auto-repeat).
     menu_repeat: ui::menu::PadRepeat,
     joy: [u8; 2],
+    /// C64 keys the pads hold (keymap target names, #15).
+    pad_keys: Vec<String>,
+    /// 2nd/3rd fire per port as last sent.
+    pad_pots: [[bool; 2]; 2],
     warp: bool,
     presents: u32,
     fps: f32,
@@ -609,23 +616,70 @@ impl App {
     }
 
     fn send_keys(&mut self) {
-        let s = self.keyboard.state();
+        let mut s = self.keyboard.state();
+        // Keys on pad buttons (#15) join the keyboard's.
+        for k in &self.pad_keys {
+            match keymap::parse_target(k) {
+                Some(Some(keymap::Mapped::Keys(a, b))) => {
+                    for k in std::iter::once(a).chain(b) {
+                        s.matrix[k.col as usize] |= 1 << k.row;
+                    }
+                }
+                Some(Some(keymap::Mapped::Restore)) => s.restore = true,
+                _ => {}
+            }
+        }
         self.send(Cmd::Keys(s.matrix, s.restore));
         self.send_joy(false);
     }
 
-    /// Joystick bits from the pads and the keyboard (numpad / Keyrah ports).
+    /// Joystick bits from the pads (their mapping, #15) and the keyboard (numpad /
+    /// Keyrah ports); pad keys and 2nd/3rd fire go out when they change.
     fn send_joy(&mut self, force: bool) {
         let mut joy = self.keyboard.state().joy;
+        let mut keys: Vec<String> = Vec::new();
+        let mut pots = [[false; 2]; 2];
         // While the menu is open the pads drive the menu, not the C64.
-        for n in 0..self.pad_names.len().min(2) {
-            if !self.ui.open {
-                joy[pads::port_of_pad(n, self.cfg.input.swap_ports)] |= self.pads.bits(n);
+        if !self.ui.open {
+            // Buttons bound to a hotkey stay hotkeys.
+            let hot: Vec<String> = hotkeys::Hot::ALL
+                .into_iter()
+                .map(|h| self.cfg.hotkeys.pad_button(h))
+                .filter(|b| !b.is_empty())
+                .collect();
+            let t = self.shared.epoch.elapsed().as_secs_f64();
+            for n in 0..self.pad_names.len().min(2) {
+                let map = self.cfg.pad_map(&self.pad_names[n]);
+                let (held, stick) = self.pads.held(n);
+                let held = held
+                    .into_iter()
+                    .filter(|b| !hot.iter().any(|h| h.eq_ignore_ascii_case(b)));
+                let out = padmap::eval(&map, held, stick, t);
+                let port = pads::port_of_pad(n, self.cfg.input.swap_ports);
+                joy[port] |= out.joy;
+                for p in 0..2 {
+                    pots[port][p] |= out.pot[p];
+                }
+                for k in out.keys {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
             }
         }
         if force || joy != self.joy {
             self.joy = joy;
             self.send(Cmd::Joy(joy));
+        }
+        for port in 0..2 {
+            if pots[port] != self.pad_pots[port] {
+                self.pad_pots[port] = pots[port];
+                self.send(Cmd::PotButtons(port, pots[port]));
+            }
+        }
+        if keys != self.pad_keys {
+            self.pad_keys = keys;
+            self.send_keys();
         }
     }
 
@@ -1189,7 +1243,18 @@ impl App {
     /// Gamepad buttons: binding capture, menu navigation (menu open: only the
     /// menu's own hotkey stays a hotkey) or hotkeys.
     fn pad_buttons(&mut self) {
-        for b in self.pads.take_pressed() {
+        let pressed = self.pads.take_pressed();
+        // Pad test on a pad page (#15): the pads only feed the test picture.
+        let moved = (0..self.pad_names.len()).any(|n| {
+            let (_, (x, y)) = self.pads.held(n);
+            x.hypot(y) > 0.2
+        });
+        if self.ui.open && self.ui.pad_testing(!pressed.is_empty() || moved) {
+            self.menu_repeat.update(None, Instant::now());
+            self.dirty = true;
+            return;
+        }
+        for b in pressed {
             self.confirm_mode();
             if let Some(h) = self.ui.capturing_pad() {
                 if let Some(name) = hotkeys::pad_button_name(b) {
@@ -2118,6 +2183,9 @@ impl App {
         } else {
             syscheck::checks(&facts)
         };
+        let pad_live: Vec<_> = (0..self.pad_names.len())
+            .map(|n| self.pads.held(n))
+            .collect();
         let view = View {
             checks: &checks,
             status: &status,
@@ -2127,6 +2195,7 @@ impl App {
             warp,
             paused,
             pads: &self.pad_names,
+            pad_live: &pad_live,
             message: message.as_ref().map(|(m, _)| m.as_str()),
             message_left: message
                 .as_ref()

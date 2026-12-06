@@ -116,6 +116,8 @@ pub enum Sub {
     Phone(usize),
     Hotkeys,
     Keymap,
+    /// Mapping of connected pad n (#15).
+    Pad(usize),
     /// Note of a saved state (id).
     Note(String),
 }

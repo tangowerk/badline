@@ -204,6 +204,8 @@ pub struct View<'a> {
     pub warp: bool,
     pub paused: bool,
     pub pads: &'a [String],
+    /// Held buttons (`padmap::BUTTONS` names) and left stick per connected pad.
+    pub pad_live: &'a [(Vec<&'static str>, (f32, f32))],
     pub message: Option<&'a str>,
     /// Seconds until the message expires (fade-out).
     pub message_left: f32,
@@ -239,6 +241,9 @@ pub struct Ui {
     pop_path: Option<PathBuf>,
     pop_state: Option<String>,
     hot_menu: Option<super::hotkeys::Hot>,
+    /// Pad test on a pad page: (pad, last pad input). While it runs the pad
+    /// drives only the test picture, not the menu.
+    pub(super) pad_test: Option<(usize, std::time::Instant)>,
     /// A binding capture just ended (its key must not act in the menu).
     capture_ended: bool,
     /// Letters typed in the file list (jump to the first match).
@@ -272,6 +277,7 @@ impl Ui {
             hot_menu: None,
             type_ahead: (String::new(), None),
             capture_ended: false,
+            pad_test: None,
             actions: Vec::new(),
             states: super::states_page::StatesPage::new(super::states::Store::new(
                 super::states::Store::default_dir(),
@@ -311,6 +317,19 @@ impl Ui {
     /// A pad step for the menu.
     pub fn nav(&mut self, n: menu::Nav) {
         self.menu.push(n);
+    }
+
+    /// The pad test runs: pad input stays out of the menu. `input` = the pad was
+    /// used this frame (keeps the test alive).
+    pub fn pad_testing(&mut self, input: bool) -> bool {
+        match &mut self.pad_test {
+            Some((_, t)) if input => {
+                *t = std::time::Instant::now();
+                true
+            }
+            Some(_) => true,
+            None => false,
+        }
     }
 
     pub fn prompting(&self) -> bool {

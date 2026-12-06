@@ -198,6 +198,10 @@ pub enum PotDevice {
         left: bool,
         right: bool,
     },
+    /// Extra joystick buttons on the POT lines (2nd fire = POTX, 3rd = POTY, M25):
+    /// a pressed button ties the line to +5 V, the SID count stays at 0; released
+    /// the line is open (verify on real HW – the common two-button wiring).
+    Buttons { pressed: [bool; 2] },
 }
 
 impl PotDevice {
@@ -223,6 +227,9 @@ impl PotDevice {
                 left: false,
                 right: false,
             },
+            "buttons" => PotDevice::Buttons {
+                pressed: [false; 2],
+            },
             _ => return None,
         })
     }
@@ -233,6 +240,7 @@ impl PotDevice {
             PotDevice::Paddles { .. } => "paddles",
             PotDevice::Mouse1351 { .. } => "mouse",
             PotDevice::Koala { .. } => "koala",
+            PotDevice::Buttons { .. } => "buttons",
         }
     }
 
@@ -246,6 +254,7 @@ impl PotDevice {
                 Some(64 + (((y & 63) as u8) << 1)),
             ],
             PotDevice::Koala { x, y, .. } => [Some(x), Some(y)],
+            PotDevice::Buttons { pressed } => pressed.map(|p| p.then_some(0)),
         }
     }
 
@@ -257,6 +266,7 @@ impl PotDevice {
             PotDevice::Paddles { fire, .. } => b(fire[0], JOY_LEFT) | b(fire[1], JOY_RIGHT),
             PotDevice::Mouse1351 { left, right, .. } => b(left, JOY_FIRE) | b(right, JOY_UP),
             PotDevice::Koala { left, right, .. } => b(left, JOY_LEFT) | b(right, JOY_RIGHT),
+            PotDevice::Buttons { .. } => 0,
         }
     }
 }
@@ -542,8 +552,9 @@ impl crate::state::Field for PotDevice {
             PotDevice::Paddles { .. } => 1,
             PotDevice::Mouse1351 { .. } => 2,
             PotDevice::Koala { .. } => 3,
+            PotDevice::Buttons { .. } => 4,
         };
-        let t = s.tag(tag, 4);
+        let t = s.tag(tag, 5);
         if s.loading() && t != tag {
             *self = match t {
                 0 => PotDevice::None,
@@ -557,11 +568,14 @@ impl crate::state::Field for PotDevice {
                     left: false,
                     right: false,
                 },
-                _ => PotDevice::Koala {
+                3 => PotDevice::Koala {
                     x: 0,
                     y: 0,
                     left: false,
                     right: false,
+                },
+                _ => PotDevice::Buttons {
+                    pressed: [false; 2],
                 },
             };
         }
@@ -584,6 +598,7 @@ impl crate::state::Field for PotDevice {
                 left.field(s);
                 right.field(s);
             }
+            PotDevice::Buttons { pressed } => pressed.field(s),
         }
     }
 }

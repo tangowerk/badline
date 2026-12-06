@@ -325,6 +325,9 @@ pub enum Cmd {
     Board(Board),
     Digiboost(bool),
     PortDevice(usize, badline_core::c64::input::PotDevice),
+    /// Pad 2nd/3rd fire on the POT lines of a port (only while no paddles, mouse
+    /// or Koala Pad is plugged in there).
+    PotButtons(usize, [bool; 2]),
     /// Captured host mouse (#20): motion in device units and buttons [left, right]
     /// for the device in a port (see `gui::mouse`).
     HostMouse(usize, (i32, i32), [bool; 2]),
@@ -1231,6 +1234,7 @@ impl Emu {
                 cmd,
                 Cmd::Keys(..)
                     | Cmd::Joy(_)
+                    | Cmd::PotButtons(..)
                     | Cmd::Pause(_)
                     | Cmd::SetDos(_)
                     | Cmd::Volume(_)
@@ -1433,6 +1437,21 @@ impl Emu {
             Cmd::PortDevice(port, dev) => {
                 self.setup.ports[port] = dev;
                 self.c64.set_port_device(port, dev);
+                Ok(())
+            }
+            Cmd::PotButtons(port, pressed) => {
+                use badline_core::c64::input::PotDevice;
+                if matches!(
+                    self.c64.port_device(port),
+                    PotDevice::None | PotDevice::Buttons { .. }
+                ) {
+                    let dev = if pressed == [false; 2] {
+                        PotDevice::None
+                    } else {
+                        PotDevice::Buttons { pressed }
+                    };
+                    self.c64.set_port_device(port, dev);
+                }
                 Ok(())
             }
             Cmd::HostMouse(port, motion, buttons) => {

@@ -176,3 +176,28 @@ fn saturated_device_is_open_in_parallel() {
     // U64: paddle B at 255 ∥ 1351 at 146 reads 146
     assert_eq!(pots(&mut m), (1, 146));
 }
+
+#[test]
+fn joystick_extra_buttons_pull_the_pot_lines() {
+    let Some(mut m) = parked() else { return };
+    m.set_port_device(
+        1,
+        PotDevice::Buttons {
+            pressed: [true, false],
+        },
+    );
+    select(&mut m, 0x80);
+    m.run_cycles(1100);
+    assert_eq!(pots(&mut m), (0x00, 0xFF), "2nd fire on POTX");
+    m.set_port_device(
+        1,
+        PotDevice::Buttons {
+            pressed: [false, true],
+        },
+    );
+    m.run_cycles(1100);
+    assert_eq!(pots(&mut m), (0xFF, 0x00), "3rd fire on POTY");
+    // no joystick line is touched (port 2 = CIA1 PA0-4, input pins high)
+    m.bus.write(0xDC02, 0x00);
+    assert_eq!(m.bus.read(0xDC00) & 0x1F, 0x1F);
+}

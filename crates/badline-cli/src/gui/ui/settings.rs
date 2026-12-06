@@ -647,8 +647,10 @@ impl Ui {
         match menu.sub() {
             Sub::Hotkeys => return self.hotkeys(r, menu, cfg),
             Sub::Keymap => return self.keymap_page(r, cfg),
+            Sub::Pad(n) => return self.pad_page(r, menu, cfg, v, n),
             _ => {}
         }
+        self.pad_test = None;
         r.section("JOYSTICKS");
         for port in 0..2 {
             let pad = (0..v.pads.len().min(2))
@@ -725,7 +727,13 @@ impl Ui {
             r.info("Gamepads", "none connected");
         }
         for (n, name) in v.pads.iter().enumerate() {
-            r.info(&format!("Pad {}", n + 1), name);
+            if r.go(
+                &format!("Pad {}", n + 1),
+                "Buttons, stick dead zone and autofire of this pad model.",
+                name,
+            ) {
+                menu.open(Sub::Pad(n));
+            }
         }
 
         r.section("KEYBOARD");
@@ -967,6 +975,240 @@ impl Ui {
         }
     }
 
+    /// Mapping of connected pad `n` (#15): live test, stick, autofire, one row per
+    /// button, the state hotkeys. Stored per pad model.
+    fn pad_page(&mut self, r: &mut Rows, menu: &mut Menu, cfg: &mut Config, v: &View, n: usize) {
+        use crate::gui::padmap::{self, PadFn};
+        let Some(model) = v.pads.get(n).cloned() else {
+            // Unplugged while its page was open.
+            self.pad_test = None;
+            menu.close_sub();
+            return;
+        };
+        if self
+            .pad_test
+            .is_some_and(|(p, t)| p != n || t.elapsed() > std::time::Duration::from_secs(3))
+        {
+            self.pad_test = None;
+        }
+        let (held, stick) = v.pad_live.get(n).cloned().unwrap_or_default();
+        let mut map = cfg.pad_map(&model);
+        let before = map.clone();
+        let port = crate::gui::pads::port_of_pad(n, cfg.input.swap_ports) + 1;
+        r.section(&format!("PAD {}", n + 1));
+        r.info("Model", &model);
+        r.info(
+            "Plays in",
+            &if n < 2 {
+                format!("port {port}")
+            } else {
+                "nothing (only two pads play)".into()
+            },
+        );
+
+        r.section("TEST");
+        let testing = self.pad_test.is_some();
+        if r.action(
+            "Test the pad",
+            "Press buttons and move the stick: the picture shows what the C64 \
+             gets. Ends 3 seconds after the last input, or with RETURN / ESC.",
+            if testing {
+                "testing … (pad input goes here)"
+            } else {
+                ""
+            },
+        ) {
+            self.pad_test = if testing {
+                None
+            } else {
+                Some((n, std::time::Instant::now()))
+            };
+        }
+        self.pad_picture(r, &map, &held, stick);
+
+        r.section("STICK AND AUTOFIRE");
+        if let Some(on) = r.toggle(
+            "Left stick",
+            "The left stick moves the joystick (8 directions), besides the d-pad.",
+            map.left_stick,
+        ) {
+            map.left_stick = on;
+        }
+        if let Some(d) = r.slider(
+            "Dead zone",
+            "How far the stick must move before the joystick reacts. Larger = calmer, \
+             smaller = quicker.",
+            map.deadzone as f32,
+            (5.0, 80.0, 5.0),
+            &format!("{} %", map.deadzone),
+        ) {
+            map.deadzone = d as u8;
+        }
+        if let Some(a) = r.slider(
+            "Autofire rate",
+            "Shots per second of the Autofire button.",
+            map.autofire as f32,
+            (2.0, 25.0, 1.0),
+            &format!("{} / s", map.autofire),
+        ) {
+            map.autofire = a as u8;
+        }
+
+        r.section("BUTTONS");
+        let fns = PadFn::all();
+        let mut labels: Vec<String> = vec!["—".into()];
+        labels.extend(fns.iter().map(PadFn::label));
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        for (name, _) in padmap::BUTTONS {
+            let hot = Hot::ALL
+                .into_iter()
+                .find(|&h| cfg.hotkeys.pad_button(h).eq_ignore_ascii_case(name));
+            let label = pad_button_label(name);
+            if let Some(h) = hot {
+                r.info_color(
+                    label,
+                    &format!("hotkey: {}", h.label()),
+                    super::menu::SECTION,
+                );
+                continue;
+            }
+            let cur = map
+                .function(name)
+                .and_then(|f| fns.iter().position(|x| *x == f))
+                .map_or(0, |i| i + 1);
+            if let Some(i) = r.choice(
+                label,
+                "←/→ chooses what this button does on the C64.",
+                &labels,
+                cur,
+            ) {
+                map.set(name, if i == 0 { None } else { Some(&fns[i - 1]) });
+            }
+        }
+
+        r.section("STATES ON THE PAD");
+        let mut names: Vec<&str> = vec!["—"];
+        names.extend(crate::gui::hotkeys::PAD_BUTTONS.iter().map(|b| b.0));
+        for (h, label, help) in [
+            (
+                Hot::SaveState,
+                "Save state",
+                "Pad button that saves the machine (for every pad; it stops being a \
+                 C64 button).",
+            ),
+            (
+                Hot::LoadState(1),
+                "Load newest state",
+                "Pad button that loads the newest saved state (for every pad).",
+            ),
+        ] {
+            let b = cfg.hotkeys.pad_button(h);
+            let cur = names
+                .iter()
+                .position(|x| x.eq_ignore_ascii_case(&b))
+                .unwrap_or(0);
+            if let Some(i) = r.choice(label, help, &names, cur) {
+                let b = if i == 0 { "" } else { names[i] };
+                cfg.hotkeys.set_pad(h, b.to_string());
+                self.config();
+            }
+        }
+
+        r.space();
+        if r.action(
+            "Back to the standard mapping",
+            "d-pad + left stick move, South fires, East jumps, West autofires, North \
+             is SPACE.",
+            "",
+        ) {
+            map = padmap::PadMap::default();
+        }
+        if map != before {
+            cfg.pads.insert(model, map);
+            self.config();
+        }
+    }
+
+    /// Live picture of a pad: stick with its dead zone, the joystick it gives and
+    /// the held buttons.
+    fn pad_picture(
+        &self,
+        r: &mut Rows,
+        map: &crate::gui::padmap::PadMap,
+        held: &[&'static str],
+        stick: (f32, f32),
+    ) {
+        use badline_core::c64::input::{JOY_DOWN, JOY_FIRE, JOY_LEFT, JOY_RIGHT, JOY_UP};
+        use egui::{Align2, FontId, Sense, Stroke, pos2, vec2};
+        let m = r.m;
+        let out = crate::gui::padmap::eval(map, held.iter().copied(), stick, 0.0);
+        let size = m.row * 3.0;
+        let (area, _) = r.ui.allocate_exact_size(
+            vec2(r.ui.available_width(), size + m.body * 0.6),
+            Sense::hover(),
+        );
+        let p = r.ui.painter().clone();
+        let c = pos2(area.left() + m.ch + size / 2.0, area.top() + size / 2.0);
+        let rad = size / 2.0;
+        p.circle_stroke(c, rad, Stroke::new(1.0, super::menu::LABEL));
+        p.circle_filled(c, rad * map.deadzone as f32 / 100.0, super::menu::LINE);
+        let dot = c + vec2(stick.0.clamp(-1.0, 1.0), -stick.1.clamp(-1.0, 1.0)) * rad;
+        p.circle_filled(dot, m.body * 0.3, super::menu::TEXT);
+        let font = FontId::new(m.body, super::menu::body_family());
+        let x = c.x + rad + m.ch * 3.0;
+        let dirs = [
+            (JOY_UP, "UP"),
+            (JOY_DOWN, "DOWN"),
+            (JOY_LEFT, "LEFT"),
+            (JOY_RIGHT, "RIGHT"),
+            (JOY_FIRE, "FIRE"),
+        ];
+        let mut joy: Vec<&str> = dirs
+            .iter()
+            .filter(|(b, _)| out.joy & b != 0)
+            .map(|d| d.1)
+            .collect();
+        if out.pot[0] {
+            joy.push("FIRE2");
+        }
+        if out.pot[1] {
+            joy.push("FIRE3");
+        }
+        let keys: Vec<String> = out.keys.iter().map(|k| format!("key {k}")).collect();
+        joy.extend(keys.iter().map(String::as_str));
+        let line = |y: f32, label: &str, value: &str| {
+            p.text(
+                pos2(x, y),
+                Align2::LEFT_TOP,
+                label,
+                font.clone(),
+                super::menu::LABEL,
+            );
+            p.text(
+                pos2(x + m.ch * 10.0, y),
+                Align2::LEFT_TOP,
+                value,
+                font.clone(),
+                TEXT,
+            );
+        };
+        let shown = |v: &[&str]| {
+            if v.is_empty() {
+                "—".to_string()
+            } else {
+                v.join(" ")
+            }
+        };
+        line(area.top(), "C64 gets", &shown(&joy));
+        let held_labels: Vec<&str> = held.iter().map(|b| pad_button_label(b)).collect();
+        line(area.top() + m.row, "Held", &shown(&held_labels));
+        line(
+            area.top() + m.row * 2.0,
+            "Stick",
+            &format!("{:+.2} {:+.2}", stick.0, stick.1),
+        );
+    }
+
     pub(super) fn tab_system(
         &mut self,
         r: &mut Rows,
@@ -1087,5 +1329,28 @@ impl Ui {
 
     pub(super) fn config(&mut self) {
         self.actions.push(Action::Config);
+    }
+}
+
+/// Menu name of a pad button (`padmap::BUTTONS` name).
+fn pad_button_label(name: &str) -> &str {
+    match name {
+        "Up" => "D-pad up",
+        "Down" => "D-pad down",
+        "Left" => "D-pad left",
+        "Right" => "D-pad right",
+        "South" => "South (A)",
+        "East" => "East (B)",
+        "West" => "West (X)",
+        "North" => "North (Y)",
+        "L1" => "L1 / LB",
+        "R1" => "R1 / RB",
+        "L2" => "L2 / LT",
+        "R2" => "R2 / RT",
+        "Select" => "Select / Back",
+        "Mode" => "Guide",
+        "LeftThumb" => "Left stick click",
+        "RightThumb" => "Right stick click",
+        n => n,
     }
 }

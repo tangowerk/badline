@@ -24,7 +24,8 @@ pub const MAGIC: [u8; 8] = *b"BLSTATE\x1a";
 /// model after loading).
 /// 5: sprite multicolor pair state after mid-sprite MxMC switches (`vic::SpPairs`).
 /// 6: modem (#77, chunk `MODM`).
-pub const FORMAT_VERSION: u32 = 6;
+/// 7: joystick extra buttons on the POT lines (`PotDevice::Buttons`, M25).
+pub const FORMAT_VERSION: u32 = 7;
 /// Oldest format that still loads; fields added since read as their default
 /// (see [`Snap::format`]).
 pub const MIN_FORMAT_VERSION: u32 = 2;

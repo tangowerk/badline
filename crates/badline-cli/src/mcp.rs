@@ -1272,9 +1272,15 @@ impl State {
                             right: false,
                         },
                     },
+                    Some("buttons") => match cur {
+                        PotDevice::Buttons { .. } => cur,
+                        _ => PotDevice::Buttons {
+                            pressed: [false; 2],
+                        },
+                    },
                     Some(d) => {
                         return Err(format!(
-                            "device must be none, paddles, mouse or koala, got {d}"
+                            "device must be none, paddles, mouse, koala or buttons, got {d}"
                         ));
                     }
                     None => cur,
@@ -1322,6 +1328,11 @@ impl State {
                         left = b("left").unwrap_or(left);
                         right = b("right").unwrap_or(right);
                         PotDevice::Koala { x, y, left, right }
+                    }
+                    PotDevice::Buttons { mut pressed } => {
+                        pressed[0] = b("button2").unwrap_or(pressed[0]);
+                        pressed[1] = b("button3").unwrap_or(pressed[1]);
+                        PotDevice::Buttons { pressed }
                     }
                 };
                 m.set_port_device(i, dev);
@@ -1801,8 +1812,8 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"press":{"type":"array","items":{"type":"string"}},"release":{"type":"array","items":{"type":"string"}},"tap":{"type":"array","items":{"type":"string"}},"hold_cycles":{"type":["string","integer"]},"release_all":{"type":"boolean"},"restore":{"type":"boolean"}}}},
         {"name":"joystick","description":"C64 joystick state for port 1 or 2 (default 2); directions not given are released. Optionally run `cycles`, then release=true lets go.",
          "inputSchema":{"type":"object","properties":{"port":{"type":"integer","enum":[1,2]},"up":{"type":"boolean"},"down":{"type":"boolean"},"left":{"type":"boolean"},"right":{"type":"boolean"},"fire":{"type":"boolean"},"cycles":{"type":["string","integer"]},"release":{"type":"boolean"}}}},
-        {"name":"port_device","description":"C64 POT devices in control port 1 or 2 (joysticks stay connected in parallel): device 'none', 'paddles' (a/b = positions 0-255, fire_a/fire_b = buttons on joystick Left/Right), 'mouse' (Commodore 1351 proportional mode: dx/dy move it in mouse steps, left = fire, right = Up) or 'koala' (Koala Pad: absolute x/y 0-255, left/right buttons). Fields not given keep their value; without `device` the current one is updated. The SID sees the POT lines of the ports CIA1 PA6 (port 1) / PA7 (port 2) select, one 512-cycle period late. Optionally runs `cycles`. Returns the device and POTX/POTY.",
-         "inputSchema":{"type":"object","properties":{"port":{"type":"integer","enum":[1,2]},"device":{"type":"string","enum":["none","paddles","mouse","koala"]},"a":{"type":"integer"},"b":{"type":"integer"},"fire_a":{"type":"boolean"},"fire_b":{"type":"boolean"},"dx":{"type":"integer"},"dy":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"left":{"type":"boolean"},"right":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
+        {"name":"port_device","description":"C64 POT devices in control port 1 or 2 (joysticks stay connected in parallel): device 'none', 'paddles' (a/b = positions 0-255, fire_a/fire_b = buttons on joystick Left/Right), 'mouse' (Commodore 1351 proportional mode: dx/dy move it in mouse steps, left = fire, right = Up), 'koala' (Koala Pad: absolute x/y 0-255, left/right buttons) or 'buttons' (joystick extra buttons: button2 = POTX, button3 = POTY; pressed reads 0). Fields not given keep their value; without `device` the current one is updated. The SID sees the POT lines of the ports CIA1 PA6 (port 1) / PA7 (port 2) select, one 512-cycle period late. Optionally runs `cycles`. Returns the device and POTX/POTY.",
+         "inputSchema":{"type":"object","properties":{"port":{"type":"integer","enum":[1,2]},"device":{"type":"string","enum":["none","paddles","mouse","koala","buttons"]},"button2":{"type":"boolean"},"button3":{"type":"boolean"},"a":{"type":"integer"},"b":{"type":"integer"},"fire_a":{"type":"boolean"},"fire_b":{"type":"boolean"},"dx":{"type":"integer"},"dy":{"type":"integer"},"x":{"type":"integer"},"y":{"type":"integer"},"left":{"type":"boolean"},"right":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
         {"name":"lightpen","description":"C64 light pen in control port 1: hold it at (x, y) in screenshot coordinates (same crop and scale as `screenshot`, defaults 'visible' and 2). It fires when the beam draws that pixel with luma level >= min_luma (0..32, default 8 = any color but black; 0 = always, like x64sc), latching $D013 = X/2, $D014 = line once per frame. kind: button wired to joystick 'up' (default), 'left', 'none', a POT line of port 1 ('potx'/'poty': pressed = count 0), or a device kind measured on x64sc 3.10: 'datel' (button Left, reports X+20 px / 5 lines up), 'magnum' (Magnum Light Phaser: trigger POTY, X+30 px / 10 lines up), 'stack' (Stack Light Rifle: trigger Left, X+20 px), 'inkwell' (button Left + button2 POTY, X+20 px); button=true/false presses it, button2 the Inkwell's second button. Fields not given keep their value; remove=true takes the pen away. Optionally runs `cycles`. Returns the pen and $D013/$D014/ILP.",
          "inputSchema":{"type":"object","properties":{"x":{"type":"integer"},"y":{"type":"integer"},"crop":{"type":"string","enum":["visible","full","window"]},"scale":{"type":"integer"},"kind":{"type":"string","enum":["up","left","none","potx","poty","datel","magnum","stack","inkwell"]},"button":{"type":"boolean"},"button2":{"type":"boolean"},"min_luma":{"type":"integer"},"remove":{"type":"boolean"},"cycles":{"type":["string","integer"]}}}},
         {"name":"write_memory","description":"Write bytes (hex string, e.g. 'A9 01 8D 00 04') through the CPU view (C64: RAM under ROMs, I/O registers when banked in).",
