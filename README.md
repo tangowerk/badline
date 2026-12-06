@@ -2,11 +2,11 @@
 
 A cycle-exact, modern C64 emulator written in Rust.
 
-> Status: **early development, tester builds until 1.0**. The CPU, memory
-> map, both CIAs, the VIC-II, the 1541 drive and the SID's digital part are cycle-exact
-> and run real software (games, demos, fast loaders) in a desktop window on Linux,
-> Windows and macOS. Missing: the 8580 filter, the SID's analog non-linearities and
-> NTSC.
+> Status: **early development, tester builds until 1.0**. The CPU, memory map,
+> both CIAs, the VIC-II (PAL 6569/8565, NTSC 6567R8/R56A/8562), the 1541 drive and
+> the SID (6581 and 8580, with filters and analog output stages fitted to real chips)
+> are cycle-exact and run real software (games, demos, fast loaders) in a desktop
+> window on Linux, Windows and macOS.
 
 ## Download
 
