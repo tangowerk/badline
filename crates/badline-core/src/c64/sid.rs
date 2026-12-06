@@ -1300,6 +1300,28 @@ impl Sid {
         self.value(reg, now).0
     }
 
+    /// The write-only registers $D400-$D418 as last written (snapshot export).
+    pub fn regs(&self) -> [u8; 25] {
+        let mut r = [0u8; 25];
+        for (i, v) in self.voices.iter().enumerate() {
+            let b = i * 7;
+            r[b..b + 7].copy_from_slice(&[
+                v.freq as u8,
+                (v.freq >> 8) as u8,
+                v.pw as u8,
+                (v.pw >> 8) as u8,
+                v.ctrl,
+                v.ad,
+                v.sr,
+            ]);
+        }
+        r[21] = (self.fc & 7) as u8;
+        r[22] = (self.fc >> 3) as u8;
+        r[23] = self.res_filt;
+        r[24] = self.mode_vol;
+        r
+    }
+
     /// Side-effect-free read (debugger): runs a copy up to `now`.
     pub fn peek(&self, reg: u8, now: u64) -> u8 {
         let mut copy = self.clone();

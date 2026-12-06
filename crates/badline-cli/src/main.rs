@@ -219,6 +219,10 @@ enum Cmd {
         /// machine as a savestate (.bls); resume it with --load-state.
         #[arg(long)]
         save_state: Option<PathBuf>,
+        /// After the run, save memory, chips and CPU as a startable EasyFlash
+        /// cartridge (.crt) that continues the program on any C64 (#58).
+        #[arg(long)]
+        save_snapshot_crt: Option<PathBuf>,
         /// After the run, watch the machine for --rip-frames more frames and rip what
         /// it shows and plays into this directory: character sets, bitmaps (Koala /
         /// hires), sprites (PNG + raw blocks) and the music as a PSID (`music.sid`).
@@ -560,6 +564,7 @@ fn main() -> ExitCode {
             modem,
             load_state,
             save_state,
+            save_snapshot_crt,
             rip,
             rip_frames,
         } => (|| {
@@ -612,6 +617,7 @@ fn main() -> ExitCode {
                         .and_then(badline_core::c64::modem::Interface::from_name),
                     load_state,
                     save_state,
+                    save_snapshot_crt,
                     vic,
                     video: video.map(|p| (p, crop.clone())),
                 },
@@ -907,6 +913,7 @@ struct DiskOpts {
     modem: Option<badline_core::c64::modem::Interface>,
     load_state: Option<PathBuf>,
     save_state: Option<PathBuf>,
+    save_snapshot_crt: Option<PathBuf>,
     vic: VicModel,
     /// `--video` file and the crop it records.
     video: Option<(PathBuf, String)>,
@@ -1037,6 +1044,17 @@ fn c64(
         println!("{line}");
     }
     eprintln!("{}", util::regs_line(&m.cpu));
+    if let Some(path) = &disk.save_snapshot_crt {
+        let mut s = m.clone();
+        badline_cli::snapcart::settle(&mut s);
+        let name = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let crt = badline_cli::snapcart::build(&s, &name)?;
+        std::fs::write(path, &crt).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("snapshot cartridge saved: {}", path.display());
+    }
     if let Some(path) = &disk.save_state {
         let data = m.save_state();
         std::fs::write(path, &data).map_err(|e| format!("{}: {e}", path.display()))?;

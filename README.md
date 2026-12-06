@@ -307,6 +307,7 @@ badline c64 --load-state s.bls --cycles 1000000 --screenshot out.png  # resume i
 badline sid tune.sid --song 2 --seconds 60 --wav out.wav     # play a SID tune headless
 badline c64 --disk demo.d64 --autoload --cycles 30000000 --rip out/  # rip graphics + music
 badline c64 --disk demo.d64 --autoload --cycles 30000000 --video demo.mp4  # record a video
+badline c64 --disk game.d64 --autoload --cycles 90000000 --save-snapshot-crt game.crt  # running program as a startable EasyFlash cartridge
 badline c64 --prg game.prg --cycles 9000000 --layers lay.png  # which layer each pixel is (border, background, foreground, sprite n)
 badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
 badline bench [--c64|--heavy]                               # speed vs PAL realtime

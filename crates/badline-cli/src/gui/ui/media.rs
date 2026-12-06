@@ -627,6 +627,15 @@ impl Ui {
         ) {
             self.emu(Cmd::SaveState);
         }
+        if r.action(
+            "Save as a cartridge",
+            "Writes memory, chips and CPU as a startable EasyFlash cartridge (.crt) into \
+             the screenshot folder – it runs on other emulators, an EasyFlash or an \
+             Ultimate too. Drives and tape are not part of it.",
+            "",
+        ) {
+            self.emu(Cmd::SnapCart(cfg.video.screenshot_dir()));
+        }
         if let Some(on) = r.toggle(
             "Continue where I left off",
             "Saves the machine when badline quits and resumes it at the next start.",

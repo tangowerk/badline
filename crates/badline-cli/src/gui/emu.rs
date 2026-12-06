@@ -449,6 +449,9 @@ pub enum Cmd {
     Setup(SetupCmd),
     /// Save the machine as a new entry of the state list.
     SaveState,
+    /// Snapshot cartridge (#58): the machine as a startable EasyFlash CRT in this
+    /// folder.
+    SnapCart(PathBuf),
     /// Run-ahead frames (#35, 0 = off).
     /// Run-ahead frames; `None` = automatic (#148).
     RunAhead(Option<u32>),
@@ -2199,6 +2202,22 @@ impl Emu {
                 self.shared
                     .notice("ripping: watching the next 10 s of the program…".to_string());
                 Ok(())
+            }
+            Cmd::SnapCart(dir) => {
+                // A copy settles at an instruction boundary; the running machine
+                // stays untouched.
+                let mut m = self.c64.clone();
+                crate::snapcart::settle(&mut m);
+                let path = recording_path(&dir, &self.program_name(), "").with_extension("crt");
+                crate::snapcart::build(&m, &self.program_name())
+                    .and_then(|crt| {
+                        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                        std::fs::write(&path, crt).map_err(|e| format!("{}: {e}", path.display()))
+                    })
+                    .map(|()| {
+                        self.shared
+                            .notice(format!("cartridge saved: {}", path.display()));
+                    })
             }
             Cmd::SaveState => self.save_state(false).map(|p| {
                 self.shared.notice(format!("state saved: {p}"));

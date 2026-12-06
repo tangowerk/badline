@@ -22,6 +22,7 @@ pub mod replay;
 pub mod rip;
 pub mod roms;
 pub mod screenshot;
+pub mod snapcart;
 pub mod terminal;
 pub mod testprogs;
 pub mod timing;
