@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Usage: gen.sh <version without v> <sha256 x86_64 tarball> <sha256 aarch64 tarball> <out dir>
-# Writes PKGBUILD and .SRCINFO for the AUR package badline-bin.
+# Writes PKGBUILD and .SRCINFO for the Arch package badline-bin (attached to
+# each GitHub release; not published in the AUR).
 set -euo pipefail
 ver=$1 x86=$2 arm=$3 out=$4
 here=$(cd "$(dirname "$0")" && pwd)

@@ -108,7 +108,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: AUR package files (badline-bin)
+      - name: Arch package files (badline-bin)
         run: |
           ver="${TAG#v}"
           sum() { sha256sum "dist/badline-${TAG}-$1-unknown-linux-gnu.tar.gz" | cut -d' ' -f1; }

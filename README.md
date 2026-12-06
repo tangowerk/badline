@@ -20,8 +20,8 @@ not signed:
   opens next to the emulator window.
 - **Linux**: install the package for your distribution – it puts badline into
   the app menu:
-  - **Arch Linux**: `badline-bin` from the AUR (`yay -S badline-bin`), or build
-    the `PKGBUILD` attached to each release with `makepkg -si`.
+  - **Arch Linux**: download the `PKGBUILD` attached to each release and run
+    `makepkg -si` in its folder (package `badline-bin`).
   - **Debian / Ubuntu**: `sudo apt install ./badline_<version>_amd64.deb` (`arm64`
     for ARM).
   - **Other distributions**: unpack the `.tar.gz` and start `badline` – it adds
