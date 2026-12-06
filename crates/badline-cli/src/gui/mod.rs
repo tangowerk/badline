@@ -763,8 +763,18 @@ impl App {
             setup::Outcome::Pokes(p) => self.send(Cmd::Setup(emu::SetupCmd::Poke(p))),
             setup::Outcome::Fullscreen => self.fullscreen(),
             setup::Outcome::Export => self.export_report(),
-            setup::Outcome::OpenFolder(d) => report::open_folder(&d),
+            setup::Outcome::OpenFolder(d) => self.show_path(&d),
             setup::Outcome::Leave => self.leave_setup(),
+        }
+    }
+
+    /// Show a file or folder in the file manager; without one, put its path on
+    /// the clipboard and say so.
+    fn show_path(&self, p: &std::path::Path) {
+        if !report::show_in_file_manager(p) {
+            self.egui_ctx.copy_text(p.display().to_string());
+            self.shared
+                .notice(format!("no file manager – path copied: {}", p.display()));
         }
     }
 
@@ -1870,7 +1880,7 @@ CPU threads: {}",
                     }
                 }
                 Action::FeedbackPackage(checks) => self.feedback_package(&checks),
-                Action::OpenFolder(dir) => report::open_folder(&dir),
+                Action::ShowFile(p) => self.show_path(&p),
                 Action::RestartNow => {
                     self.restart_exe = self.installed_exe.clone();
                     self.exit = true;

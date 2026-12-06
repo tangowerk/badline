@@ -399,21 +399,89 @@ pub fn write(
     Ok(path)
 }
 
-/// Open a folder in the desktop's file manager.
-pub fn open_folder(dir: &Path) {
-    let prog = if cfg!(windows) {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(prog).arg(dir).spawn();
+/// Show a file (selected) or a folder in the desktop's file manager. Returns
+/// false when there is none to ask (Linux without a FreeDesktop `FileManager1`
+/// service: `xdg-open` would hand folders to whatever claims them – a terminal on
+/// some desktops), so the caller can offer the path instead.
+pub fn show_in_file_manager(path: &Path) -> bool {
+    let folder = path.is_dir();
+    if cfg!(windows) {
+        let mut c = std::process::Command::new("explorer");
+        if folder {
+            c.arg(path);
+        } else {
+            c.arg(format!("/select,{}", path.display()));
+        }
+        return c.spawn().is_ok();
+    }
+    if cfg!(target_os = "macos") {
+        let mut c = std::process::Command::new("open");
+        if !folder {
+            c.arg("-R");
+        }
+        return c.arg(path).spawn().is_ok();
+    }
+    if !file_manager_on_dbus() {
+        return false;
+    }
+    let method = if folder { "ShowFolders" } else { "ShowItems" };
+    std::process::Command::new("dbus-send")
+        .args([
+            "--session",
+            "--type=method_call",
+            "--dest=org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            &format!("org.freedesktop.FileManager1.{method}"),
+            &format!("array:string:{}", file_uri(path)),
+            "string:",
+        ])
+        .spawn()
+        .is_ok()
+}
+
+/// A FreeDesktop file manager runs or can be started on the session bus.
+fn file_manager_on_dbus() -> bool {
+    ["ListNames", "ListActivatableNames"].iter().any(|m| {
+        std::process::Command::new("dbus-send")
+            .args([
+                "--session",
+                "--print-reply",
+                "--reply-timeout=1000",
+                "--dest=org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                &format!("org.freedesktop.DBus.{m}"),
+            ])
+            .output()
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stdout).contains("\"org.freedesktop.FileManager1\"")
+            })
+    })
+}
+
+/// `file://` URI with everything but unreserved characters and `/` escaped.
+fn file_uri(path: &Path) -> String {
+    let mut s = String::from("file://");
+    for b in path.to_string_lossy().bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_uris_escape_commas_and_spaces() {
+        assert_eq!(
+            file_uri(Path::new("/home/a b/x,y.zip")),
+            "file:///home/a%20b/x%2Cy.zip"
+        );
+    }
 
     #[test]
     fn serials_are_removed() {

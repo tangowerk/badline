@@ -1442,10 +1442,14 @@ impl Ui {
             self.actions.push(Action::FeedbackPackage(checks));
         }
         if let Some(Ok(p)) = &self.feedback_last
-            && let Some(dir) = p.parent()
-            && r.action("Show the package", "Opens its folder.", "")
+            && r.action(
+                "Show the package",
+                "Shows it in the file manager. Without one, its path goes to the \
+                 clipboard.",
+                "",
+            )
         {
-            self.actions.push(Action::OpenFolder(dir.to_path_buf()));
+            self.actions.push(Action::ShowFile(p.clone()));
         }
         if (!topics.is_empty() || !crashes.is_empty())
             && r.action(

@@ -172,7 +172,8 @@ pub enum Action {
     FeedbackPicture(PathBuf),
     /// Write the tester feedback ZIP (the system check lines as shown).
     FeedbackPackage(Vec<String>),
-    OpenFolder(PathBuf),
+    /// Show a file (selected) or folder in the file manager.
+    ShowFile(PathBuf),
     Quit,
 }
 
