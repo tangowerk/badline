@@ -14,6 +14,7 @@ use super::autoahead::AutoAhead;
 use super::autowarp::{self, AutoWarp};
 use super::rewind::Rewind;
 use badline_core::c64::C64;
+use badline_core::c64::debug::{Debugger, Stop};
 use badline_core::c64::kernal::ascii_to_petscii;
 use badline_core::c64::roms::Roms;
 use badline_core::c64::sid::{Board, SidModel};
@@ -34,6 +35,17 @@ use crate::util;
 /// Audio latency target (KC: ~20 ms).
 pub const AUDIO_LATENCY: Duration = Duration::from_millis(20);
 /// Cycles per paced chunk (~1 ms): input latency and pacing granularity.
+/// Inspector panel state in the emulation thread (#80/#81).
+struct Inspect {
+    dbg: Debugger,
+    /// RAM bytes held at a value (cheats), written before every chunk.
+    freeze: Vec<(u16, u8)>,
+    /// Why the debugger stopped the machine.
+    stop: Option<String>,
+    /// Pause at the end of the running frame.
+    frame_step: bool,
+}
+
 /// Cycles per debugger slice while a remote monitor client is connected.
 const BINMON_SLICE: u64 = 2_000;
 const CHUNK: u64 = 985;
@@ -266,6 +278,8 @@ pub struct Shared {
     /// Last error or notice (status line / title bar).
     pub message: Mutex<Option<(Instant, String)>>,
     pub status: Mutex<Status>,
+    /// Machine state for the inspector panel (#80/#81) while it is open.
+    pub debug: Mutex<Option<Arc<super::inspector::Snap>>>,
 }
 
 impl Shared {
@@ -288,6 +302,7 @@ impl Shared {
             busy: AtomicU32::new(0),
             message: Mutex::new(None),
             status: Mutex::new(Status::default()),
+            debug: Mutex::new(None),
         }
     }
 
@@ -406,6 +421,10 @@ pub enum Cmd {
     Mcp(String, Sender<crate::mcp::HttpResponse>),
     /// Remote monitor (#82): a client connected, sent a request or left.
     Binmon(crate::binmon::Event),
+    /// Inspector panel (#80/#81) open (the machine runs under its debugger) or closed.
+    Inspector(bool),
+    /// A request of the inspector panel.
+    Debug(super::inspector::DebugCmd),
     /// Keep the pitch when the speed follows the display (WSOLA time stretch
     /// instead of rate adjustment).
     KeepPitch(bool),
@@ -530,6 +549,9 @@ pub struct Emu {
     /// Remote monitor client (#82): protocol state and its outgoing channel. While
     /// connected the machine runs under its debugger.
     binmon: Option<(crate::binmon::Session, Sender<Vec<u8>>)>,
+    /// Inspector panel open (#80/#81): its debugger, frozen bytes, last stop.
+    inspect: Option<Inspect>,
+    debug_seq: u64,
     stretched: Vec<f32>,
     shared: Arc<Shared>,
     /// Frame being emulated (pacing schedule number) and the cycle it started at.
@@ -628,6 +650,8 @@ impl Emu {
             wsola: Wsola::new(),
             mcp: None,
             binmon: None,
+            inspect: None,
+            debug_seq: 0,
             stretched: Vec::new(),
             audio,
             rate,
@@ -995,6 +1019,35 @@ impl Emu {
             if !o.is_empty() {
                 let _ = out.send(o);
             }
+        } else if let Some(ins) = &mut self.inspect {
+            // Under the inspector's debugger: breakpoints pause the machine.
+            for &(a, v) in &ins.freeze {
+                self.c64.bus.ram[a as usize] = v;
+            }
+            let mut stop = None;
+            while n < max && self.c64.bus.vic.frame == frame {
+                let before = self.c64.cpu.cycles;
+                let st = ins.dbg.run(&mut self.c64, BINMON_SLICE.min(max - n));
+                n += self.c64.cpu.cycles - before;
+                if !matches!(st, Stop::Limit | Stop::Trap(_)) {
+                    stop = Some(st.describe());
+                    break;
+                }
+            }
+            let frame_done = self.c64.bus.vic.frame != frame;
+            if ins.frame_step && frame_done && stop.is_none() {
+                ins.frame_step = false;
+                stop = Some("frame done".into());
+            }
+            if let Some(why) = stop {
+                ins.frame_step = false;
+                ins.stop = Some(why.clone());
+                self.shared.paused.store(true, Ordering::Relaxed);
+                if why != "step done" && why != "frame done" {
+                    self.shared.notice(why);
+                }
+                self.publish_debug();
+            }
         } else {
             while n < max && self.c64.bus.vic.frame == frame {
                 self.c64.tick();
@@ -1307,7 +1360,9 @@ impl Emu {
                 super::hitbox::boxes(&super::geometry::frame_pixels(l, t), t.fb_width)
             })
         };
+        self.publish_debug();
         let mut frame = if self.ahead_frames() > 0
+            && self.inspect.is_none()
             && !self.warp
             && !self.rewinding
             && self.parked.is_none()
@@ -1454,6 +1509,130 @@ impl Emu {
             }
         }
         *self.shared.status.lock().unwrap() = s;
+    }
+
+    /// Publish the machine state for the inspector panel (when it is open).
+    fn publish_debug(&mut self) {
+        let Some(ins) = &self.inspect else {
+            return;
+        };
+        self.debug_seq += 1;
+        let c = &self.c64;
+        let mem: Box<[u8]> = (0..=0xFFFFu16).map(|a| c.bus.peek(a)).collect();
+        let mut vic = [0u8; 0x2F];
+        for (i, v) in vic.iter_mut().enumerate() {
+            *v = c.bus.io_peek(0xD000 + i as u16);
+        }
+        let len = ins.dbg.history().len();
+        let snap = super::inspector::Snap {
+            seq: self.debug_seq,
+            cpu: c.cpu,
+            line: c.bus.vic.line,
+            cycle: c.bus.vic.cycle,
+            mem,
+            ram: c.bus.ram[..].into(),
+            color: (0..0x400u16)
+                .map(|i| c.bus.io_peek(0xD800 + i) & 0x0F)
+                .collect(),
+            chargen: c.bus.roms.chargen[..].into(),
+            vic,
+            bank: c.bus.vic_bank(),
+            history: ins
+                .dbg
+                .history()
+                .skip(len.saturating_sub(64))
+                .copied()
+                .collect(),
+            breaks: ins
+                .dbg
+                .breaks()
+                .iter()
+                .map(|b| super::inspector::BreakInfo {
+                    id: b.id,
+                    kind: b.kind,
+                    from: b.from,
+                    to: b.to,
+                    enabled: b.enabled,
+                    text: b.describe(),
+                })
+                .collect(),
+            stopped: ins.stop.clone(),
+            remote: self.binmon.is_some(),
+            frozen: ins.freeze.clone(),
+        };
+        *self.shared.debug.lock().unwrap() = Some(Arc::new(snap));
+    }
+
+    /// Inspector panel requests (#80/#81).
+    fn debug_cmd(&mut self, c: super::inspector::DebugCmd) {
+        use super::inspector::DebugCmd as D;
+        let remote = self.binmon.is_some();
+        let Some(ins) = &mut self.inspect else {
+            return;
+        };
+        let paused = self.shared.paused.load(Ordering::Relaxed);
+        // Let the machine run (a step that ends by itself, or on).
+        let mut go = false;
+        match c {
+            D::Continue | D::Pause | D::StepInto | D::StepOver | D::StepOut | D::Frame
+                if remote => {}
+            D::Continue => go = true,
+            D::Pause => self.shared.paused.store(true, Ordering::Relaxed),
+            D::StepInto => {
+                self.shared.paused.store(true, Ordering::Relaxed);
+                let st = ins.dbg.step_into(&mut self.c64, 1);
+                ins.stop = (st != Stop::Step).then(|| st.describe());
+            }
+            D::StepOver => {
+                ins.dbg.begin_advance(1, true);
+                go = true;
+            }
+            D::StepOut => {
+                ins.dbg.begin_step_out(&self.c64);
+                go = true;
+            }
+            D::Frame => {
+                ins.frame_step = true;
+                go = true;
+            }
+            D::AddBreak(text) => match super::inspector::parse_break(&text)
+                .and_then(|(k, from, to, cond)| ins.dbg.add(k, from, to, cond.as_deref()))
+            {
+                Ok(_) => {}
+                Err(e) => self.shared.notice(format!("breakpoint: {e}")),
+            },
+            D::Toggle(id) => {
+                if let Some(b) = ins.dbg.get_mut(id) {
+                    b.enabled = !b.enabled;
+                }
+            }
+            D::Remove(id) => {
+                ins.dbg.remove(id);
+            }
+            D::Poke { addr, value, ram } => {
+                if ram {
+                    self.c64.bus.ram[addr as usize] = value;
+                } else {
+                    use badline_core::machine::Machine;
+                    self.c64.poke(addr, value);
+                }
+            }
+            D::Freeze(addr, value) => {
+                ins.freeze.retain(|f| f.0 != addr);
+                if let Some(v) = value {
+                    ins.freeze.push((addr, v));
+                    self.c64.bus.ram[addr as usize] = v;
+                }
+            }
+        }
+        if go {
+            ins.stop = None;
+            if paused {
+                self.shared.paused.store(false, Ordering::Relaxed);
+                self.rebase();
+            }
+        }
+        self.publish_debug();
     }
 
     /// Remote monitor (#82) traffic.
@@ -1848,6 +2027,28 @@ impl Emu {
             }
             Cmd::Binmon(ev) => {
                 self.binmon_event(ev);
+                Ok(())
+            }
+            Cmd::Inspector(on) => {
+                if on && self.inspect.is_none() {
+                    let mut dbg = Debugger::new();
+                    dbg.stop_on_trap = false;
+                    dbg.history_len = 1000;
+                    self.inspect = Some(Inspect {
+                        dbg,
+                        freeze: Vec::new(),
+                        stop: None,
+                        frame_step: false,
+                    });
+                    self.publish_debug();
+                } else if !on {
+                    self.inspect = None;
+                    *self.shared.debug.lock().unwrap() = None;
+                }
+                Ok(())
+            }
+            Cmd::Debug(c) => {
+                self.debug_cmd(c);
                 Ok(())
             }
             Cmd::Mcp(body, reply) => {

@@ -96,6 +96,8 @@ pub struct Renderer {
     /// Physical pixels at the bottom kept free for a panel (display setup): the
     /// picture fits into the rest.
     pub reserve_bottom: u32,
+    /// Width kept free at the right (inspector panel), physical pixels.
+    pub reserve_right: u32,
     /// GPU adapter (name, backend) and whether it is a software rasterizer.
     pub adapter: String,
     pub software: bool,
@@ -259,6 +261,7 @@ impl Renderer {
             smart: super::smartcrop::SmartCrop::new(),
             smart_seq: u64::MAX,
             reserve_bottom: 0,
+            reserve_right: 0,
         })
     }
 
@@ -367,7 +370,10 @@ impl Renderer {
         let crop = self.crop_f32();
         let (cw, ch) = (crop[2] as f64, crop[3] as f64);
         fit_picture(
-            self.config.width,
+            self.config
+                .width
+                .saturating_sub(self.reserve_right)
+                .max(self.config.width / 3),
             self.config
                 .height
                 .saturating_sub(self.reserve_bottom)

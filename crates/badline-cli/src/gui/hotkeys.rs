@@ -58,10 +58,12 @@ pub enum Hot {
     Degauss,
     /// Sprite hitboxes on / off (#94).
     Hitboxes,
+    /// Inspector panel on / off (#80/#81).
+    Inspector,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 38] = [
+    pub const ALL: [Hot; 39] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -78,6 +80,7 @@ impl Hot {
         Hot::CycleCrt,
         Hot::Degauss,
         Hot::Hitboxes,
+        Hot::Inspector,
         Hot::DisplaySetup,
         Hot::Bfi,
         Hot::Telemetry,
@@ -132,6 +135,7 @@ impl Hot {
             Hot::SaveReplay => "save_replay",
             Hot::Degauss => "degauss",
             Hot::Hitboxes => "hitboxes",
+            Hot::Inspector => "inspector",
             Hot::Rewind => "rewind",
             Hot::CycleRunAhead => "cycle_run_ahead",
             Hot::LoadState(n) => {
@@ -180,6 +184,7 @@ impl Hot {
             Hot::SaveReplay => "save the last seconds as video (replay)",
             Hot::Degauss => "degauss the CRT look",
             Hot::Hitboxes => "sprite hitboxes on / off",
+            Hot::Inspector => "inspector (debugger, memory, graphics, cheats) on / off",
             Hot::Rewind => "rewind (hold)",
             Hot::CycleRunAhead => "run-ahead frames (0-4)",
             Hot::LoadState(n) => {
@@ -229,6 +234,7 @@ impl Hot {
             Hot::SaveReplay => (&["Alt+Shift+V"], ""),
             Hot::Degauss => (&[], ""),
             Hot::Hitboxes => (&["Alt+H"], ""),
+            Hot::Inspector => (&["Alt+I"], ""),
             Hot::Rewind => (&["Alt+Left"], ""),
             Hot::CycleRunAhead => (&["Alt+A"], ""),
             Hot::LoadState(n) => {

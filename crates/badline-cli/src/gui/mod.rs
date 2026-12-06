@@ -18,6 +18,7 @@ pub mod feedback;
 pub mod geometry;
 pub mod hitbox;
 pub mod hotkeys;
+pub mod inspector;
 pub mod interlace;
 pub mod keymap;
 pub mod mouse;
@@ -147,6 +148,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     }
     let mut app = App {
         ui: Ui::new(&cfg),
+        inspector: inspector::Inspector::default(),
         session: session_overrides(&opts),
         file_cfg,
         cfg,
@@ -283,6 +285,8 @@ struct App {
     egui_ctx: egui::Context,
     egui: Option<egui_winit::State>,
     ui: Ui,
+    /// Inspector panel (#80/#81).
+    inspector: inspector::Inspector,
     keyboard: Keyboard,
     mods: ModifiersState,
     /// Key held for rewind (#49): its release ends rewinding, whatever modifiers.
@@ -1182,6 +1186,11 @@ impl App {
             Hot::Reset => self.send(Cmd::Reset),
             Hot::PowerCycle => self.power_cycle(),
             Hot::Degauss => self.degauss(),
+            Hot::Inspector => {
+                self.inspector.open = !self.inspector.open;
+                self.send(Cmd::Inspector(self.inspector.open));
+                self.dirty = true;
+            }
             Hot::Hitboxes => {
                 self.cfg.video.hitboxes = !self.cfg.video.hitboxes;
                 self.save_config();
@@ -1845,7 +1854,9 @@ CPU threads: {}",
             }
             return;
         }
-        let ui_keys = self.ui.open || self.rom_dialog.is_some();
+        let ui_keys = self.ui.open
+            || self.rom_dialog.is_some()
+            || (self.inspector.open && self.egui_ctx.egui_wants_keyboard_input());
         if let Some(h) = self
             .cfg
             .hotkeys
@@ -2492,6 +2503,13 @@ CPU threads: {}",
         let mut rom_act = None;
         let mut setup_clicks = Vec::new();
         let mut setup_h = 0.0;
+        let mut debug_cmds = Vec::new();
+        let debug_snap = if self.inspector.open {
+            self.shared.debug.lock().unwrap().clone()
+        } else {
+            None
+        };
+        let insp_palette = palette_rgb(&self.cfg.video.palette, status.model.is_ntsc());
         // egui may run the closure more than once per frame (multi-pass layout):
         // collect the actions of every pass.
         let out = self.egui_ctx.run_ui(raw, |ui| {
@@ -2503,6 +2521,20 @@ CPU threads: {}",
                     }
                 }
                 None => {
+                    if self.inspector.open {
+                        let screen = ctx.content_rect();
+                        let rect = egui::Rect::from_min_max(
+                            egui::pos2(screen.right() - inspector::WIDTH, screen.top()),
+                            screen.right_bottom(),
+                        );
+                        debug_cmds.extend(self.inspector.show(
+                            &ctx,
+                            rect,
+                            debug_snap.as_deref(),
+                            paused,
+                            &insp_palette,
+                        ));
+                    }
                     actions.extend(self.ui.show(&ctx, &mut self.cfg, &view));
                     if let (Some(m), Some(i)) = (&self.setup, &setup_info) {
                         let (clicks, h) = setup::panel(&ctx, m, i);
@@ -2522,8 +2554,13 @@ CPU threads: {}",
         {
             self.dirty = true;
         }
-        // The picture sits above the setup panel.
+        // The picture sits above the setup panel and left of the inspector.
         r.reserve_bottom = (setup_h * out.pixels_per_point).round() as u32;
+        r.reserve_right = if self.inspector.open {
+            (inspector::WIDTH * out.pixels_per_point).round() as u32
+        } else {
+            0
+        };
         let paint = video::UiPaint {
             prims: self.egui_ctx.tessellate(out.shapes, out.pixels_per_point),
             delta: out.textures_delta,
@@ -2656,6 +2693,9 @@ CPU threads: {}",
         for k in setup_clicks {
             self.setup_key(k);
         }
+        for c in debug_cmds {
+            self.send(Cmd::Debug(c));
+        }
         self.handle_actions(event_loop, actions);
     }
 }
@@ -2750,7 +2790,9 @@ impl ApplicationHandler for App {
         }
         // egui sees the mouse always, the keyboard only while it shows something
         // to type into.
-        let ui_keys = self.ui.open || self.rom_dialog.is_some();
+        let ui_keys = self.ui.open
+            || self.rom_dialog.is_some()
+            || (self.inspector.open && self.egui_ctx.egui_wants_keyboard_input());
         if let (Some(state), Some(r)) = (&mut self.egui, &self.renderer)
             && (ui_keys || !matches!(event, WindowEvent::KeyboardInput { .. }))
         {
