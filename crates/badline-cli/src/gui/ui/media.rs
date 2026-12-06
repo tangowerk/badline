@@ -402,6 +402,28 @@ impl Ui {
                 &format!("  {}", l.note.clone().unwrap_or_default()),
                 SECTION,
             ),
+            Some(l) if r.has_charset() => {
+                // As LIST shows it, in the C64's own character set.
+                if let Some(h) = &l.header {
+                    r.c64_line(&crate::gui::emu::header_line(h), &l.title, "", false);
+                } else {
+                    r.info_color("Disk name", &l.title, TEXT);
+                }
+                for e in &l.entries {
+                    if r.c64_line(
+                        &crate::gui::emu::list_line(e),
+                        &format!("\"{}\"", e.name),
+                        &format!("RETURN: LOAD\"{}\",{dev},1 and RUN.", e.name),
+                        true,
+                    ) == Act::Accept
+                    {
+                        load = Some(e.raw.clone());
+                    }
+                }
+                if let Some(f) = l.free {
+                    r.c64_line(&crate::gui::emu::free_line(f), "", "", false);
+                }
+            }
             Some(l) => {
                 r.info_color("Disk name", &l.title, TEXT);
                 for e in &l.entries {

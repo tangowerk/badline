@@ -480,6 +480,7 @@ impl App {
         let dir = self.rom_dir();
         match roms::load(&dir) {
             Ok(c64_roms) => {
+                self.ui.set_charset(&c64_roms.chargen);
                 let dos = roms::load_dos(&dir, roms::DriveModel::Ii).ok();
                 if dos.is_none() {
                     self.shared.notice(format!(

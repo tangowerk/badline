@@ -259,6 +259,9 @@ pub struct Ui {
     /// Pad test on a pad page: (pad, last pad input). While it runs the pad
     /// drives only the test picture, not the menu.
     pub(super) pad_test: Option<(usize, std::time::Instant)>,
+    /// Character ROM of the running machine and its texture (directory lists).
+    charset_rom: Option<Box<[u8; 0x1000]>>,
+    charset: Option<egui::TextureHandle>,
     /// A binding capture just ended (its key must not act in the menu).
     capture_ended: bool,
     /// Letters typed in the file list (jump to the first match).
@@ -293,6 +296,8 @@ impl Ui {
             type_ahead: (String::new(), None),
             capture_ended: false,
             pad_test: None,
+            charset_rom: None,
+            charset: None,
             actions: Vec::new(),
             states: super::states_page::StatesPage::new(super::states::Store::new(
                 super::states::Store::default_dir(),
@@ -327,6 +332,36 @@ impl Ui {
         if self.open {
             self.browser.refresh();
         }
+    }
+
+    /// The character ROM of the loaded ROM set (the C64's own glyphs for
+    /// directory listings; never shipped, read from the user's ROMs).
+    pub fn set_charset(&mut self, rom: &[u8; 0x1000]) {
+        self.charset_rom = Some(Box::new(*rom));
+        self.charset = None;
+    }
+
+    /// Texture of the upper case / graphics set: 16 × 16 glyphs of 8 × 8, white
+    /// on transparent (tinted when drawn).
+    fn charset_texture(&mut self, ctx: &egui::Context) -> Option<egui::TextureId> {
+        if self.charset.is_none() {
+            let rom = self.charset_rom.as_ref()?;
+            let mut img = egui::ColorImage::filled([128, 128], Color32::TRANSPARENT);
+            for code in 0..256usize {
+                for row in 0..8 {
+                    let bits = rom[code * 8 + row];
+                    for col in 0..8 {
+                        if bits & (0x80 >> col) != 0 {
+                            let (x, y) = ((code % 16) * 8 + col, (code / 16) * 8 + row);
+                            img.pixels[y * 128 + x] = Color32::WHITE;
+                        }
+                    }
+                }
+            }
+            self.charset =
+                Some(ctx.load_texture("c64-charset", img, egui::TextureOptions::NEAREST));
+        }
+        self.charset.as_ref().map(|t| t.id())
     }
 
     /// A pad step for the menu.
@@ -487,7 +522,9 @@ impl Ui {
             v.speed,
             v.fps
         );
+        let charset = self.charset_texture(ctx);
         let mut menu = std::mem::take(&mut self.menu);
+        menu.charset = charset;
         // Binding capture: the next key/button belongs to the binding.
         let blocked = self.capture.is_some()
             || self.map_capture.is_some()

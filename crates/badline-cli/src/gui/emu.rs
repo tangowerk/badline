@@ -89,6 +89,8 @@ pub struct DirEntry {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Listing {
     pub title: String,
+    /// Raw header of a disk image: name (16 bytes) + ID and DOS type (5 bytes).
+    pub header: Option<Vec<u8>>,
     pub entries: Vec<DirEntry>,
     pub free: Option<u16>,
     /// Why there is no listing (no disk, not decodable …).
@@ -1946,6 +1948,7 @@ impl Emu {
                 Storage::Image { img, .. } => image_listing(img),
                 Storage::Host(h) => Listing {
                     title: h.title.clone(),
+                    header: None,
                     entries: h
                         .files
                         .iter()
@@ -2304,6 +2307,7 @@ fn image_listing(img: &badline_core::vdrive::fs::Image) -> Listing {
     );
     Listing {
         title,
+        header: Some([&h[..16], &h[18..23]].concat()),
         entries: img
             .entries()
             .iter()
@@ -2329,6 +2333,74 @@ fn file_kind(t: u8) -> &'static str {
         .get(t as usize)
         .copied()
         .unwrap_or("???")
+}
+
+/// Screen code the C64 shows for a PETSCII byte printed in quote mode (LIST of a
+/// directory): control codes appear reversed.
+pub fn petscii_screen(b: u8) -> u8 {
+    match b {
+        0x00..=0x1F => b | 0x80,
+        0x20..=0x3F => b,
+        0x40..=0x5F => b - 0x40,
+        0x60..=0x7F => b - 0x20,
+        0x80..=0x9F => b + 0x40,
+        0xA0..=0xBF => b - 0x40,
+        0xC0..=0xFE => b - 0x80,
+        0xFF => 0x5E,
+    }
+}
+
+fn screen_text(s: &str) -> impl Iterator<Item = u8> + '_ {
+    s.bytes().map(|b| petscii_screen(b.to_ascii_uppercase()))
+}
+
+/// Header line of a LIST in screen codes: `0 "NAME" ID 2A`, reversed from the
+/// first quote like on the C64.
+pub fn header_line(h: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = screen_text("0 ").collect();
+    let mut rev = vec![b'"'];
+    rev.extend_from_slice(&h[..16.min(h.len())]);
+    rev.extend_from_slice(b"\" ");
+    rev.extend_from_slice(h.get(16..).unwrap_or_default());
+    out.extend(rev.iter().map(|&b| petscii_screen(b) | 0x80));
+    out
+}
+
+/// One directory line in screen codes, laid out like the 1541's LIST:
+/// blocks, the quoted name (up to its first $A0; the rest of the 16-byte field
+/// follows the closing quote, padding as spaces), splat, type, lock.
+pub fn list_line(e: &DirEntry) -> Vec<u8> {
+    let blocks = e.blocks.to_string();
+    let mut out: Vec<u8> = screen_text(&blocks).collect();
+    out.extend(std::iter::repeat_n(
+        0x20,
+        5usize.saturating_sub(blocks.len()).max(1),
+    ));
+    let mut field = e.raw.clone();
+    field.resize(16.max(field.len()), 0xA0);
+    let end = field.iter().position(|&b| b == 0xA0).unwrap_or(field.len());
+    out.push(0x22);
+    out.extend(field[..end].iter().map(|&b| petscii_screen(b)));
+    out.push(0x22);
+    out.extend(
+        field[end..]
+            .iter()
+            .map(|&b| if b == 0xA0 { 0x20 } else { petscii_screen(b) }),
+    );
+    let splat = e.kind.starts_with('*');
+    let lock = e.kind.ends_with('<');
+    let kind = e.kind.trim_start_matches('*').trim_end_matches('<');
+    out.push(if splat { 0x2A } else { 0x20 });
+    out.extend(screen_text(kind));
+    if lock {
+        out.push(0x3C);
+    }
+    out
+}
+
+/// `664 BLOCKS FREE.` in screen codes.
+pub fn free_line(n: u16) -> Vec<u8> {
+    screen_text(&format!("{n} BLOCKS FREE.")).collect()
 }
 
 /// PETSCII (uppercase/graphics set) → readable text; $A0 padding becomes a space.
@@ -2542,6 +2614,27 @@ mod tests {
     fn petscii_names_and_load_typing() {
         assert_eq!(petscii_name(b"HELLO WORLD"), "HELLO WORLD");
         assert_eq!(petscii_name(&[0xC1, 0x42, 0xA0, 0x05]), "AB ?");
+        // LIST layout in screen codes
+        let e = DirEntry {
+            blocks: 103,
+            raw: b"GAME\xa0\xa0X".to_vec(),
+            name: String::new(),
+            kind: "*PRG<".into(),
+        };
+        let line = list_line(&e);
+        assert_eq!(line.len(), 5 + 18 + 5);
+        assert_eq!(&line[..6], &[0x31, 0x30, 0x33, 0x20, 0x20, 0x22]);
+        assert_eq!(&line[6..11], &[0x07, 0x01, 0x0D, 0x05, 0x22]);
+        assert_eq!(line[13], 0x18, "bytes after the first $A0 follow the quote");
+        assert_eq!(&line[23..], &[0x2A, 0x10, 0x12, 0x07, 0x3C]);
+        assert_eq!(petscii_screen(0xB0), 0x70);
+        assert_eq!(petscii_screen(0xC1), 0x41);
+        assert_eq!(petscii_screen(0x12), 0x92, "RVS ON shows as reversed R");
+        assert_eq!(
+            header_line(b"DISK\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0\xa0AB\xa02A")[2],
+            0xA2
+        );
+        assert_eq!(free_line(664)[..3], [0x36, 0x36, 0x34]);
         assert_eq!(
             petscii_display(&[0x41, 0xC1, 0xA0, 0xB0, 0xC0, 0xAE, 0x5C, 0x12, 0xFF]),
             "A♠ ┌─┐£·π"

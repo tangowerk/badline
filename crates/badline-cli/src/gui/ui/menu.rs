@@ -164,6 +164,9 @@ pub struct Menu {
     scroll: bool,
     /// Letters typed this frame (type-ahead in lists).
     pub typed: String,
+    /// The C64 character set (upper case / graphics, 16 × 16 glyphs) from the
+    /// loaded character ROM, for directory listings.
+    pub charset: Option<egui::TextureId>,
 }
 
 impl Default for Menu {
@@ -193,6 +196,7 @@ impl Menu {
             peek_until: None,
             scroll: false,
             typed: String::new(),
+            charset: None,
         }
     }
 
@@ -371,6 +375,9 @@ enum Kind<'a> {
     Go(&'a str),
     /// A list entry (file, state, phone book entry), optional thumbnail.
     Item(&'a str, Option<(egui::TextureId, Vec2)>),
+    /// A line of C64 screen codes in the C64 character set (focusable or not);
+    /// rows are exactly one character high, so graphics join up like on the C64.
+    C64(&'a [u8], bool),
     /// Not focusable.
     Info(&'a str, Color32),
 }
@@ -442,6 +449,8 @@ pub struct Rows<'u> {
     pub peek: bool,
     edit: &'u mut Option<Edit>,
     label_w: f32,
+    /// Character set texture and the glyph size (whole pixels).
+    c64: Option<(egui::TextureId, f32)>,
 }
 
 /// Footer hint of the focused row.
@@ -516,12 +525,15 @@ impl<'u> Rows<'u> {
     /// The generic row.
     fn row(&mut self, label: &str, help: &str, kind: Kind, enabled: bool) -> Act {
         let m = self.m;
-        let focusable = enabled && !matches!(kind, Kind::Info(..));
+        let focusable = enabled && !matches!(kind, Kind::Info(..) | Kind::C64(_, false));
         let thumb_h = match &kind {
             Kind::Item(_, Some((_, s))) => s.y + m.body * 0.5,
             _ => 0.0,
         };
-        let h = m.row.max(thumb_h);
+        let h = match (&kind, self.c64) {
+            (Kind::C64(..), Some((_, side))) => side,
+            _ => m.row.max(thumb_h),
+        };
         let width = self.ui.available_width();
         let (rect, _) = self.ui.allocate_exact_size(vec2(width, h), Sense::hover());
         let index = self.count;
@@ -627,6 +639,22 @@ impl<'u> Rows<'u> {
                 }
                 value_text = v.to_string();
             }
+            Kind::C64(codes, _) => {
+                if let Some((tex, side)) = self.c64 {
+                    let c = if focused { SCREEN } else { TEXT };
+                    for (i, &code) in codes.iter().enumerate() {
+                        let r = Rect::from_min_size(
+                            pos2(lx + i as f32 * side, rect.top()),
+                            vec2(side, side),
+                        );
+                        let uv = Rect::from_min_size(
+                            pos2((code % 16) as f32 / 16.0, (code / 16) as f32 / 16.0),
+                            vec2(1.0 / 16.0, 1.0 / 16.0),
+                        );
+                        p.image(tex, r, uv, c);
+                    }
+                }
+            }
             _ => {
                 text(lx, label, lc);
             }
@@ -680,7 +708,7 @@ impl<'u> Rows<'u> {
                 Kind::Choice(_) | Kind::Slider(..) => Hint::Change,
                 Kind::Action(_) => Hint::Run,
                 Kind::Go(_) => Hint::Open,
-                Kind::Item(..) => Hint::Item { more: false },
+                Kind::Item(..) | Kind::C64(..) => Hint::Item { more: false },
                 Kind::Info(..) => Hint::None,
             };
         }
@@ -762,6 +790,17 @@ impl<'u> Rows<'u> {
     /// A row that opens a sub-page (`summary` next to the arrow).
     pub fn go(&mut self, label: &str, help: &str, summary: &str) -> bool {
         self.row(label, help, Kind::Go(summary), true) == Act::Accept
+    }
+
+    /// Whether the C64 character set is there (`c64_line` draws nothing without).
+    pub fn has_charset(&self) -> bool {
+        self.c64.is_some()
+    }
+
+    /// A line in the C64 character set (screen codes); `label` = its text for the
+    /// peek strip. Focusable lines act like list entries.
+    pub fn c64_line(&mut self, codes: &[u8], label: &str, help: &str, focusable: bool) -> Act {
+        self.row(label, help, Kind::C64(codes, focusable), true)
     }
 
     /// A list entry: Accept, More (when `more`) or nothing.
@@ -1120,6 +1159,13 @@ pub fn frame(
                         peek: false,
                         edit: &mut edit,
                         label_w,
+                        c64: menu.charset.map(|t| {
+                            // Whole multiples of 8 pixels, about 1.5 × the body font
+                            // (11 px per step) – C64 capitals are 7 of 8 pixels.
+                            let ppp = ctx.pixels_per_point();
+                            let k = (m.body * ppp / 11.0 * 1.5).round().max(1.0);
+                            (t, 8.0 * k / ppp)
+                        }),
                     };
                     page(&mut rows, menu);
                     help = std::mem::take(&mut rows.help);
