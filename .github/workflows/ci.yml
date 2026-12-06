@@ -23,6 +23,20 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy -p badline-cli --no-default-features --all-targets -- -D warnings
 
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3,cargo-about@0.8.4
+      - run: cargo fetch --locked
+      # Only licenses that fit badline's MIT/Apache-2.0 release (deny.toml).
+      - run: cargo deny check licenses
+      # THIRD-PARTY-LICENSES.txt must match Cargo.lock (regenerate with gen.sh).
+      - run: packaging/licenses/gen.sh --check
+
   test:
     strategy:
       fail-fast: false

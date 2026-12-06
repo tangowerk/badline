@@ -35,6 +35,7 @@ package() {
   install -Dm644 "$root/crates/badline-cli/assets/icon/badline-256.png" "\$pkgdir/usr/share/icons/hicolor/256x256/apps/badline.png"
   install -Dm644 "$root/LICENSE-MIT" "\$pkgdir/usr/share/licenses/badline-bin/LICENSE-MIT"
   install -Dm644 "$root/LICENSE-APACHE" "\$pkgdir/usr/share/licenses/badline-bin/LICENSE-APACHE"
+  install -Dm644 "$root/THIRD-PARTY-LICENSES.txt" "\$pkgdir/usr/share/licenses/badline-bin/THIRD-PARTY-LICENSES.txt"
 }
 PKG
 (cd "$work" && makepkg -f --noconfirm >/dev/null)

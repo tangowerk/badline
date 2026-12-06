@@ -176,6 +176,8 @@ pub enum Action {
     FeedbackPackage(Vec<String>),
     /// Show a file (selected) or folder in the file manager.
     ShowFile(PathBuf),
+    /// Write the third-party license texts to the data folder and open them.
+    OpenLicenses,
     Quit,
 }
 

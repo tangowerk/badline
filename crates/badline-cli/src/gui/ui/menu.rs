@@ -123,6 +123,8 @@ pub enum Sub {
     Topic(usize),
     /// Note of a saved state (id).
     Note(String),
+    /// Third-party licenses (SYSTEM).
+    Licenses,
 }
 
 #[derive(Clone, Debug)]

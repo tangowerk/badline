@@ -386,6 +386,8 @@ enum Cmd {
         #[arg(long, hide = true)]
         pretend: Option<String>,
     },
+    /// Print the licenses of the third-party components built into badline.
+    Licenses,
     /// Serve the MCP endpoint (streamable HTTP).
     Mcp {
         #[arg(long, default_value = "127.0.0.1:6464")]
@@ -615,6 +617,10 @@ fn main() -> ExitCode {
             dry_run,
             pretend,
         } => run_update(check, dry_run, pretend.as_deref()),
+        Cmd::Licenses => {
+            print!("{}", badline_cli::licenses::TEXT);
+            Ok(())
+        }
         Cmd::Roms { action, dir } => {
             let dir = roms::resolve_dir(dir.as_deref());
             match action {

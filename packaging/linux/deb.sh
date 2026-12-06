@@ -15,10 +15,14 @@ install -Dm644 "$root/packaging/linux/badline.desktop" "$d/usr/share/application
 install -Dm644 "$root/crates/badline-cli/assets/icon/badline.svg" "$d/usr/share/icons/hicolor/scalable/apps/badline.svg"
 install -Dm644 "$root/crates/badline-cli/assets/icon/badline-256.png" "$d/usr/share/icons/hicolor/256x256/apps/badline.png"
 install -d "$d/usr/share/doc/badline"
+install -m644 "$root/THIRD-PARTY-LICENSES.txt" "$d/usr/share/doc/badline/THIRD-PARTY-LICENSES.txt"
 {
   echo "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/"
   echo "Upstream-Name: badline"
   echo "Source: https://github.com/tangowerk/badline"
+  echo "Comment: The binary contains third-party open-source components (Rust crates,"
+  echo " OpenH264, fonts); their licenses are in"
+  echo " /usr/share/doc/badline/THIRD-PARTY-LICENSES.txt."
   echo
   echo "Files: *"
   echo "License: MIT or Apache-2.0"

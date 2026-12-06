@@ -8,6 +8,7 @@ pub mod fastloaders;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod koala;
+pub mod licenses;
 pub mod mcp;
 pub mod modem_net;
 pub mod record;

@@ -1892,6 +1892,16 @@ CPU threads: {}",
                 }
                 Action::FeedbackPackage(checks) => self.feedback_package(&checks),
                 Action::ShowFile(p) => self.show_path(&p),
+                Action::OpenLicenses => {
+                    let p = config::data_dir().join("THIRD-PARTY-LICENSES.txt");
+                    let res = std::fs::create_dir_all(config::data_dir())
+                        .and_then(|()| std::fs::write(&p, crate::licenses::TEXT));
+                    match res {
+                        Err(e) => self.shared.notice(format!("licenses not written: {e}")),
+                        Ok(()) if !report::open_file(&p) => self.show_path(&p),
+                        Ok(()) => {}
+                    }
+                }
                 Action::RestartNow => {
                     self.restart_exe = self.installed_exe.clone();
                     self.exit = true;

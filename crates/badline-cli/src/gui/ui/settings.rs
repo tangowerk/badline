@@ -1237,6 +1237,7 @@ impl Ui {
         match _menu.sub() {
             Sub::Feedback => return self.feedback_page(r, _menu, v),
             Sub::Topic(i) => return self.topic_page(r, _menu, v, i),
+            Sub::Licenses => return self.licenses_page(r),
             _ => {}
         }
         if crate::gui::feedback::tester_mode() {
@@ -1286,6 +1287,14 @@ impl Ui {
 
         r.section("BADLINE");
         r.info("Version", crate::update::CURRENT);
+        if r.go(
+            "Licenses",
+            "badline is free software (MIT or Apache-2.0). This page lists the licenses \
+             of the open-source components built into it.",
+            "MIT / Apache-2.0",
+        ) {
+            _menu.open(Sub::Licenses);
+        }
         let busy = matches!(
             self.update,
             UpdateView::Checking | UpdateView::Installing(_)
@@ -1359,6 +1368,34 @@ impl Ui {
             "",
         ) {
             self.request_quit(v.status);
+        }
+    }
+
+    /// Licenses of badline and of the components built into it.
+    fn licenses_page(&mut self, r: &mut Rows) {
+        use crate::licenses;
+        r.section("LICENSES");
+        r.info("badline", "MIT or Apache-2.0");
+        r.info("Built in", licenses::components());
+        if r.action(
+            "Open the full texts",
+            "Writes THIRD-PARTY-LICENSES.txt into badline's data folder and opens it. \
+             The release archives contain the same file; `badline licenses` prints it.",
+            "",
+        ) {
+            self.actions.push(Action::OpenLicenses);
+        }
+        r.note(
+            "badline may be used, copied, changed and passed on freely. The components \
+             built into it (among them the OpenH264 video encoder by Cisco and the fonts \
+             Press Start 2P and Departure Mono) come under their own open-source \
+             licenses, whose notices travel with the program. The Commodore ROMs are \
+             not part of badline.",
+            TEXT,
+        );
+        r.section("LICENSE TEXTS PER KIND");
+        for (name, n) in licenses::kinds() {
+            r.note(&format!("{n:>4}  {name}"), TEXT);
         }
     }
 

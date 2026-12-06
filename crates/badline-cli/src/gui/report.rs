@@ -439,6 +439,19 @@ pub fn show_in_file_manager(path: &Path) -> bool {
         .is_ok()
 }
 
+/// Open a file with the desktop's default application. False when there is no
+/// opener to ask.
+pub fn open_file(path: &Path) -> bool {
+    let mut c = if cfg!(windows) {
+        std::process::Command::new("explorer")
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+    } else {
+        std::process::Command::new("xdg-open")
+    };
+    c.arg(path).spawn().is_ok()
+}
+
 /// A FreeDesktop file manager runs or can be started on the session bus.
 fn file_manager_on_dbus() -> bool {
     ["ListNames", "ListActivatableNames"].iter().any(|m| {

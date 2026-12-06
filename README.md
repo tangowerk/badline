@@ -366,3 +366,9 @@ when the evidence says so:
 
 Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option.
+
+The program contains third-party open-source components (Rust crates, the
+OpenH264 video encoder by Cisco, the fonts Press Start 2P and Departure Mono).
+Their licenses are listed in [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt),
+which the release archives and packages ship; in badline see **SYSTEM →
+Licenses** or run `badline licenses`.
