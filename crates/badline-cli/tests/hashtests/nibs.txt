@@ -1,0 +1,24 @@
+# NIB/NBZ smoke frames: C64PP dumps of protected disks, local in testdata/nib/,
+# never committed; checked by eye 2026-12-04. Real mechanics (seeded): Cyan 2 resets
+# on the constant zeros an ideal drive reads in unformatted areas.
+@root ../../../../testdata/nib
+# fat track
+archon-ii | archon_iiea_1985pal.nbz | 400M | 06c7606b8822cb17 | drive=real
+# Securispeed
+bubble-bobble-firebird | bubble_bobblefirebird_1987pal.nbz | 150M | a3d8cd38aa3a34c3 | drive=real
+# V-Max 3
+bubble-bobble-taito | bubble_bobbletaito_1988vmax3.nbz | 250M | 371caf99921261f1 | drive=real
+# sync lengths
+color-me | color_memindscape_1985.nbz | 150M | 83eea9676538d819 | drive=real
+# V-Max 2
+defender-of-the-crown | defender_of_the_crown_s1cinemaware_1987vmax2.nbz | 150M | 8c0585c6ef6db7d5 | drive=real
+# Rainbow Arts
+denaris | denaris_s1rainbow_arts_1988pal.nbz | 150M | 1a174134f7eb44db | drive=real
+# Cyan 2
+golden-axe | golden_axe_s1probe_1989cyan2pal.nbz | 150M | fa6ae105ec4f26e9 | drive=real
+# Cyan 1
+krakout | krakoutgremlin_1987palcyan1.nbz | 150M | 8bd9652801ffb05c | drive=real
+# weak bits
+last-ninja-iii | last_ninja_iii_s1system_3_1991pal.nbz | 150M | 3c0139a88ec7971f | drive=real
+# Radwar
+turrican-ii | turrican_ii_s1rainbow_arts_1991.nbz | 150M | 971211b63fd8a181 | drive=real

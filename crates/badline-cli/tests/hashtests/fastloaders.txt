@@ -1,0 +1,27 @@
+# Fast-loader demos as frame-hash spec – the same runs as `badline fastloaders`
+# (see fastloaders.rs; images local in testdata/fastloaders/, never committed).
+@root ../../../../testdata/fastloaders
+# 1m-lightyears (Krill, CSDb 17292)
+1m-lightyears | krill/1000000M.D64 | 80M | 6584d52fe411a895 | keys=90M:1
+1m-lightyears | krill/1000000M.D64 | 120M | 3f043bba7d844409 | keys=90M:1
+1m-lightyears | krill/1000000M.D64 | 200M | 6fc09572dd8feb8a | keys=90M:1
+# shards-of-fancy (Spindle (pre-1.0), CSDb 117358)
+shards-of-fancy | spindle/shards.d64 | 60M | 1b108e8f9d0e0cec
+shards-of-fancy | spindle/shards.d64 | 120M | 78cc6ee6cd7e1fb8
+shards-of-fancy | spindle/shards.d64 | 200M | cd8294d8ee8e8685
+# honey (Bitfire, CSDb 162542)
+honey | bitfire/honey.d64 | 60M | 150cde8748b26a1c
+honey | bitfire/honey.d64 | 120M | 8ca05735b6563eb0
+honey | bitfire/honey.d64 | 200M | 74929ae89373ebaa
+# omg-got-balls (Sparkle (pre-1.0), CSDb 175653)
+omg-got-balls | sparkle/omg.d64 | 60M | 2c77f0f6a420385f
+omg-got-balls | sparkle/omg.d64 | 120M | 48cb9ae8fe9c8df3
+omg-got-balls | sparkle/omg.d64 | 200M | aae58238e25eb31a
+# hessian (Covert Bitops, CSDb 162632)
+hessian | cadaver/hessian.d64 | 60M | 1052a99d511a995a
+hessian | cadaver/hessian.d64 | 120M | 1052a99d511a995a
+hessian | cadaver/hessian.d64 | 200M | 520a7ee67178f0fe
+# bunnies-in-trouble (Dreamload (unverified), CSDb 99816)
+bunnies-in-trouble | dreamload/bunnies.d64 | 60M | 88b0ec6e23af2ccf
+bunnies-in-trouble | dreamload/bunnies.d64 | 120M | db0b04c445ba9601
+bunnies-in-trouble | dreamload/bunnies.d64 | 200M | 82e15bd25f31b7db

@@ -359,14 +359,68 @@ enum Cmd {
         filter: Vec<String>,
         #[arg(long, default_value = "testdata/fastloaders")]
         root: PathBuf,
-        #[arg(long, default_value = "crates/badline-cli/tests/fastloaders-ref.txt")]
+        /// Reference hashes: a frame-hash spec (`badline hashtest --update` rewrites it).
+        #[arg(
+            long,
+            default_value = "crates/badline-cli/tests/hashtests/fastloaders.txt"
+        )]
         refs: PathBuf,
         /// Screenshots go here as `<name>-<cycle>M.png`.
         #[arg(long, default_value = "target/fastloaders")]
         out: PathBuf,
-        /// Rewrite the reference hashes of the selected demos.
+        #[arg(long)]
+        roms: Option<PathBuf>,
+    },
+    /// Test dashboard: run the VICE testprogs (vs the baseline) and the frame-hash
+    /// specs, write one HTML page with regressions, fixes, every result and the trend
+    /// over earlier runs. Exit status 1 on regressions.
+    Dashboard {
+        /// Only tests whose id contains one of these substrings (such runs are not
+        /// added to the history).
+        filter: Vec<String>,
+        /// Suites to run: testprogs, hashtests.
+        #[arg(long, value_delimiter = ',', default_value = "testprogs,hashtests")]
+        suites: Vec<String>,
+        /// Page (index.html), images and history.jsonl go here.
+        #[arg(long, default_value = "target/dashboard")]
+        out: PathBuf,
+        /// testprogs checkout.
+        #[arg(long, default_value = "testdata/testprogs")]
+        root: PathBuf,
+        #[arg(
+            long,
+            default_value = "crates/badline-cli/tests/testprogs-baseline.txt"
+        )]
+        baseline: PathBuf,
+        /// Frame-hash specs (default: every *.txt in crates/badline-cli/tests/hashtests).
+        #[arg(long)]
+        spec: Vec<PathBuf>,
+        /// Do not add this run to the history.
+        #[arg(long)]
+        no_history: bool,
+        #[arg(long)]
+        jobs: Option<usize>,
+        #[arg(long)]
+        roms: Option<PathBuf>,
+    },
+    /// Frame-hash tests: run the cases of spec files and compare the frame hashes.
+    /// Spec lines: `<name> | <file> | <cycle> | <hash or -> [| <options>]`, `@root
+    /// <dir>`; options `machine=<preset> sid=8580 cia=new keys=<cycle>:<text>
+    /// entry=<n> song=<n> drive=real`; cycles like `40M`.
+    Hashtest {
+        /// Spec files (default: every *.txt in crates/badline-cli/tests/hashtests).
+        specs: Vec<PathBuf>,
+        /// Only cases whose name contains one of these substrings (repeatable).
+        #[arg(long)]
+        filter: Vec<String>,
+        /// Write the measured hashes into the spec files.
         #[arg(long)]
         update: bool,
+        /// Frames of mismatching shots (all shots with --update) go here as PNG.
+        #[arg(long, default_value = "target/hashtest")]
+        out: PathBuf,
+        #[arg(long)]
+        jobs: Option<usize>,
         #[arg(long)]
         roms: Option<PathBuf>,
     },
@@ -712,14 +766,42 @@ fn main() -> ExitCode {
                 }
                 print!("{}", analyse(&recs, skip));
             }),
+        Cmd::Dashboard {
+            filter,
+            suites,
+            out,
+            root,
+            baseline,
+            spec,
+            no_history,
+            jobs,
+            roms,
+        } => dashboard_cmd(&DashboardArgs {
+            filter,
+            suites,
+            out,
+            root,
+            baseline,
+            spec,
+            no_history,
+            jobs,
+            roms,
+        }),
+        Cmd::Hashtest {
+            specs,
+            filter,
+            update,
+            out,
+            jobs,
+            roms,
+        } => hashtest_cmd(&specs, &filter, update, &out, jobs, roms.as_deref()),
         Cmd::Fastloaders {
             filter,
             root,
             refs,
             out,
-            update,
             roms,
-        } => fastloaders_cmd(&filter, &root, &refs, &out, update, roms.as_deref()),
+        } => fastloaders_cmd(&filter, &root, &refs, &out, roms.as_deref()),
         Cmd::Testprogs {
             filter,
             root,
@@ -1572,20 +1654,338 @@ fn testprogs_cmd(a: &TestprogsArgs) -> Result<(), String> {
     Ok(())
 }
 
+struct DashboardArgs {
+    filter: Vec<String>,
+    suites: Vec<String>,
+    out: PathBuf,
+    root: PathBuf,
+    baseline: PathBuf,
+    spec: Vec<PathBuf>,
+    no_history: bool,
+    jobs: Option<usize>,
+    roms: Option<PathBuf>,
+}
+
+fn dashboard_cmd(a: &DashboardArgs) -> Result<(), String> {
+    use badline_cli::dashboard::{self as db, Item, Report, Status};
+    use badline_cli::{hashtest as ht, testprogs as tp};
+    for s in &a.suites {
+        if !matches!(s.as_str(), "testprogs" | "hashtests") {
+            return Err(format!("unknown suite {s} (testprogs, hashtests)"));
+        }
+    }
+    let wants = |id: &str| a.filter.is_empty() || a.filter.iter().any(|f| id.contains(f.as_str()));
+    let rom_dir = roms::resolve_dir(a.roms.as_deref());
+    let c64_roms = roms::load(&rom_dir)?;
+    let dos = roms::load_dos(&rom_dir, roms::DriveModel::Ii).ok();
+    let workers = a
+        .jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let img = a.out.join("img");
+    // Images of the previous run must not linger next to the new page.
+    let _ = std::fs::remove_dir_all(&img);
+    for d in [&img, &a.out.join("good")] {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let safe = |id: &str| id.replace(['/', ':', '+', '#', '@', '\\', ' '], "_");
+    let t = Instant::now();
+    let mut report = Report {
+        time: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        commit: std::process::Command::new("git")
+            .args(["describe", "--always", "--dirty"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default(),
+        ..Report::default()
+    };
+    if a.suites.iter().any(|s| s == "testprogs") {
+        let suite = "testprogs".to_string();
+        match tp::load_list(&a.root) {
+            Err(e) => report.items.push(Item {
+                suite,
+                id: a.root.display().to_string(),
+                status: Status::Skipped,
+                detail: format!("{e} (cargo xtask fetch)"),
+                image: None,
+                before: None,
+            }),
+            Ok(entries) => {
+                let runnable: Vec<tp::Entry> = entries
+                    .into_iter()
+                    .filter(|e| e.unsupported().is_none() && wants(&e.id))
+                    .collect();
+                let baseline = tp::Baseline::load(&a.baseline)?;
+                let booted = tp::boot(c64_roms.clone(), dos.clone())?;
+                eprintln!("testprogs: {} tests on {workers} threads…", runnable.len());
+                let images = std::sync::Mutex::new(Vec::new());
+                let runs = tp::run_all(&booted, &a.root, &runnable, workers, |e, run| {
+                    if !run.outcome.passed()
+                        && let Some((ours, reference)) = &run.frames
+                        && let Ok(png) = tp::diff_png(ours, reference)
+                    {
+                        let rel = format!("img/testprogs-{}.png", safe(&e.id));
+                        if std::fs::write(a.out.join(&rel), png).is_ok() {
+                            images.lock().unwrap().push((e.id.clone(), rel));
+                        }
+                    }
+                });
+                let images = images.into_inner().unwrap();
+                for (e, run) in runnable.iter().zip(&runs) {
+                    let known = baseline.entries.get(&e.id);
+                    let (status, detail) = match (run.outcome.passed(), known) {
+                        (true, Some((_, why))) => (Status::Fixed, format!("baseline: {why}")),
+                        (true, None) => (Status::Pass, String::new()),
+                        (false, Some((tag, why))) => (
+                            Status::Known,
+                            format!("{} ({}: {why})", tp::describe(run).trim(), tag.as_str()),
+                        ),
+                        (false, None) => (
+                            Status::Regressed,
+                            format!("{} {}", run.outcome.label(), tp::describe(run).trim()),
+                        ),
+                    };
+                    report.items.push(Item {
+                        suite: suite.clone(),
+                        id: e.id.clone(),
+                        status,
+                        detail,
+                        image: images.iter().find(|i| i.0 == e.id).map(|i| i.1.clone()),
+                        before: None,
+                    });
+                }
+            }
+        }
+    }
+    if a.suites.iter().any(|s| s == "hashtests") {
+        // All specs' runs in one pool: the long tape runs bound the wall time.
+        let mut cases: Vec<(String, String, ht::Case)> = Vec::new();
+        for spec in hashtest_specs(&a.spec)? {
+            let stem = spec
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            for c in ht::load(&spec)?.into_iter().filter(|c| wants(&c.name)) {
+                cases.push((format!("frame hashes: {stem}"), stem.clone(), c));
+            }
+        }
+        eprintln!("frame hashes: {} runs…", cases.len());
+        let only: Vec<ht::Case> = cases.iter().map(|c| c.2.clone()).collect();
+        let results = ht::run_all(&only, &c64_roms, dos.as_ref(), workers);
+        for ((suite, stem, c), r) in cases.iter().zip(results) {
+            match r {
+                Err(e) => report.items.push(Item {
+                    suite: suite.clone(),
+                    id: c.name.clone(),
+                    status: if e.starts_with("missing") {
+                        Status::Skipped
+                    } else {
+                        Status::Regressed
+                    },
+                    detail: e,
+                    image: None,
+                    before: None,
+                }),
+                Ok(shots) => {
+                    for s in &shots {
+                        let id = format!("{}@{}", c.name, s.cycle);
+                        let status = match s.want {
+                            _ if s.ok() => Status::Pass,
+                            None => Status::New,
+                            Some(_) => Status::Regressed,
+                        };
+                        // Passing shots refresh the "last good" picture a regression is
+                        // shown against.
+                        let name = format!("{}-{}.png", safe(stem), ht::shot_name(c, s.cycle));
+                        let good = format!("good/{name}");
+                        let (mut image, mut before) = (None, None);
+                        if status == Status::Pass {
+                            std::fs::write(a.out.join(&good), ht::png(s)?)
+                                .map_err(|e| e.to_string())?;
+                        } else {
+                            let rel = format!("img/{name}");
+                            std::fs::write(a.out.join(&rel), ht::png(s)?)
+                                .map_err(|e| e.to_string())?;
+                            image = Some(rel);
+                            before = a.out.join(&good).exists().then_some(good);
+                        }
+                        report.items.push(Item {
+                            suite: suite.clone(),
+                            id,
+                            status,
+                            detail: match s.want {
+                                Some(w) if w != s.hash => {
+                                    format!("frame {:016x}, expected {w:016x}", s.hash)
+                                }
+                                _ => format!("frame {:016x}", s.hash),
+                            },
+                            image,
+                            before,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    report.seconds = t.elapsed().as_secs_f64();
+    let hist_path = a.out.join("history.jsonl");
+    let hist = db::parse_history(&std::fs::read_to_string(&hist_path).unwrap_or_default());
+    let page = a.out.join("index.html");
+    std::fs::write(&page, db::render_html(&report, &hist)).map_err(|e| e.to_string())?;
+    if a.filter.is_empty() && !a.no_history {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&hist_path)
+            .and_then(|mut f| writeln!(f, "{}", report.history_line()))
+            .map_err(|e| format!("{}: {e}", hist_path.display()))?;
+    }
+    for i in report
+        .items
+        .iter()
+        .filter(|i| i.status == Status::Regressed)
+    {
+        println!("REGRESSED {} {} {}", i.suite, i.id, i.detail);
+    }
+    for i in report.items.iter().filter(|i| i.status == Status::Fixed) {
+        println!("FIXED     {} {}", i.suite, i.id);
+    }
+    println!(
+        "dashboard: {} pass, {} regressed, {} fixed, {} known, {} new, {} skipped, {:.0} s → {}",
+        report.count(Status::Pass),
+        report.count(Status::Regressed),
+        report.count(Status::Fixed),
+        report.count(Status::Known),
+        report.count(Status::New),
+        report.count(Status::Skipped),
+        report.seconds,
+        page.display()
+    );
+    match report.count(Status::Regressed) {
+        0 => Ok(()),
+        n => Err(format!("{n} regressions")),
+    }
+}
+
+/// Spec files of the frame-hash suite: the given ones or the bundled folder.
+fn hashtest_specs(specs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    if !specs.is_empty() {
+        return Ok(specs.to_vec());
+    }
+    let dir = Path::new("crates/badline-cli/tests/hashtests");
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "txt"))
+        .collect();
+    v.sort();
+    Ok(v)
+}
+
+fn hashtest_cmd(
+    specs: &[PathBuf],
+    filter: &[String],
+    update: bool,
+    out: &Path,
+    jobs: Option<usize>,
+    roms_dir: Option<&Path>,
+) -> Result<(), String> {
+    use badline_cli::hashtest as ht;
+    let rom_dir = roms::resolve_dir(roms_dir);
+    let c64_roms = roms::load(&rom_dir)?;
+    let dos = roms::load_dos(&rom_dir, roms::DriveModel::Ii).ok();
+    let workers =
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let t = Instant::now();
+    let (mut bad, mut skipped, mut total) = (0, 0, 0);
+    for spec in hashtest_specs(specs)? {
+        let cases: Vec<ht::Case> = ht::load(&spec)?
+            .into_iter()
+            .filter(|c| filter.is_empty() || filter.iter().any(|f| c.name.contains(f.as_str())))
+            .collect();
+        if cases.is_empty() {
+            continue;
+        }
+        println!("{}:", spec.display());
+        let results = ht::run_all(&cases, &c64_roms, dos.as_ref(), workers);
+        let mut done = Vec::new();
+        for (c, r) in cases.iter().zip(&results) {
+            match r {
+                Err(e) if e.starts_with("missing") => {
+                    skipped += 1;
+                    println!("  SKIP     {} ({e})", c.name);
+                }
+                Err(e) => {
+                    bad += 1;
+                    println!("  ERROR    {}: {e}", c.name);
+                }
+                Ok(shots) => {
+                    for s in shots {
+                        total += 1;
+                        let label = match s.want {
+                            _ if s.ok() => "OK",
+                            None => "NEW",
+                            Some(_) => {
+                                bad += 1;
+                                "DIFF"
+                            }
+                        };
+                        println!("  {label:<8} {}@{} {:016x}", c.name, s.cycle, s.hash);
+                        if update || !s.ok() {
+                            let name = format!("{}.png", ht::shot_name(c, s.cycle));
+                            std::fs::write(out.join(name), ht::png(s)?)
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    done.push((c, shots.as_slice()));
+                }
+            }
+        }
+        if update && !done.is_empty() {
+            let text = std::fs::read_to_string(&spec).map_err(|e| e.to_string())?;
+            std::fs::write(&spec, ht::update(&text, &done)).map_err(|e| e.to_string())?;
+            println!("  updated {}", spec.display());
+        }
+    }
+    eprintln!(
+        "hashtest: {total} shots, {bad} mismatches/errors, {skipped} skipped, {:.1} s",
+        t.elapsed().as_secs_f64()
+    );
+    if bad > 0 && !update {
+        return Err(format!(
+            "{bad} mismatches/errors (frames in {})",
+            out.display()
+        ));
+    }
+    Ok(())
+}
+
 fn fastloaders_cmd(
     filter: &[String],
     root: &Path,
     refs: &Path,
     out: &Path,
-    update: bool,
     roms_dir: Option<&Path>,
 ) -> Result<(), String> {
     use badline_cli::fastloaders as fl;
     let rom_dir = roms::resolve_dir(roms_dir);
     let c64_roms = roms::load(&rom_dir)?;
     let dos = roms::load_dos(&rom_dir, roms::DriveModel::Ii)?;
-    let old = std::fs::read_to_string(refs).unwrap_or_default();
-    let known = fl::parse_refs(&old);
+    let known: Vec<(String, u64, Option<u64>)> = badline_cli::hashtest::load(refs)?
+        .into_iter()
+        .flat_map(|c| {
+            c.shots
+                .iter()
+                .map(|s| (c.name.clone(), s.0, s.1))
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let demos: Vec<&fl::Demo> = fl::DEMOS
         .iter()
         .filter(|d| filter.is_empty() || filter.iter().any(|f| d.name.contains(f.as_str())))
@@ -1602,7 +2002,6 @@ fn fastloaders_cmd(
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    let mut lines: Vec<String> = Vec::new();
     let mut bad = 0;
     for (d, res) in demos.iter().zip(results) {
         match res {
@@ -1618,7 +2017,7 @@ fn fastloaders_cmd(
                     let want = known
                         .iter()
                         .find(|(n, c, _)| n == d.name && *c == s.cycle)
-                        .map(|k| k.2);
+                        .and_then(|k| k.2);
                     let label = match want {
                         Some(h) if h == s.hash => "OK",
                         Some(_) => {
@@ -1628,7 +2027,6 @@ fn fastloaders_cmd(
                         None => "NEW",
                     };
                     println!("{label:<8} {name} ({}) {:016x}", d.loader, s.hash);
-                    lines.push(format!("{}@{} {:016x}", d.name, s.cycle, s.hash));
                 }
             }
         }
@@ -1638,23 +2036,11 @@ fn fastloaders_cmd(
         demos.len(),
         t.elapsed().as_secs_f64()
     );
-    if update {
-        // Keep the entries of demos that were not run.
-        let mut all: Vec<String> = known
-            .iter()
-            .filter(|(n, _, _)| !demos.iter().any(|d| d.name == n))
-            .map(|(n, c, h)| format!("{n}@{c} {h:016x}"))
-            .collect();
-        all.extend(lines);
-        all.sort();
-        let text = format!(
-            "# Fast-loader smoke test screenshots (`badline fastloaders --update`): <demo>@<cycle> <FNV-1a of the 384x272 frame>\n{}\n",
-            all.join("\n")
-        );
-        std::fs::write(refs, text).map_err(|e| e.to_string())?;
-        println!("updated {}", refs.display());
-    } else if bad > 0 {
-        return Err(format!("{bad} mismatches/errors"));
+    if bad > 0 {
+        return Err(format!(
+            "{bad} mismatches/errors (new references: badline hashtest {} --update)",
+            refs.display()
+        ));
     }
     Ok(())
 }

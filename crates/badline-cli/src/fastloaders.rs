@@ -1,7 +1,8 @@
 //! Fast-loader smoke tests: freely distributed CSDb releases with common IRQ loaders,
 //! autoloaded on a true-drive 1541 with reproducible mechanics
 //! ([`MechConfig::ideal`]). Screenshots at fixed absolute cycles (counted from power-on)
-//! are hashed and compared against `tests/fastloaders-ref.txt`; the reference hashes
+//! are hashed and compared against `tests/hashtests/fastloaders.txt` (a frame-hash spec,
+//! run by `badline hashtest` and `tests/hashtests.rs` too); the reference hashes
 //! were recorded by badline and checked once against x64sc frames at the same cycles
 //! (`cargo xtask fastloaders-vice`: same demo part, no crash – exact pixel equality is
 //! out of reach because x64sc's autostart types LOAD at a different cycle).
@@ -129,23 +130,6 @@ pub fn run(root: &Path, demo: &Demo, roms: Roms, dos: DosRom) -> Result<Vec<Shot
         });
     }
     Ok(shots)
-}
-
-/// Reference hashes: `<name>@<cycle> <hash hex>` per line.
-pub fn parse_refs(text: &str) -> Vec<(String, u64, u64)> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| {
-            let (key, h) = l.split_once(' ')?;
-            let (name, cycle) = key.split_once('@')?;
-            Some((
-                name.to_string(),
-                cycle.parse().ok()?,
-                u64::from_str_radix(h.trim(), 16).ok()?,
-            ))
-        })
-        .collect()
 }
 
 /// Indexed PNG of a 384×272 frame (Pepto palette, like the testprogs references).

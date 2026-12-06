@@ -7,9 +7,11 @@
 pub mod archive;
 pub mod audio;
 pub mod binmon;
+pub mod dashboard;
 pub mod fastloaders;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod hashtest;
 pub mod koala;
 pub mod licenses;
 pub mod mcp;

@@ -1,8 +1,0 @@
-# Cartridge smoke test frames (`BADLINE_CARTS_UPDATE=1 cargo test -p badline-cli --test carts -- --nocapture`): <image>@<cycle> <FNV-1a of the frame>
-sbb/SBB16K.crt@30000000 19c96c0416625f1f
-4kgames/4KGames.crt@30000000 e5cb03e3ca36be4f
-galaga2021/Galaga2021_MD.crt@30000000 833d5d1ee955cee9
-galaga2021/Galaga2021_Ocean.crt@30000000 606c146c48f65bc7
-petalpanic/petalpete_ef.crt@30000000 c1cfbb50b0b27bcb
-wilde/ONS-Wilde.crt@30000000 ea88275e9dbe60c3
-rr38p/rr38ppal.crt@30000000 590da5d059f5562a

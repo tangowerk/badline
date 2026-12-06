@@ -304,6 +304,8 @@ badline c64 --disk demo.d64 --autoload --cycles 30000000 --video demo.mp4  # rec
 badline c64 --prg game.prg --cycles 9000000 --layers lay.png  # which layer each pixel is (border, background, foreground, sprite n)
 badline run prog.bin --load '$0000' --pc '$0400' [--trace]   # bare 6510 machine
 badline bench [--c64|--heavy]                               # speed vs PAL realtime
+badline dashboard                                            # run the test suites, HTML report in target/dashboard
+badline hashtest my.txt [--update]                           # frame-hash tests: name | file | cycle | hash
 badline mcp                                                  # MCP server on 127.0.0.1:6464/mcp
 badline --mcp [ADDR]                                         # window + MCP on its machine
 badline monitor [file] [--listen ADDR] [--warp]              # remote monitor for IDEs (VICE protocol), headless
@@ -316,7 +318,8 @@ badline --binmon [ADDR] [file]                               # window + remote m
 over streamable HTTP (localhost only). It runs a C64 when ROMs are available,
 otherwise the bare 6510 machine. Tools: `machine_reset`, `load_file` (PRG, disk
 images, CRT, T64, TAP, SID tunes), `screen_text`, `screenshot`, `vic_state`,
-`sid_state`, `audio`, `rip` (asset ripper), `disk`, `cart`, `tape`, `state`
+`sid_state`, `audio`, `rip` (asset ripper), `frame_hash`, `hashtest` (frame-hash
+specs on machines of their own), `disk`, `cart`, `tape`, `state`
 (savestates to files or named in-memory slots), `type_text`, `keys`, `joystick`, `port_device`, `lightpen`,
 `write_memory`, `read_memory` (also drive RAM), `get_registers`, `set_registers`,
 `step`, `run`, `breakpoints`, `disassemble`, `debug` (watchpoints on reads/writes,
@@ -390,8 +393,12 @@ when the evidence says so:
 - **Bit-identity hashes**: performance work must leave audio, frames and RAM of a
   long benchmark run bit for bit unchanged.
 - **Smoke tests with real software**: fast-loader demos, tape turbo loaders,
-  cartridges and copy-protected disk originals run headless against reference
-  frames.
+  cartridges, NTSC demos and copy-protected disk originals run headless against
+  reference frames (frame-hash specs, `badline hashtest`).
+- **Test dashboard**: `badline dashboard` runs the testprogs and every frame-hash
+  spec and writes one HTML page – regressions with screenshot diffs (or last good |
+  now), tests that started passing, all results per suite and the trend over
+  earlier runs; it exits with an error on any regression.
 
 ## License
 

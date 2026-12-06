@@ -764,6 +764,80 @@ impl State {
                     "wrote {path}: {seconds:.2} s mono {rate} Hz, peak {peak:.3}, rms {rms:.3}"
                 ));
             }
+            "frame_hash" => {
+                let m = self.m.c64()?;
+                let frames = a.get("frames").map(num).transpose()?.unwrap_or(0);
+                let target = m.bus.vic.frame + frames.min(1000);
+                while m.bus.vic.frame < target {
+                    m.tick();
+                }
+                let frame = crate::testprogs::current_frame(m);
+                let h = crate::fastloaders::hash(&frame);
+                let mut out = format!(
+                    "frame {h:016x} at cycle {} (visible {}x{}, colour indices)\n",
+                    m.cpu.cycles,
+                    m.bus.vic.timing().visible_w,
+                    m.bus.vic.timing().visible_h
+                );
+                if let Some(want) = a.get("expect").and_then(Value::as_str) {
+                    let want = u64::from_str_radix(want.trim(), 16)
+                        .map_err(|_| format!("expect: bad hash {want:?}"))?;
+                    out.push_str(if want == h { "matches\n" } else { "DIFFERS\n" });
+                }
+                return Ok(out);
+            }
+            "hashtest" => {
+                // Runs on fresh machines of its own; the session machine is untouched.
+                let spec = std::path::PathBuf::from(str_arg(a, "spec")?);
+                let filter = a.get("filter").and_then(Value::as_str).unwrap_or("");
+                let cases: Vec<crate::hashtest::Case> = crate::hashtest::load(&spec)?
+                    .into_iter()
+                    .filter(|c| c.name.contains(filter))
+                    .collect();
+                let roms = crate::roms::load(&self.roms_dir)?;
+                let dos = crate::roms::load_dos(&self.roms_dir, crate::roms::DriveModel::Ii).ok();
+                let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+                let results = crate::hashtest::run_all(&cases, &roms, dos.as_ref(), workers);
+                let (mut ok, mut bad) = (0, 0);
+                let mut out = String::new();
+                for (c, r) in cases.iter().zip(results) {
+                    match r {
+                        Err(e) => {
+                            if !e.starts_with("missing") {
+                                bad += 1;
+                            }
+                            out.push_str(&format!("{}: {e}\n", c.name));
+                        }
+                        Ok(shots) => {
+                            for s in shots {
+                                let label = match s.want {
+                                    _ if s.ok() => {
+                                        ok += 1;
+                                        "OK"
+                                    }
+                                    None => "NEW",
+                                    Some(_) => {
+                                        bad += 1;
+                                        "DIFF"
+                                    }
+                                };
+                                out.push_str(&format!(
+                                    "{label:<5} {}@{} {:016x}{}\n",
+                                    c.name,
+                                    s.cycle,
+                                    s.hash,
+                                    match s.want {
+                                        Some(w) if w != s.hash => format!(" (expected {w:016x})"),
+                                        _ => String::new(),
+                                    }
+                                ));
+                            }
+                        }
+                    }
+                }
+                out.push_str(&format!("{ok} ok, {bad} differ or failed\n"));
+                return Ok(out);
+            }
             "rip" => {
                 let m = self.m.c64()?;
                 let frames = a.get("frames").map(num).transpose()?.unwrap_or(500) as u32;
@@ -1964,6 +2038,10 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"press":{"type":"string","enum":["play","record","stop","ffwd","rewind"]},"blank":{"type":"boolean"},"eject":{"type":"boolean"},"rewind_start":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"},"ideal":{"type":"boolean"}}}},
         {"name":"audio","description":"C64: run `seconds` (default 5) and record the SID output as a mono 16-bit WAV at `rate` Hz (default 48000) to `path` (default /tmp/badline-audio.wav); returns peak/RMS level.",
          "inputSchema":{"type":"object","properties":{"seconds":{"type":"number"},"rate":{"type":"integer"},"path":{"type":"string"}}}},
+        {"name":"frame_hash","description":"C64: hash (FNV-1a over the colour indices) of the visible frame – the value frame-hash specs and `badline hashtest` compare. frames=N runs N frames first; expect=<hex> says whether it matches. Handy to pin a picture in a regression test without storing the PNG.",
+         "inputSchema":{"type":"object","properties":{"frames":{"type":"integer"},"expect":{"type":"string","description":"Expected hash, 16 hex digits"}}}},
+        {"name":"hashtest","description":"Run a frame-hash spec file (lines `<name> | <file> | <cycle> | <hash or -> [| options]`, see `badline hashtest --help`; the bundled ones are crates/badline-cli/tests/hashtests/*.txt) on fresh machines of its own – the session machine is untouched – and report each shot: OK, DIFF (with the expected hash) or NEW (no hash yet). filter = substring of the case names.",
+         "inputSchema":{"type":"object","properties":{"spec":{"type":"string"},"filter":{"type":"string"}},"required":["spec"]}},
         {"name":"rip","description":"C64 asset ripper: watches the running program for `frames` frames (default 500 = 10 s PAL; the machine itself is not advanced – it works on a copy) and writes what the VIC-II shows and the SID plays into `dir` (default a fresh $TMP/badline-rip/rip-c64-NNNN): character sets (PNG sheet + PRG), bitmaps (PNG + Koala .koa or hires PRG), sprite shapes (sheet PNG + raw 64-byte blocks), and the music as a PSID (`music.sid`; play routine found from the SID writes, init = generated stub restoring zero page, SID registers and timer). sid=false skips the music; name sets the PSID title. Returns a summary and the file list.",
          "inputSchema":{"type":"object","properties":{"frames":{"type":"integer"},"dir":{"type":"string"},"sid":{"type":"boolean"},"name":{"type":"string"}}}},
         {"name":"sid_state","description":"C64: SID registers and internals per voice (accumulator, noise LFSR, waveform output, envelope value/state) plus filter registers.",

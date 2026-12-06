@@ -1,0 +1,10 @@
+# Cartridge smoke frames: KC-approved CSDb/ganola images, local in testdata/carts/,
+# never committed. Plugged in at power-on.
+@root ../../../../testdata/carts
+sbb16k | sbb/SBB16K.crt | 30M | 19c96c0416625f1f
+4kgames | 4kgames/4KGames.crt | 30M | e5cb03e3ca36be4f
+galaga2021_md | galaga2021/Galaga2021_MD.crt | 30M | 833d5d1ee955cee9
+galaga2021_ocean | galaga2021/Galaga2021_Ocean.crt | 30M | 606c146c48f65bc7
+petalpete_ef | petalpanic/petalpete_ef.crt | 30M | c1cfbb50b0b27bcb
+ons-wilde | wilde/ONS-Wilde.crt | 30M | ea88275e9dbe60c3
+rr38ppal | rr38p/rr38ppal.crt | 30M | 590da5d059f5562a

@@ -1,0 +1,14 @@
+# NTSC smoke frames (#141 S2c): free CSDb releases made for NTSC machines (KC-approved
+# list in SPEC "NTSC smoke list", local in testdata/ntsc/, never committed), checked by
+# eye against x64sc -ntsc 2026-12-04. Format: see `badline hashtest --help`.
+@root ../../../../testdata/ntsc
+4kaos | 4kaos.prg | 40M | a9ec8dfc814d7b86 | machine=ntsc
+cybernoid | cybernoid.prg | 40M | b179b5809e6d1174 | machine=ntsc
+days-gone | daysgone.prg | 40M | 059e33e369060459 | machine=ntsc
+timercompare | timercompare.prg | 40M | 81bdc5748dec81bd | machine=ntsc
+timercompare-r56a | timercompare.prg | 40M | 7066e56892bd84a5 | machine=r56a
+timercompare-8562 | timercompare.prg | 40M | a788b2a4faf61343 | machine=8562
+ntsc-ii | ntsc2.d64 | 100M | e536a4779eccb31e | machine=ntsc
+ntsc-4plus | ntsc4plus.d64 | 100M | bb708c81f9a44c5c | machine=ntsc
+ice-cream-castle | icecream-s1.d64 | 100M | 2b35845ff3f883e9 | machine=ntsc
+final-frontier | finalfrontier.d64 | 100M | 665c8cc0aa53e2b3 | machine=ntsc

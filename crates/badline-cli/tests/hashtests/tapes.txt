@@ -1,0 +1,15 @@
+# Tape smoke frames: 12 KC-approved TAPs, local in testdata/tapes/, never committed.
+# Ideal transport; shot at the tape length + 90 s (loaders stop the motor to unpack).
+@root ../../../../testdata/tapes
+amazon-intro | amazon-intro.tap | 234489024 | a11d074b0a3aa78d | tape=ideal
+amazon1 | amazon1.tap | 283751424 | fcd78fd8127e5b16 | tape=ideal
+amazon2 | amazon2.tap | 277839936 | a971f379867367f4 | tape=ideal
+amazon-se | amazon-se.tap | 288677664 | 3e1a0b00995e72da | tape=ideal
+amazon-tales | amazon-tales.tap | 230548032 | e7ed41dc3dcb22cf | tape=ideal
+darkland2 | darkland2.tap | 241385760 | 988c0b476a3680c1 | tape=ideal
+esb | esb.tap | 277839936 | 9591cbf8d04ba751 | tape=ideal
+iceblox | iceblox.tap | 218725056 | a28518b267c82bad | tape=ideal
+sheepoid | sheepoid.tap | 282766176 | 8c1eba01a0c0811b | tape=ideal
+subhunter | subhunter.tap | 436464864 | b6510896727571db | tape=ideal
+vicesquad | vicesquad.tap | 292618656 | e79944f09ce62dbf | tape=ideal
+woollyjumper | woollyjumper.tap | 311338368 | 8ebe3ac4468c4edb | tape=ideal
