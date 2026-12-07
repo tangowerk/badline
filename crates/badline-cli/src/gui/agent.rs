@@ -526,7 +526,7 @@ impl Panel {
                     s.coach,
                     s.turns,
                     if s.cost > 0.0 {
-                        format!(" · ${:.2}", s.cost)
+                        format!(" · ≈${:.2} API value", s.cost)
                     } else {
                         String::new()
                     },

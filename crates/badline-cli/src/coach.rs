@@ -82,7 +82,8 @@ pub enum Event {
     Tool(String, String),
     /// A tool call failed.
     ToolError(String),
-    /// The turn ended.
+    /// The turn ended (`cost` = this turn's API-equivalent cost in USD as the
+    /// agent reports it; on a subscription nothing is billed per turn).
     TurnDone {
         ok: bool,
         secs: f64,
@@ -340,6 +341,9 @@ pub struct Coach {
     busy: bool,
     /// `Started` was reported (Claude Code repeats its init every turn).
     started: bool,
+    /// Claude Code reports the session's running total: the last one seen, to turn
+    /// it into the cost of each turn.
+    cost_total: f64,
     /// Files the process reads (MCP config with the token, system prompt).
     files: Files,
 }
@@ -456,6 +460,7 @@ impl Coach {
             proc,
             busy: false,
             started: false,
+            cost_total: 0.0,
             files,
         })
     }
@@ -518,7 +523,14 @@ impl Coach {
     /// Events since the last call (never blocks).
     pub fn poll(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
-        while let Ok(e) = self.rx.try_recv() {
+        while let Ok(mut e) = self.rx.try_recv() {
+            if let (Event::TurnDone { cost: Some(c), .. }, Proc::Stream { .. }) =
+                (&mut e, &self.proc)
+            {
+                let total = *c;
+                *c = (total - self.cost_total).max(0.0);
+                self.cost_total = total;
+            }
             match &e {
                 Event::Started(_) if self.started => continue,
                 Event::Started(_) => self.started = true,
@@ -534,6 +546,7 @@ impl Coach {
                     }
                     self.busy = false;
                     self.started = false;
+                    self.cost_total = 0.0;
                     self.proc = Proc::Gone;
                 }
                 _ => {}
@@ -980,6 +993,52 @@ mod tests {
         f.game = Some(("Game".into(), true));
         let m = p.next(0.0, &f).expect("first turn");
         assert!(m.contains("earlier sessions"), "{m}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stream_costs_become_per_turn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("badline-coach-s-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Claude Code stand-in: answers every message with the session's running total.
+        let prog = dir.join("fake-claude");
+        std::fs::write(
+            &prog,
+            "#!/bin/sh\nn=0\nwhile read l; do n=$((n+1)); t=$(( n == 1 ? 10 : 15 )); \
+             echo \"{\\\"type\\\":\\\"result\\\",\\\"subtype\\\":\\\"success\\\",\\\"duration_ms\\\":5,\\\"total_cost_usd\\\":0.$t}\"; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let ep = Endpoint {
+            url: "http://127.0.0.1:9/mcp".into(),
+            token: "t".into(),
+        };
+        let backend = Backend::Claude {
+            program: prog.to_string_lossy().into_owned(),
+            model: None,
+        };
+        let mut c = Coach::start(backend, &ep, &dir).unwrap();
+        let mut costs = Vec::new();
+        for msg in ["one", "two"] {
+            c.send(msg).unwrap();
+            let t0 = std::time::Instant::now();
+            while c.busy() && t0.elapsed().as_secs() < 10 {
+                for e in c.poll() {
+                    if let Event::TurnDone { cost, .. } = e {
+                        costs.push(cost.unwrap());
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(costs.len(), 2, "{costs:?}");
+        assert!(
+            (costs[0] - 0.10).abs() < 1e-9 && (costs[1] - 0.05).abs() < 1e-9,
+            "{costs:?}"
+        );
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
