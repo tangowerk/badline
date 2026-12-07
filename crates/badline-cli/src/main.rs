@@ -62,6 +62,10 @@ struct GuiArgs {
     /// machine; default address 127.0.0.1:6502.
     #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = badline_cli::binmon::DEFAULT_LISTEN)]
     binmon: Option<String>,
+    /// Start the AI agent at once (panel open, coach started) and give it control:
+    /// it plays from the start without a recording of your play.
+    #[arg(long)]
+    agent: bool,
 }
 
 // Parsed once at start-up: variant size does not matter.
@@ -529,6 +533,7 @@ fn gui(file: Option<PathBuf>, args: GuiArgs) -> Result<(), String> {
         integer_scale: args.integer_scale,
         mcp: args.mcp,
         binmon: args.binmon,
+        agent: args.agent,
     })
 }
 

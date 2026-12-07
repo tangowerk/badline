@@ -106,6 +106,8 @@ pub struct Options {
     pub mcp: Option<String>,
     /// Serve the VICE binary monitor protocol at this address (#82).
     pub binmon: Option<String>,
+    /// Start the AI agent at once and give it control (#109).
+    pub agent: bool,
 }
 
 /// Open the window and run until it is closed.
@@ -707,6 +709,11 @@ impl App {
                 self.emu = Some(handle);
                 self.rom_dialog = None;
                 self.send_joy(true);
+                if std::mem::take(&mut self.opts.agent) {
+                    self.agent_panel.open = true;
+                    self.agent_action(agent::PanelAction::Start);
+                    self.agent_action(agent::PanelAction::HandBack);
+                }
             }
             Err(e) => {
                 self.rom_dialog = Some(RomDialog::new(dir, e));
