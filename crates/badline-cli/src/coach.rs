@@ -107,7 +107,8 @@ Tools (MCP server 'badline'): mainly `agent` – action status, motion, counters
 the recorded session: frame numbers count from the recording's start, 50 per second), rules / set_rules, \
 path (the player's way), deaths (where and how lives were lost), look (picture of a recorded frame), watch \
 (replay recorded frames on a copy under the debugger: which code writes/reads/runs at an address, with \
-registers and the instructions before – read the game's own logic), search \
+registers and the instructions before – read the game's own logic; the live `debug` tool is not yours: it \
+would stop the game the player watches), search \
 (try held moves on copies where the rules fail; the winner goes into the path), practice (try rule variants on \
 copies of the game in warp, scored by your expression), memory / remember, play (hands control to your rules: in \
 the emulator window the game then runs in real time and the player takes over with any input – check later \
