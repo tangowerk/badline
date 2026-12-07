@@ -4,6 +4,7 @@
 
 use super::super::C64;
 use super::super::debug::Cond;
+use super::super::input::JOY_FIRE;
 use super::{Reflexes, RuleSet};
 
 /// How a trial runs and is judged.
@@ -26,6 +27,10 @@ pub struct Outcome {
     pub frames: u64,
     /// Stopped by `until`.
     pub ended: bool,
+    /// Fire presses (frames where a joystick's fire went down) …
+    pub presses: u32,
+    /// … and frames where the score went up: together a rough hit rate.
+    pub gains: u32,
 }
 
 /// Play `rules` from `start` (copied, no audio) under `trial`.
@@ -38,9 +43,18 @@ pub fn play(start: &C64, rules: &RuleSet, trial: &Trial) -> Outcome {
     let mut r = Reflexes::new(rules.clone());
     let mut frames = 0;
     let mut ended = false;
+    let (mut presses, mut gains) = (0, 0);
+    let fire = |m: &C64| (m.bus.input.joy1 | m.bus.input.joy2) & JOY_FIRE != 0;
+    let (mut was_fire, mut last) = (fire(&m), s0);
     while frames < trial.frames {
         r.run_frames(&mut m, 1);
         frames += 1;
+        let f = fire(&m);
+        presses += (f && !was_fire) as u32;
+        was_fire = f;
+        let s = trial.score.value(&m);
+        gains += (s > last) as u32;
+        last = s;
         if trial.until.as_ref().is_some_and(|u| u.eval(&m)) {
             ended = true;
             break;
@@ -50,5 +64,7 @@ pub fn play(start: &C64, rules: &RuleSet, trial: &Trial) -> Outcome {
         score: trial.score.value(&m) - s0,
         frames,
         ended,
+        presses,
+        gains,
     }
 }

@@ -152,6 +152,25 @@ pub struct Host {
     /// Score watch while the rules play: (expression text, parsed, value, cycle it
     /// last changed, reported).
     stall: Option<(String, Cond, i64, u64, bool)>,
+    /// Hit rate since the last turn: fire rule starts at the turn, score rises since.
+    aim: (u64, u32),
+}
+
+fn fires(r: &badline_core::c64::agent::Rule) -> bool {
+    r.joy
+        .is_some_and(|(_, b)| b & badline_core::c64::input::JOY_FIRE != 0)
+}
+
+/// How often rules with fire started so far.
+fn fire_starts(s: &Session) -> u64 {
+    s.reflexes
+        .rules()
+        .rules
+        .iter()
+        .zip(s.reflexes.state())
+        .filter(|(r, _)| fires(r))
+        .map(|(_, st)| st.fired)
+        .sum()
 }
 
 /// Emulated seconds without a score change (rules playing) before the panel and the
@@ -177,6 +196,7 @@ impl Default for Host {
             last_input: Instant::now(),
             error: None,
             stall: None,
+            aim: (0, 0),
         }
     }
 }
@@ -366,11 +386,19 @@ impl Host {
             && !c.busy()
             && s.rec.is_some()
         {
-            let f = crate::coach::facts(s, m, self.control);
+            let mut f = crate::coach::facts(s, m, self.control);
+            let fired = fire_starts(s);
+            if fired < self.aim.0 {
+                self.aim.0 = 0; // new rules
+            }
+            f.aim = Some((fired - self.aim.0, self.aim.1));
             let now = self.t0.elapsed().as_secs_f64();
             if let Some(msg) = self.planner.next(now, &f) {
                 match c.send(&msg) {
-                    Ok(()) => self.line(Kind::Info, format!("turn {}", self.planner.turns())),
+                    Ok(()) => {
+                        self.aim = (fired, 0);
+                        self.line(Kind::Info, format!("turn {}", self.planner.turns()))
+                    }
                     Err(e) => self.line(Kind::Error, e),
                 }
             }
@@ -395,16 +423,16 @@ impl Host {
         }
         let st = self.stall.as_mut().expect("set");
         let v = st.1.value(m);
+        if v > st.2 {
+            self.aim.1 += 1;
+        }
         if v != st.2 {
             (st.2, st.3, st.4) = (v, now, false);
             return;
         }
         if !st.4 && now - st.3 >= STALL_SECS * m.clock_hz() as u64 {
             st.4 = true;
-            let fire = s.reflexes.rules().rules.iter().any(|r| {
-                r.joy
-                    .is_some_and(|(_, b)| b & badline_core::c64::input::JOY_FIRE != 0)
-            });
+            let fire = s.reflexes.rules().rules.iter().any(fires);
             let text = format!(
                 "the score has not changed for {STALL_SECS} s while the rules play{} – the game may refuse input here, wait for something or hang",
                 if fire { " and fire" } else { "" }

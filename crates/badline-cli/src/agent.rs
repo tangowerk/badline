@@ -1382,8 +1382,18 @@ fn practice_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> 
                 )
             })
             .collect();
+        let presses: u32 = row.iter().map(|o| o.presses).sum();
+        let gains: u32 = row.iter().map(|o| o.gains).sum();
+        let aim = if presses > 0 {
+            format!(
+                "  fire pressed {presses}×, score rose {gains}× ({:.0} % – low = shots into nothing)",
+                100.0 * gains as f64 / presses as f64
+            )
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "  variant {}: mean {mean:.1}  [{}]\n",
+            "  variant {}: mean {mean:.1}  [{}]{aim}\n",
             v + 1,
             cells.join(", ")
         ));

@@ -140,7 +140,17 @@ shot's start Y, S its pixels per frame); slow targets (a formation) are the easy
 0-11 with X at $34+i, Y at $48+i, your X at $46, shots 8 px/frame from Y $F0 (put in your own addresses and \
 measured numbers): `aimR: let(t, best(i, 0, 11, [$48+i] > $20 && [$48+i] < $A0, abs([$34+i] - [$46])), t >= 0 && \
 [$34+t] + ([$34+t] - [$34+t]@4) * ($F0 - [$48+t]) / 32 > [$46] + 2) => joy2 right` and its mirror aimL (`< [$46] \
-- 2 => joy2 left`); keep the dodge rules above them. Find where the enemies are (`motion` with agent_too, `watch` on the sprite registers to reach the game's \
+- 2 => joy2 left`); keep the dodge rules above them.
+
+Shoot to hit, not into nothing: many games allow only one or two shots on screen, so a miss blocks the next \
+chance for as long as it flies. Replace blind fire (`1 => joy2 fire …`) by a fire rule that presses only when a \
+target will be in line when the shot gets there, e.g. `aimFire: any(i, 0, 11, [$48+i] > $20 && [$48+i] < $C0 && \
+abs([$34+i] + ([$34+i] - [$34+i]@4) * ($F0 - [$48+i]) / 32 - [$46]) < 4) => joy2 fire hold 2 rest 3` (the window \
+`< 4` = about half a target's width in the X units of your table). Measure before you trust it: the shot's speed \
+and start Y, how X in the table relates to screen pixels, and how wide a hit is (`watch` a write of the score or \
+of a target's state to see where your shot was when it hit). `practice` reports fire presses against score \
+rises per variant, and each turn tells you the same for live play – raise that rate; it is how you see blind \
+fire. Keep a slow blind fire only as the last rule, for targets your tables don't cover. Find where the enemies are (`motion` with agent_too, `watch` on the sprite registers to reach the game's \
 object tables) and use them in conditions. Compare variants with `practice` scored by the game's score plus lives \
 × a large number, and keep the one that scores more.
 
@@ -189,6 +199,8 @@ pub struct Facts {
     pub rules: String,
     /// Screen text, when the game shows text (empty otherwise).
     pub screen: Vec<String>,
+    /// Since the last turn, while the rules played: fire rule starts and score rises.
+    pub aim: Option<(u64, u32)>,
 }
 
 /// When to ask the coach for a turn, and what to tell it. Pure; times in seconds of
@@ -341,6 +353,17 @@ then simple exploring rules, and learn the RAM map from your own play (`motion`/
     }
     m.push_str(f.rules.trim_end());
     m.push('\n');
+    if let Some((presses, gains)) = f.aim.filter(|a| a.0 >= 20) {
+        m.push_str(&format!(
+            "Since your last turn your rules pressed fire {presses}× and the score rose {gains}× ({:.0} %){}.\n",
+            100.0 * gains as f64 / presses as f64,
+            if gains * 4 < presses as u32 {
+                " – most shots go into nothing: fire only when a target will be in line"
+            } else {
+                ""
+            }
+        ));
+    }
     let lines: Vec<&String> = f.screen.iter().filter(|l| !l.trim().is_empty()).collect();
     if !lines.is_empty() {
         m.push_str("Screen text:\n");
@@ -380,6 +403,7 @@ pub fn facts(
         human_played: human,
         rules: crate::agent::rules_text(&s.reflexes),
         screen: m.screen_text(),
+        aim: None,
     }
 }
 
@@ -1007,11 +1031,11 @@ mod tests {
     #[test]
     fn rule_examples_in_the_prompt_parse() {
         let p = system_prompt();
-        for start in ["`aimR: ", "`any(i, 12, 17"] {
+        for start in ["`aimR: ", "`aimFire: ", "`any(i, 12, 17"] {
             let i = p.find(start).expect(start) + 1;
             let end = i + p[i..].find('`').unwrap();
             let text = &p[i..end];
-            if text.starts_with("aimR") {
+            if text.starts_with("aim") {
                 let set = badline_core::c64::agent::RuleSet::parse(text).unwrap();
                 assert_eq!(set.rules[0].when.past_reads().len(), 12, "{text}");
             } else {
@@ -1066,6 +1090,7 @@ mod tests {
             human_played: recorded,
             rules: "rules: none".into(),
             screen: vec![],
+            aim: None,
         }
     }
 

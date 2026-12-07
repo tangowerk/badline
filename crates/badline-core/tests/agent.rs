@@ -291,6 +291,8 @@ fn practice_scores_rule_sets() {
     let bad = play(&m, &reckless, &trial);
     assert!(!good.ended && good.frames == 400);
     assert_eq!(good.score, 200, "{good:?}");
+    assert!(good.presses >= 150 && good.gains > 0, "{good:?}");
+    assert_eq!(bad.presses, 0);
     assert!(bad.score < 0 && bad.score % 100 == 0, "{bad:?}");
     // Deterministic.
     assert_eq!(play(&m, &careful, &trial), good);
