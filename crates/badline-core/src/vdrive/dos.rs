@@ -416,6 +416,8 @@ pub struct Dos {
     /// No disk access since reset: the DOS has no BAM/ID in memory yet, B-A/B-F fail
     /// with 29 DISK ID MISMATCH (true-drive 1541).
     fresh: bool,
+    /// Drive code the host sent (#132): a virtual drive cannot run it.
+    pub code: DriveCode,
 }
 
 impl Default for Dos {
@@ -433,6 +435,7 @@ impl Default for Dos {
             mem_reply: Vec::new(),
             device: 8,
             fresh: true,
+            code: DriveCode::default(),
         };
         d.reset();
         d
@@ -1074,9 +1077,10 @@ impl Dos {
                         self.ram[a as usize % RAM_SIZE] = b;
                     }
                 }
+                self.code.writes = self.code.writes.saturating_add(1);
             }
             // M-E: there is no drive CPU to run the code (fast loaders need a true drive).
-            b'E' => {}
+            b'E' => self.code.execs = self.code.execs.saturating_add(1),
             _ => return self.set_error(31),
         }
         // Like every command, the status becomes 00 (read after an M-R reply).
@@ -1101,7 +1105,10 @@ impl Dos {
                 self.block_io(op, arg(0) as u8, arg(2) as u8, arg(3) as u8)
             }
             // B-E: no drive CPU.
-            b'E' => Ok(()),
+            b'E' => {
+                self.code.execs = self.code.execs.saturating_add(1);
+                Ok(())
+            }
             _ => Err((31, 0, 0)),
         };
         match r {
@@ -1466,7 +1473,20 @@ crate::fields!(Dos {
     mem_reply,
     device,
     fresh,
+    code,
 });
+
+/// Drive code commands seen (#132 auto detection): M-W writes and M-E jumps. A view
+/// for the host, not drive state – never saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DriveCode {
+    pub writes: u32,
+    pub execs: u32,
+}
+
+impl crate::state::Field for DriveCode {
+    fn field(&mut self, _: &mut crate::state::Snap) {}
+}
 
 #[cfg(test)]
 mod tests {
@@ -1654,5 +1674,28 @@ mod tests {
             open(&mut d, sa, b"#");
         }
         assert_eq!(d.status_text(), "70, NO CHANNEL,00,00");
+    }
+
+    #[test]
+    fn drive_code_commands_are_counted() {
+        let mut d = dos_with_disk();
+        assert_eq!(d.code, DriveCode::default());
+        cmd(&mut d, b"M-W\x00\x05\x01\x60");
+        assert_eq!(
+            d.code,
+            DriveCode {
+                writes: 1,
+                execs: 0
+            }
+        );
+        cmd(&mut d, b"M-E\x00\x05");
+        cmd(&mut d, b"B-E 2 0 18 0");
+        assert_eq!(
+            d.code,
+            DriveCode {
+                writes: 1,
+                execs: 2
+            }
+        );
     }
 }

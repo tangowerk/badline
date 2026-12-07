@@ -193,6 +193,24 @@ pub struct Status {
     pub run_ahead_learned: Option<(String, u32)>,
     /// Video recording running: seconds recorded so far.
     pub recording: Option<f64>,
+    /// The medium opened last as auto detection knows it (#132).
+    pub medium: Option<MediumInfo>,
+    /// Control port pad 1 drives because of that medium (0 = port 1).
+    pub pad_port: Option<usize>,
+    /// A suggestion waiting for accept / decline.
+    pub proposal: Option<super::detect::Proposal>,
+}
+
+/// MEDIA info card (#132).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediumInfo {
+    pub name: String,
+    pub fingerprint: String,
+    /// What is remembered for it, one line each.
+    pub lines: Vec<String>,
+    /// Remembered answers the GUI applies (paddles port 0/1, light pen).
+    pub pots: Option<usize>,
+    pub light_pen: bool,
 }
 
 /// Where and how to record a video (#57).
@@ -473,6 +491,17 @@ pub enum Cmd {
     LayerFx(bool),
     /// Sprite hitboxes (#94) on / off.
     Hitboxes(bool),
+    /// Auto detection switches (#132).
+    Detect(super::detect::DetectConfig),
+    /// Where pad 1 goes without a medium's port (0 = port 1), and whether a light pen
+    /// is selected (the light pen proposal is pointless then).
+    PadPort(usize, bool),
+    /// Answer to the waiting proposal.
+    Answer(super::detect::Proposal, bool),
+    /// Joystick port chosen by hand for the running medium (0 = port 1).
+    ManualPort(usize),
+    /// Forget what is remembered about the running medium.
+    ForgetMedium,
     /// SID oscilloscope (#39) on / off.
     Scope(bool),
     /// The CRT degauss sound (#29), mixed into the C64's sound.
@@ -545,6 +574,8 @@ pub struct Setup {
     pub auto_warp: bool,
     /// Disk sets (#74): put in the disk the program asks for.
     pub auto_disk_swap: bool,
+    /// Auto detection (#132).
+    pub detect: super::detect::DetectConfig,
     /// Run-ahead frames (#35, 0 = off) when not automatic.
     pub run_ahead: u32,
     /// Automatic run-ahead (#148): measured per title.
@@ -596,9 +627,19 @@ pub struct Emu {
     model: VicModel,
     frame_cycles: f64,
     clock_hz: f64,
-    /// Preset forced by the last opened file (NTSC-only PSID tune) instead of
-    /// `setup.vic`, until another file is opened.
+    /// Preset forced by the last opened file (NTSC-only PSID tune, a medium's
+    /// PAL/NTSC hint) instead of `setup.vic`, until another file is opened.
     model_override: Option<VicModel>,
+    /// Auto detection (#132): the medium opened last, how to open it again, the
+    /// remembered settings and the probe sampling its run.
+    ident: Option<super::detect::Session>,
+    ident_src: Option<(PathBuf, Option<usize>)>,
+    media_store: super::detect::Store,
+    detect_probe: badline_core::c64::detect::Probe,
+    /// Pad 1's port from the GUI's settings and whether a light pen is selected.
+    pad_port: (usize, bool),
+    /// Frame of the last screen-text check (PAL/NTSC hints on screen).
+    screen_check: u64,
     /// Effective warp (user's F10, a running autostart or auto-warp).
     warp: bool,
     user_warp: bool,
@@ -737,6 +778,12 @@ impl Emu {
             frame_cycles: 312.0 * 63.0,
             clock_hz: badline_core::PAL_CPU_HZ,
             model_override: None,
+            ident: None,
+            ident_src: None,
+            media_store: super::detect::Store::load(&super::detect::Store::path()),
+            detect_probe: Default::default(),
+            pad_port: (1, false),
+            screen_check: 0,
             warp: false,
             user_warp: false,
             auto: AutoWarp::new(auto_warp),
@@ -1058,6 +1105,7 @@ impl Emu {
             let t0 = Instant::now();
             self.run_chunk(if self.warp { u64::MAX } else { CHUNK });
             self.step_autostart();
+            self.step_detect();
             work += t0.elapsed();
             if self.status_t.elapsed() >= STATUS_INTERVAL {
                 self.publish_status();
@@ -1132,6 +1180,8 @@ impl Emu {
                 }
                 self.publish_debug();
             }
+        } else if self.sampling(frame) {
+            self.detect_probe.run(&mut self.c64, max);
         } else {
             while n < max && self.c64.bus.vic.frame == frame {
                 self.c64.tick();
@@ -1551,6 +1601,21 @@ impl Emu {
             run_ahead: self.ahead_frames(),
             run_ahead_learned: self.auto_ahead.learned(),
             recording: self.rec.as_ref().map(|r| r.r.seconds()),
+            medium: self.ident.as_ref().map(|i| MediumInfo {
+                name: i.medium.name.clone(),
+                fingerprint: i.medium.fingerprint.clone(),
+                lines: i.mem.lines(),
+                pots: (i.mem.pots == Some(true))
+                    .then(|| i.mem.pots_port.map(|p| p as usize - 1))
+                    .flatten(),
+                light_pen: i.mem.light_pen == Some(true),
+            }),
+            pad_port: self
+                .ident
+                .as_ref()
+                .filter(|_| self.setup.detect.on && self.setup.detect.joystick)
+                .and_then(|i| i.port),
+            proposal: self.ident.as_ref().and_then(|i| i.pending.map(|p| p.0)),
             modem: self.c64.modem().map(|m| ModemStatus {
                 iface: m.iface.name(),
                 baud: m.baud,
@@ -2326,6 +2391,32 @@ impl Emu {
                 self.setup.auto_disk_swap = on;
                 Ok(())
             }
+            Cmd::Detect(cfg) => {
+                self.setup.detect = cfg;
+                Ok(())
+            }
+            Cmd::PadPort(port, pen) => {
+                self.pad_port = (port, pen);
+                Ok(())
+            }
+            Cmd::Answer(p, yes) => self.answer(p, yes),
+            Cmd::ManualPort(port) => {
+                if let Some(i) = &mut self.ident {
+                    i.manual_port(port);
+                    self.remember();
+                }
+                Ok(())
+            }
+            Cmd::ForgetMedium => {
+                if let Some(i) = &mut self.ident {
+                    self.media_store.media.remove(&i.medium.fingerprint);
+                    *i = super::detect::Session::new(i.medium.clone(), Default::default());
+                    let _ = self.media_store.save(&super::detect::Store::path());
+                    self.shared
+                        .notice(format!("forgot what was learned about {}", i.medium.name));
+                }
+                Ok(())
+            }
             Cmd::NextDisk => {
                 let n = self.disk_set.len();
                 if n < 2 {
@@ -2837,6 +2928,7 @@ impl Emu {
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         self.program = path.file_stem().map(|s| s.to_string_lossy().into_owned());
         self.model_override = None;
+        self.identify(path, &data, None);
         let ext = path
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
@@ -2902,7 +2994,10 @@ impl Emu {
             self.note_set(path);
         }
         self.shared.message.lock().unwrap().take();
-        if let Some(m) = self.model_override {
+        if let Some(m) = self
+            .model_override
+            .filter(|_| matches!(file, AutoFile::Sid(_)))
+        {
             self.shared.notice(format!(
                 "NTSC-only tune – runs on the {} preset",
                 m.preset_label()
@@ -2922,6 +3017,207 @@ impl Emu {
         Ok(())
     }
 
+    /// Auto detection (#132): who the opened medium is, and what is remembered about
+    /// it applied before the power cycle (PAL/NTSC, real 1541). Other files (SID,
+    /// pictures) end the previous medium's session.
+    fn identify(&mut self, path: &Path, data: &[u8], entry: Option<usize>) {
+        use super::detect::{Session, twin, video_name};
+        const MEDIA: [&str; 10] = [
+            "d64", "g64", "scp", "p64", "nib", "nbz", "tap", "t64", "crt", "prg",
+        ];
+        self.detect_probe = Default::default();
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !MEDIA.contains(&ext.as_str()) {
+            self.ident = None;
+            self.ident_src = None;
+            return;
+        }
+        let file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let m = crate::medium::identify(&file, data, entry);
+        let mem = self
+            .media_store
+            .media
+            .get(&m.fingerprint)
+            .cloned()
+            .unwrap_or_default();
+        let s = Session::new(m, mem);
+        let mut notes = Vec::new();
+        let cfg = self.setup.detect.clone();
+        if cfg.on
+            && cfg.video
+            && let Some(v) = s.video()
+        {
+            let want = twin(self.setup.vic, v);
+            if want != self.setup.vic {
+                self.model_override = Some(want);
+                notes.push(format!("{} machine", video_name(v).to_ascii_uppercase()));
+            }
+        }
+        if cfg.on
+            && cfg.drive
+            && s.mem.true_drive == Some(true)
+            && self.setup.dos.is_some()
+            && self.c64.vdrive(8).is_some()
+            && self.set_drive_mode(8, DriveMode::True1541).is_ok()
+        {
+            notes.push("real 1541".into());
+        }
+        if cfg.on
+            && cfg.joystick
+            && let Some(p) = s.port
+        {
+            notes.push(format!("joystick in port {}", p + 1));
+        }
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+        if !notes.is_empty() || stem.as_deref() != Some(s.medium.name.as_str()) {
+            let mut t = s.medium.name.clone();
+            for n in &notes {
+                t.push_str(" · ");
+                t.push_str(n);
+            }
+            self.shared.notice(t);
+        }
+        self.program = Some(s.medium.name.clone());
+        self.ident = Some(s);
+        self.ident_src = Some((path.to_path_buf(), entry));
+    }
+
+    /// Sample this frame with the detection probe: a medium runs (autostart done),
+    /// detection is on, every `DETECT_EVERY`th frame.
+    fn sampling(&self, frame: u64) -> bool {
+        self.ident.is_some()
+            && self.setup.detect.on
+            && self.autostart.is_none()
+            && self.parked.is_none()
+            && frame.is_multiple_of(DETECT_EVERY)
+    }
+
+    /// Decisions from the probe's windows, the virtual drive and the screen (#132).
+    fn step_detect(&mut self) {
+        use super::detect::{Event, Proposal};
+        use crate::medium::Video;
+        let Some(i) = &mut self.ident else {
+            return;
+        };
+        let frame = self.c64.bus.vic.frame;
+        i.expire(frame);
+        let cfg = self.setup.detect.clone();
+        if !cfg.on || self.autostart.is_some() || self.parked.is_some() {
+            return;
+        }
+        let mut events = Vec::new();
+        if let Some(u) = self.detect_probe.take_window() {
+            use badline_core::c64::input::PotDevice;
+            let pad = i.port.unwrap_or(self.pad_port.0);
+            let free = [0, 1].map(|p| {
+                matches!(
+                    self.c64.port_device(p),
+                    PotDevice::None | PotDevice::Buttons { .. }
+                )
+            });
+            events = i.window(&u, &cfg, pad, free, !self.pad_port.1, frame);
+        }
+        // Drive code sent to the virtual drive: only a real 1541 can run it.
+        if self.setup.dos.is_some()
+            && self.c64.vdrive(8).is_some_and(|v| v.dos.code.execs > 0)
+            && let Some(e) = i.propose(Proposal::TrueDrive, &cfg, frame)
+        {
+            events.push(e);
+        }
+        // The screen names the other video standard (only one of them).
+        if frame >= self.screen_check + 100 {
+            self.screen_check = frame;
+            let text = self.c64.screen_text().join(" ").to_ascii_uppercase();
+            let words: Vec<&str> = text.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+            let (ntsc, pal) = (words.contains(&"NTSC"), words.contains(&"PAL"));
+            let is_ntsc = self.c64.bus.vic.model.is_ntsc();
+            let want = match (ntsc, pal) {
+                (true, false) if !is_ntsc => Some(Video::Ntsc),
+                (false, true) if is_ntsc => Some(Video::Pal),
+                _ => None,
+            };
+            if let Some(v) = want
+                && let Some(e) = i.propose(Proposal::Video(v), &cfg, frame)
+            {
+                events.push(e);
+            }
+        }
+        let mut changed = false;
+        for e in events {
+            match e {
+                Event::Port(p) => {
+                    self.shared
+                        .notice(format!("joystick → port {} (the program reads it)", p + 1));
+                    changed = true;
+                }
+                Event::Propose(_) => {}
+            }
+        }
+        if changed || self.ident.as_ref().is_some_and(|i| i.mem.port.is_some()) {
+            self.remember();
+        }
+    }
+
+    /// Store what the session learned (file only written when it changed).
+    fn remember(&mut self) {
+        let Some(i) = &mut self.ident else {
+            return;
+        };
+        i.mem.name = i.medium.name.clone();
+        let key = i.medium.fingerprint.clone();
+        let old = self.media_store.media.get(&key);
+        if old == Some(&i.mem) || (old.is_none() && i.mem.is_empty()) {
+            return;
+        }
+        if i.mem.is_empty() {
+            self.media_store.media.remove(&key);
+        } else {
+            self.media_store.media.insert(key, i.mem.clone());
+        }
+        if let Err(e) = self.media_store.save(&super::detect::Store::path()) {
+            self.shared.notice(format!("media.toml: {e}"));
+        }
+    }
+
+    /// The user answered a proposal: remember it; restarts happen here, device
+    /// changes in the GUI (they are its settings).
+    fn answer(&mut self, p: super::detect::Proposal, yes: bool) -> Result<(), String> {
+        use super::detect::Proposal;
+        let Some(i) = &mut self.ident else {
+            return Ok(());
+        };
+        i.answer(p, yes);
+        self.remember();
+        if !yes {
+            return Ok(());
+        }
+        match p {
+            Proposal::TrueDrive => {
+                self.set_drive_mode(8, DriveMode::True1541)?;
+                self.reopen()
+            }
+            Proposal::Video(_) => self.reopen(),
+            _ => Ok(()),
+        }
+    }
+
+    /// Start the medium again (after a machine or drive change).
+    fn reopen(&mut self) -> Result<(), String> {
+        let Some((path, entry)) = self.ident_src.clone() else {
+            return Ok(());
+        };
+        match entry {
+            Some(n) => self.open_t64(&path, n),
+            None => self.open(&path),
+        }
+    }
+
     /// Autostart entry `n` of a T64 archive (injected like a PRG).
     fn open_t64(&mut self, path: &Path, n: usize) -> Result<(), String> {
         self.model_override = None;
@@ -2932,6 +3228,7 @@ impl Emu {
             .get(n)
             .ok_or(format!("T64 has no entry {}", n + 1))?;
         self.program = Some(e.display_name().trim().to_string());
+        self.identify(path, &data, Some(n));
         self.t64 = Some((
             path.to_path_buf(),
             t.entries.iter().map(|e| e.display_name()).collect(),
@@ -3371,6 +3668,9 @@ struct Autostart {
 fn latency_samples(rate: u32) -> usize {
     (rate as f64 * AUDIO_LATENCY.as_secs_f64()) as usize
 }
+
+/// Every n-th frame runs under the detection probe (#132).
+const DETECT_EVERY: u64 = 8;
 
 /// Start the emulation thread.
 pub fn spawn(

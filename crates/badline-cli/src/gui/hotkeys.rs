@@ -60,6 +60,9 @@ pub enum Hot {
     Hitboxes,
     /// Inspector panel on / off (#80/#81).
     Inspector,
+    /// Accept / decline the auto detection's suggestion (#132).
+    Accept,
+    Decline,
     /// Press the cartridge's freeze button (#67).
     Freeze,
     /// SID oscilloscope on / off (#39).
@@ -67,7 +70,7 @@ pub enum Hot {
 }
 
 impl Hot {
-    pub const ALL: [Hot; 41] = [
+    pub const ALL: [Hot; 43] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -85,6 +88,8 @@ impl Hot {
         Hot::Degauss,
         Hot::Hitboxes,
         Hot::Inspector,
+        Hot::Accept,
+        Hot::Decline,
         Hot::Freeze,
         Hot::Scope,
         Hot::DisplaySetup,
@@ -142,6 +147,8 @@ impl Hot {
             Hot::Degauss => "degauss",
             Hot::Hitboxes => "hitboxes",
             Hot::Inspector => "inspector",
+            Hot::Accept => "accept",
+            Hot::Decline => "decline",
             Hot::Freeze => "freeze",
             Hot::Scope => "scope",
             Hot::Rewind => "rewind",
@@ -194,6 +201,8 @@ impl Hot {
             Hot::Hitboxes => "sprite hitboxes on / off",
             Hot::Scope => "SID oscilloscope on / off",
             Hot::Inspector => "inspector (debugger, memory, graphics, cheats) on / off",
+            Hot::Accept => "accept the detection's suggestion",
+            Hot::Decline => "decline the detection's suggestion",
             Hot::Freeze => {
                 "freeze button of the cartridge (Action/Retro Replay, Final Cartridge III)"
             }
@@ -247,6 +256,8 @@ impl Hot {
             Hot::Degauss => (&[], ""),
             Hot::Hitboxes => (&["Alt+H"], ""),
             Hot::Inspector => (&["Alt+I"], ""),
+            Hot::Accept => (&["Alt+Y"], ""),
+            Hot::Decline => (&["Alt+N"], ""),
             Hot::Freeze => (&["Alt+Z"], ""),
             Hot::Scope => (&["Alt+O"], ""),
             Hot::Rewind => (&["Alt+Left"], ""),

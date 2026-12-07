@@ -16,6 +16,7 @@ pub mod hashtest;
 pub mod koala;
 pub mod licenses;
 pub mod mcp;
+pub mod medium;
 pub mod modem_net;
 pub mod record;
 pub mod replay;

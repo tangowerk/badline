@@ -192,6 +192,68 @@ impl Ui {
             self.config();
         }
 
+        r.section("AUTO DETECTION");
+        let d = cfg.machine.detect.clone();
+        let mut nd = d.clone();
+        if let Some(on) = r.toggle(
+            "Auto detection",
+            "Watches what the running program uses and sets the machine up for it. \
+             Each answer is remembered for that program; your own choice always wins.",
+            d.on,
+        ) {
+            nd.on = on;
+        }
+        let rows: [(&str, &str, bool); 6] = [
+            (
+                "Joystick port",
+                "Moves pad 1 to the port the program reads (F9 changes it back, and \
+                 that is remembered too).",
+                d.joystick,
+            ),
+            (
+                "PAL or NTSC",
+                "Starts programs named or marked NTSC (or PAL) on that machine; \
+                 suggests a restart when the screen says so.",
+                d.video,
+            ),
+            (
+                "Real 1541",
+                "Suggests a real 1541 when the program sends code to the virtual drive.",
+                d.drive,
+            ),
+            (
+                "Paddles and mouse",
+                "Suggests paddles when the program reads them.",
+                d.pots,
+            ),
+            (
+                "Keyboard games",
+                "Suggests putting keys on the pad when the program only uses the keyboard.",
+                d.keyboard,
+            ),
+            (
+                "Light pen",
+                "Suggests a light pen on the mouse when the program reads one.",
+                d.light_pen,
+            ),
+        ];
+        for (i, (label, help, on)) in rows.into_iter().enumerate() {
+            if let Some(v) = r.toggle_on(label, help, on, d.on) {
+                match i {
+                    0 => nd.joystick = v,
+                    1 => nd.video = v,
+                    2 => nd.drive = v,
+                    3 => nd.pots = v,
+                    4 => nd.keyboard = v,
+                    _ => nd.light_pen = v,
+                }
+            }
+        }
+        if nd != d {
+            cfg.machine.detect = nd.clone();
+            self.emu(Cmd::Detect(nd));
+            self.config();
+        }
         r.section("MODEM");
         let ifaces = [
             ("off", "Off"),

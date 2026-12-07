@@ -117,6 +117,8 @@ pub enum Sub {
     Note(String),
     /// Third-party licenses (SYSTEM).
     Licenses,
+    /// The running program as auto detection knows it (MEDIA, #132).
+    Medium,
 }
 
 #[derive(Clone, Debug)]

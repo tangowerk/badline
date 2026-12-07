@@ -12,6 +12,7 @@ pub mod autowarp;
 pub mod config;
 pub mod crt;
 pub mod desktop;
+pub mod detect;
 pub mod display;
 pub mod eggs;
 pub mod emu;
@@ -186,6 +187,11 @@ pub fn run(opts: Options) -> Result<(), String> {
         joy: [0; 2],
         pad_keys: Vec::new(),
         pad_pots: [[false; 2]; 2],
+        auto_port: None,
+        auto_medium: None,
+        proposal: None,
+        auto_devices: None,
+        auto_pen: None,
         warp: false,
         presents: 0,
         refresh_hz: None,
@@ -318,6 +324,14 @@ struct App {
     pad_keys: Vec<String>,
     /// 2nd/3rd fire per port as last sent.
     pad_pots: [[bool; 2]; 2],
+    /// Auto detection (#132): port pad 1 drives for the running medium, the medium's
+    /// fingerprint, the waiting proposal, and input settings applied for it (the
+    /// values they replaced, restored when the medium changes and on save).
+    auto_port: Option<usize>,
+    auto_medium: Option<String>,
+    proposal: Option<detect::Proposal>,
+    auto_devices: Option<[String; 2]>,
+    auto_pen: Option<String>,
     warp: bool,
     presents: u32,
     fps: f32,
@@ -601,6 +615,7 @@ impl App {
                     resume: self.cfg.machine.resume,
                     auto_warp: self.cfg.machine.auto_warp,
                     auto_disk_swap: self.cfg.machine.auto_disk_swap,
+                    detect: self.cfg.machine.detect.clone(),
                     run_ahead: self.cfg.machine.run_ahead,
                     run_ahead_auto: self.cfg.machine.run_ahead_auto,
                     run_ahead_titles: self.cfg.machine.run_ahead_titles.clone(),
@@ -673,6 +688,13 @@ impl App {
         if self.session.integer == Some(c.video.integer_scale) {
             c.video.integer_scale = self.file_cfg.video.integer_scale;
         }
+        // Devices a medium plugged in (#132) are not the user's settings.
+        if let Some(d) = &self.auto_devices {
+            c.input.port_devices = d.clone();
+        }
+        if let Some(p) = &self.auto_pen {
+            c.input.lightpen = p.clone();
+        }
         if let Err(e) = c.save(&self.cfg_path) {
             self.shared.notice(format!("config: {e}"));
         }
@@ -720,9 +742,113 @@ impl App {
         self.keyboard.mode = self.cfg.input.keyboard;
         self.keyboard.numpad_joy = self.cfg.input.numpad_joystick;
         self.keyboard.overrides = keymap::overrides(self.cfg.keymap.get(self.cfg.input.keyboard));
-        self.keyboard.numpad_port = pads::port_of_pad(0, self.cfg.input.swap_ports);
+        self.keyboard.numpad_port = self.pad_port(0);
         self.keyboard.clear();
         self.send_keys();
+        self.send(Cmd::PadPort(
+            pads::port_of_pad(0, self.cfg.input.swap_ports),
+            self.cfg.input.lightpen != "off",
+        ));
+        self.send(Cmd::Detect(self.cfg.machine.detect.clone()));
+    }
+
+    fn proposal_text(&self, p: detect::Proposal) -> String {
+        let key = |h: hotkeys::Hot| {
+            self.cfg
+                .hotkeys
+                .chords(h)
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "(no key)".into())
+        };
+        format!(
+            "{} {} = yes, {} = no",
+            p.text(),
+            key(hotkeys::Hot::Accept),
+            key(hotkeys::Hot::Decline)
+        )
+    }
+
+    /// Control port pad `n` drives: the running medium's port (#132) or the setting.
+    fn pad_port(&self, n: usize) -> usize {
+        match self.auto_port {
+            Some(p) if n == 0 => p,
+            Some(p) => 1 - p,
+            None => pads::port_of_pad(n, self.cfg.input.swap_ports),
+        }
+    }
+
+    /// Follow the emulation's auto detection (#132): pad port, proposal, and the
+    /// input devices remembered for the medium (applied while it runs).
+    fn track_medium(&mut self, st: &emu::Status) {
+        let fp = st.medium.as_ref().map(|m| m.fingerprint.clone());
+        if fp != self.auto_medium {
+            self.auto_medium = fp;
+            self.restore_auto_input();
+            if let Some(m) = &st.medium {
+                if let Some(p) = m.pots {
+                    self.auto_input_devices(p);
+                }
+                if m.light_pen {
+                    self.auto_input_pen();
+                }
+            }
+        }
+        if st.pad_port != self.auto_port {
+            self.auto_port = st.pad_port;
+            self.keyboard.numpad_port = self.pad_port(0);
+            self.send_joy(true);
+        }
+        self.proposal = st.proposal;
+    }
+
+    /// Paddles in `port` for the running medium (the setting is put back later).
+    fn auto_input_devices(&mut self, port: usize) {
+        if self.auto_devices.is_none() {
+            self.auto_devices = Some(self.cfg.input.port_devices.clone());
+        }
+        self.cfg.input.port_devices[port] = "paddles".into();
+        self.send(Cmd::PortDevice(port, self.cfg.input.port_device(port)));
+    }
+
+    /// A light pen on the mouse for the running medium.
+    fn auto_input_pen(&mut self) {
+        if self.auto_pen.is_none() {
+            self.auto_pen = Some(self.cfg.input.lightpen.clone());
+        }
+        self.cfg.input.lightpen = "up".into();
+        self.apply_config();
+    }
+
+    /// Put back what a medium's devices replaced.
+    fn restore_auto_input(&mut self) {
+        if let Some(d) = self.auto_devices.take() {
+            self.cfg.input.port_devices = d;
+            for p in 0..2 {
+                self.send(Cmd::PortDevice(p, self.cfg.input.port_device(p)));
+            }
+        }
+        if let Some(pen) = self.auto_pen.take() {
+            self.cfg.input.lightpen = pen;
+            self.apply_config();
+        }
+    }
+
+    /// Accept or decline the waiting proposal (#132).
+    fn answer_proposal(&mut self, yes: bool) {
+        let Some(p) = self.proposal.take() else {
+            return;
+        };
+        if yes {
+            match p {
+                detect::Proposal::Pots(port) => self.auto_input_devices(port),
+                detect::Proposal::LightPen => self.auto_input_pen(),
+                detect::Proposal::Keyboard => self.ui.show_pad_page(),
+                _ => {}
+            }
+        }
+        self.send(Cmd::Answer(p, yes));
+        self.shared.message.lock().unwrap().take();
     }
 
     fn send_keys(&mut self) {
@@ -765,7 +891,7 @@ impl App {
                     .into_iter()
                     .filter(|b| !hot.iter().any(|h| h.eq_ignore_ascii_case(b)));
                 let out = padmap::eval(&map, held, stick, t);
-                let port = pads::port_of_pad(n, self.cfg.input.swap_ports);
+                let port = self.pad_port(n);
                 joy[port] |= out.joy;
                 for p in 0..2 {
                     pots[port][p] |= out.pot[p];
@@ -1256,6 +1382,22 @@ impl App {
                 self.send(Cmd::Warp(self.warp));
             }
             Hot::Fullscreen => self.fullscreen(),
+            Hot::SwapPorts
+                if self.auto_medium.is_some()
+                    && self.cfg.machine.detect.on
+                    && self.cfg.machine.detect.joystick =>
+            {
+                // With a medium running, the choice belongs to it (remembered).
+                let p = 1 - self.pad_port(0);
+                self.auto_port = Some(p);
+                self.keyboard.numpad_port = p;
+                self.send(Cmd::ManualPort(p));
+                self.send_joy(true);
+                self.shared.notice(format!(
+                    "pad 1 → port {} (remembered for this program)",
+                    p + 1
+                ));
+            }
             Hot::SwapPorts => {
                 self.cfg.input.swap_ports = !self.cfg.input.swap_ports;
                 self.apply_config();
@@ -1263,6 +1405,8 @@ impl App {
                 let p = pads::port_of_pad(0, self.cfg.input.swap_ports) + 1;
                 self.shared.notice(format!("pad 1 → port {p}"));
             }
+            Hot::Accept => self.answer_proposal(true),
+            Hot::Decline => self.answer_proposal(false),
             Hot::Reset => self.send(Cmd::Reset),
             Hot::PowerCycle => self.power_cycle(),
             Hot::Degauss => self.degauss(),
@@ -2415,6 +2559,9 @@ CPU threads: {}",
             self.check_environment();
         }
         let setup_info = self.update_setup();
+        let status = self.shared.status.lock().unwrap().clone();
+        self.track_medium(&status);
+        let proposal = status.proposal.map(|p| self.proposal_text(p));
         let (Some(r), Some(state)) = (&mut self.renderer, &mut self.egui) else {
             return;
         };
@@ -2457,15 +2604,18 @@ CPU threads: {}",
                 self.last_shown = Some(t);
             }
         }
-        let status = self.shared.status.lock().unwrap().clone();
-        let message = self
-            .shared
-            .message
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(t, _)| t.elapsed() < MESSAGE_TIME)
-            .map(|(t, m)| (m.clone(), t.elapsed().as_secs_f32()));
+        let message = match proposal {
+            // A waiting suggestion stays on screen until answered or expired.
+            Some(p) => Some((p, 0.0)),
+            None => self
+                .shared
+                .message
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(t, _)| t.elapsed() < MESSAGE_TIME)
+                .map(|(t, m)| (m.clone(), t.elapsed().as_secs_f32())),
+        };
         let warp = self.shared.warp.load(Ordering::Relaxed);
         let paused = self.shared.paused.load(Ordering::Relaxed);
         let speed = self.shared.speed.load(Ordering::Relaxed) as f32 / 10.0;

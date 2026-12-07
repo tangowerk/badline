@@ -65,7 +65,13 @@ their images sit next to each other with a disk marker in the name
 (`game (disk 2).d64`, `game_side_b.g64`, `game-s2.d64`) or are listed in an `.m3u`:
 when the screen asks for another disk ("INSERT DISK 2", "TURN DISK OVER") it goes
 into drive 8 by itself (MACHINE → "Automatic disk change"), and the drive page has
-"Next disk of the set". The picture is
+"Next disk of the set". *Auto detection* (MACHINE, each part can be switched off)
+watches what the running program uses: pad 1 moves to the joystick port it reads,
+files named or marked NTSC (or PAL) start on that machine, and it suggests paddles,
+a light pen, keys on the pad or a real 1541 when the program needs them (Alt+Y /
+Alt+N). Everything is remembered per program – recognised by its content, so a
+disk you saved a highscore to stays the same program; MEDIA → "Running" shows it
+and forgets it. Nothing is looked up online. The picture is
 scaled sharply at the PAL pixel aspect or stretched to 4:3 (`--integer-scale`,
 `--crop visible|full|window|smart`; *smart* zooms onto the screen plus whatever the
 program draws into the border and follows it smoothly). CRT looks (VIDEO tab or
@@ -111,7 +117,7 @@ back. Picture settings fade the menu out for a moment so you see the change.
 | F12 | menu: MEDIA, MACHINE, VIDEO, AUDIO, INPUT, STATES, SYSTEM (gamepad: guide button) |
 | F11 | fullscreen |
 | F10 | warp (also used automatically while autostarting) |
-| F9 | swap joystick ports |
+| F9 | swap joystick ports (while a program runs: for that program, remembered) |
 | Ctrl+F12 / Ctrl+Shift+F12 | reset / power cycle |
 | Ctrl+F11 | screenshot (PNG into `Pictures/badline`, folder set on the VIDEO tab) |
 | Pause / Alt+P | pause / resume (a paused emulator uses next to no CPU) |
@@ -128,6 +134,7 @@ back. Picture settings fade the menu out for a moment so you see the change.
 | Alt+O | SID oscilloscope: the three voices and the mix as traces over the picture |
 | Alt+I | inspector: debugger, memory, graphics, cheats |
 | Alt+Z | freeze button of the cartridge (Action/Retro Replay, Final Cartridge III) |
+| Alt+Y / Alt+N | accept / decline a suggestion of the auto detection |
 | Alt+← (hold) | rewind: step back through the last 30 seconds, release to play on from there |
 
 Saved states keep the whole machine with its disks, cartridge and tape; loading one

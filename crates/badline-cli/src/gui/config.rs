@@ -292,6 +292,9 @@ pub struct MachineConfig {
     /// Rewind (#49): keep the last `rewind_seconds` of play.
     pub rewind: bool,
     pub rewind_secs: u32,
+    /// Auto detection (#132): joystick port, PAL/NTSC, real 1541, paddles, keyboard,
+    /// light pen.
+    pub detect: super::detect::DetectConfig,
 }
 
 impl Default for MachineConfig {
@@ -307,6 +310,7 @@ impl Default for MachineConfig {
             run_ahead_titles: Default::default(),
             rewind: true,
             rewind_secs: super::rewind::DEFAULT_SECONDS,
+            detect: Default::default(),
         }
     }
 }

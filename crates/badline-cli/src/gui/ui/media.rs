@@ -25,6 +25,7 @@ impl Ui {
             Sub::Drive(dev) => return self.drive_page(r, menu, cfg, v.status, dev),
             Sub::Tape => return self.tape_page(r, menu, cfg, v.status),
             Sub::Cart => return self.cart_page(r, menu, v.status),
+            Sub::Medium => return self.medium_page(r, menu, v.status),
             Sub::Pick(dev) => return self.pick_page(r, menu, cfg, v.status, dev),
             _ => {}
         }
@@ -38,6 +39,17 @@ impl Ui {
                 Some(9) => self.insert(st, cfg, 9, p),
                 Some(1) => self.insert_tape(st, cfg, p),
                 _ => {}
+            }
+        }
+        if let Some(m) = &st.medium {
+            r.section("PROGRAM");
+            if r.go(
+                "Running",
+                "What badline learned about the program: the joystick port it reads, PAL \
+                 or NTSC, real 1541, paddles, light pen – remembered for this program.",
+                &m.name,
+            ) {
+                menu.open(Sub::Medium);
             }
         }
         r.section("DRIVES");
@@ -106,7 +118,13 @@ impl Ui {
             r.section("RECENT");
             let mut open = None;
             for p in cfg.recent.iter().take(6) {
-                let name = file_name(Some(p)).unwrap_or_default();
+                // The name without tags and disk markers (#132), like the window title.
+                let name = p
+                    .file_stem()
+                    .map(|s| crate::medium::clean_stem(&s.to_string_lossy()).0)
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| file_name(Some(p)))
+                    .unwrap_or_default();
                 let dir = p
                     .parent()
                     .and_then(|d| d.file_name())
@@ -530,6 +548,33 @@ impl Ui {
         }
         if r.action("Eject", "Takes the tape out.", "") {
             self.emu(Cmd::EjectTape);
+        }
+    }
+
+    /// The running program's card (#132): name, fingerprint, remembered settings.
+    fn medium_page(&mut self, r: &mut Rows, menu: &mut Menu, st: &Status) {
+        let Some(m) = &st.medium else {
+            menu.close_sub();
+            return;
+        };
+        r.section("PROGRAM");
+        r.info("Name", &m.name);
+        r.info("Fingerprint", &m.fingerprint);
+        r.section("REMEMBERED");
+        if m.lines.is_empty() {
+            r.info("Nothing yet", "");
+        }
+        for l in &m.lines {
+            r.info(l, "");
+        }
+        if r.action_on(
+            "Forget",
+            "Forgets the joystick port, machine and answers badline remembered for this \
+             program; it detects them again.",
+            "",
+            !m.lines.is_empty(),
+        ) {
+            self.emu(Cmd::ForgetMedium);
         }
     }
 

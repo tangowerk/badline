@@ -485,6 +485,12 @@ impl Ui {
         None
     }
 
+    /// Open the menu at pad 1's mapping (keys on pad buttons, #132 keyboard games).
+    pub fn show_pad_page(&mut self) {
+        self.menu.go(menu::Tab::Input, menu::Sub::Pad(0));
+        self.open = true;
+    }
+
     /// Load a saved state (asks first about changed disks and flash it replaces).
     pub fn request_load_state(&mut self, st: &Status, which: super::states::Which) {
         self.guarded(st, &[8, 9], true, true, Pending::Emu(Cmd::LoadState(which)));
@@ -1143,13 +1149,19 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
 /// What is plugged into control port `port` (0/1): pads, the numpad joystick and
 /// the POT device, e.g. "P2: pad 1+numpad", "P1: paddles", "P1: –".
 fn port_text(cfg: &Config, v: &View, port: usize) -> String {
+    // The running program's port (#132) wins over the setting.
+    let port_of = |n: usize| match v.status.pad_port {
+        Some(p) if n == 0 => p,
+        Some(p) => 1 - p,
+        None => super::pads::port_of_pad(n, cfg.input.swap_ports),
+    };
     let mut parts: Vec<String> = Vec::new();
     for n in 0..v.pads.len().min(2) {
-        if super::pads::port_of_pad(n, cfg.input.swap_ports) == port {
+        if port_of(n) == port {
             parts.push(format!("pad {}", n + 1));
         }
     }
-    if cfg.input.numpad_joystick && super::pads::port_of_pad(0, cfg.input.swap_ports) == port {
+    if cfg.input.numpad_joystick && port_of(0) == port {
         parts.push("numpad".into());
     }
     let dev = cfg.input.port_devices[port].as_str();
