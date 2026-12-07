@@ -1,10 +1,11 @@
 //! MEDIA and STATES tabs of the menu (M24): drives, datasette, cartridge and the
 //! file browser as rows; saved states as a list with previews.
 
+use crate::gui::theme as th;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::menu::{Act, Menu, Rows, SECTION, Sub, TEXT, WARN};
+use super::menu::{Act, Menu, Rows, Sub};
 use super::{DISK_EXT, Entry, Pending, Ui, View, blank_tape_path, has_ext, mmss};
 use crate::gui::config::{Config, DriveMode};
 use crate::gui::emu::{Cmd, Status};
@@ -159,9 +160,9 @@ impl Ui {
     /// Letters jump to the first entry that starts with them.
     fn browser_rows(&mut self, r: &mut Rows, menu: &mut Menu, more: bool) -> Option<Pick> {
         let dir = self.browser.title();
-        r.note(&dir, SECTION);
+        r.note(&dir, th::section());
         if let Some(e) = &self.browser.error {
-            r.note(e, WARN);
+            r.note(e, th::warn());
         }
         let base = r.next_index();
         // Type-ahead: letters typed within a second add up.
@@ -237,7 +238,7 @@ impl Ui {
             }
         }
         if self.browser.entries.is_empty() {
-            r.note("  (no C64 files here)", SECTION);
+            r.note("  (no C64 files here)", th::section());
         }
         if r.action("Home folder", "Jump to your home folder.", "")
             && let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
@@ -408,17 +409,17 @@ impl Ui {
         r.section("CONTENTS");
         let mut load = None;
         match &d.listing {
-            None => r.note("  (reading …)", SECTION),
+            None => r.note("  (reading …)", th::section()),
             Some(l) if l.note.is_some() => r.note(
                 &format!("  {}", l.note.clone().unwrap_or_default()),
-                SECTION,
+                th::section(),
             ),
             Some(l) if r.has_charset() => {
                 // As LIST shows it, in the C64's own character set.
                 if let Some(h) = &l.header {
                     r.c64_line(&crate::gui::emu::header_line(h), &l.title, "", false);
                 } else {
-                    r.info_color("Disk name", &l.title, TEXT);
+                    r.info_color("Disk name", &l.title, th::text());
                 }
                 for e in &l.entries {
                     if r.c64_line(
@@ -436,7 +437,7 @@ impl Ui {
                 }
             }
             Some(l) => {
-                r.info_color("Disk name", &l.title, TEXT);
+                r.info_color("Disk name", &l.title, th::text());
                 for e in &l.entries {
                     if r.item(
                         &format!("\"{}\"", e.name),
@@ -668,12 +669,12 @@ impl Ui {
             crate::gui::states::size_text(self.states.total_size())
         ));
         if let Some(m) = &self.states.message {
-            r.note(&format!("  {m}"), SECTION);
+            r.note(&format!("  {m}"), th::section());
         }
         if shown.is_empty() {
             r.note(
                 &format!("  No saved states yet – {save} saves the running machine."),
-                SECTION,
+                th::section(),
             );
         }
         let th = r.m.row * 2.6;

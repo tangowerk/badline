@@ -347,6 +347,9 @@ pub struct UiConfig {
     pub app_menu: bool,
     /// Little jokes about Commodore and the 80s as notices (#146).
     pub easter_eggs: bool,
+    /// Colours of menu, OSD and status line (#144): "c64", "cyberpunk", "pinup",
+    /// "matteblack" (`gui::theme::THEMES`).
+    pub theme: String,
 }
 
 impl Default for UiConfig {
@@ -355,6 +358,7 @@ impl Default for UiConfig {
             start_hints: true,
             app_menu: true,
             easter_eggs: true,
+            theme: "c64".into(),
         }
     }
 }

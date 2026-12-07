@@ -1,11 +1,12 @@
 //! Settings tabs of the menu (M24): MACHINE, VIDEO, AUDIO, INPUT, SYSTEM.
 //! One row per setting; explanations live in the help line of the focused row.
 
+use crate::gui::theme as th;
 use badline_core::c64::sid::{Board, SidModel};
 use badline_core::c64::vic::VicModel;
 use std::path::PathBuf;
 
-use super::menu::{Act, Menu, Rows, Sub, TEXT, WARN};
+use super::menu::{Act, Menu, Rows, Sub};
 use super::{Action, Pending, Ui, UpdateView, View, volume};
 use crate::gui::config::{Config, KeyboardMode};
 use crate::gui::emu::Cmd;
@@ -565,7 +566,7 @@ impl Ui {
             self.config();
         }
 
-        r.section("ON SCREEN");
+        r.section("ON th::screen()");
         if let Some(on) = r.toggle(
             "Status line",
             "Drives, tape, ports, speed and fps in the border at the bottom.",
@@ -683,7 +684,7 @@ impl Ui {
     pub(super) fn tab_audio(&mut self, r: &mut Rows, _menu: &mut Menu, cfg: &mut Config, v: &View) {
         r.section("SOUND");
         if !v.status.has_audio {
-            r.info_color("Audio device", "none – running silent", WARN);
+            r.info_color("Audio device", "none – running silent", th::warn());
         }
         let vol = cfg.audio.volume.min(100) as f32;
         if let Some(n) = r.slider(
@@ -1034,16 +1035,16 @@ impl Ui {
                     r.ui.interact(kr, r.ui.scope_id().with(("key", name)), Sense::click());
                 let waiting = self.map_capture.as_deref() == Some(target.as_str());
                 let (fill, fg) = if waiting {
-                    (super::menu::LABEL, super::menu::SCREEN)
+                    (th::label(), th::screen())
                 } else if resp.hovered() {
-                    (super::menu::LINE, TEXT)
+                    (th::line(), th::text())
                 } else if used.iter().any(|u| u == name) {
-                    (super::menu::SCREEN, WARN)
+                    (th::screen(), th::warn())
                 } else {
-                    (super::menu::SCREEN, TEXT)
+                    (th::screen(), th::text())
                 };
                 p.rect_filled(kr, 0.0, fill);
-                p.rect_stroke(kr, 0.0, (1.0, super::menu::LABEL), egui::StrokeKind::Inside);
+                p.rect_stroke(kr, 0.0, (1.0, th::label()), egui::StrokeKind::Inside);
                 p.text(kr.center(), Align2::CENTER_CENTER, label, font.clone(), fg);
                 if resp.clicked() {
                     clicked = Some(target);
@@ -1063,12 +1064,12 @@ impl Ui {
             r.info_color(
                 "Waiting",
                 &format!("press the PC key for {what} … (ESC cancels)"),
-                WARN,
+                th::warn(),
             );
         } else {
             r.note(
                 "  Click a C64 key, then press the PC key that should type it.",
-                super::menu::SECTION,
+                th::section(),
             );
         }
         if let Some(on) = r.toggle(
@@ -1207,11 +1208,7 @@ impl Ui {
                 .find(|&h| cfg.hotkeys.pad_button(h).eq_ignore_ascii_case(name));
             let label = pad_button_label(name);
             if let Some(h) = hot {
-                r.info_color(
-                    label,
-                    &format!("hotkey: {}", h.label()),
-                    super::menu::SECTION,
-                );
+                r.info_color(label, &format!("hotkey: {}", h.label()), th::section());
                 continue;
             }
             let cur = map
@@ -1292,10 +1289,10 @@ impl Ui {
         let p = r.ui.painter().clone();
         let c = pos2(area.left() + m.ch + size / 2.0, area.top() + size / 2.0);
         let rad = size / 2.0;
-        p.circle_stroke(c, rad, Stroke::new(1.0, super::menu::LABEL));
-        p.circle_filled(c, rad * map.deadzone as f32 / 100.0, super::menu::LINE);
+        p.circle_stroke(c, rad, Stroke::new(1.0, th::label()));
+        p.circle_filled(c, rad * map.deadzone as f32 / 100.0, th::line());
         let dot = c + vec2(stick.0.clamp(-1.0, 1.0), -stick.1.clamp(-1.0, 1.0)) * rad;
-        p.circle_filled(dot, m.body * 0.3, super::menu::TEXT);
+        p.circle_filled(dot, m.body * 0.3, th::text());
         let font = FontId::new(m.body, super::menu::body_family());
         let x = c.x + rad + m.ch * 3.0;
         let dirs = [
@@ -1324,14 +1321,14 @@ impl Ui {
                 Align2::LEFT_TOP,
                 label,
                 font.clone(),
-                super::menu::LABEL,
+                th::label(),
             );
             p.text(
                 pos2(x + m.ch * 10.0, y),
                 Align2::LEFT_TOP,
                 value,
                 font.clone(),
-                TEXT,
+                th::text(),
             );
         };
         let shown = |v: &[&str]| {
@@ -1389,10 +1386,14 @@ impl Ui {
         }
         r.section("SYSTEM CHECK");
         for c in v.checks {
-            let color = if c.level == Level::Ok { TEXT } else { WARN };
+            let color = if c.level == Level::Ok {
+                th::text()
+            } else {
+                th::warn()
+            };
             r.info_color(c.what, &c.detail, color);
             if let Some(a) = c.advice {
-                r.note(&format!("  → {a}"), WARN);
+                r.note(&format!("  → {a}"), th::warn());
             }
             if c.fetch_roms
                 && r.action(
@@ -1457,7 +1458,7 @@ impl Ui {
                         "Not updating itself: {why}. Update it the way it was installed, \
                          or download it from {page}"
                     ),
-                    WARN,
+                    th::warn(),
                 ),
             },
             UpdateView::Installed(_)
@@ -1485,6 +1486,19 @@ impl Ui {
         ) {
             cfg.ui.start_hints = on;
             self.config();
+        }
+        {
+            let labels = th::THEMES.map(|t| t.label);
+            if let Some(i) = r.choice(
+                "Theme",
+                "Colours of this menu, the notices and the status line. The C64 picture \
+                 itself stays as it is.",
+                &labels,
+                th::index(&cfg.ui.theme),
+            ) {
+                cfg.ui.theme = th::THEMES[i].name.to_string();
+                self.config();
+            }
         }
         if let Some(on) = r.toggle(
             "Easter eggs",
@@ -1525,11 +1539,11 @@ impl Ui {
              Press Start 2P and Departure Mono) come under their own open-source \
              licenses, whose notices travel with the program. The Commodore ROMs are \
              not part of badline.",
-            TEXT,
+            th::text(),
         );
         r.section("LICENSE TEXTS PER KIND");
         for (name, n) in licenses::kinds() {
-            r.note(&format!("{n:>4}  {name}"), TEXT);
+            r.note(&format!("{n:>4}  {name}"), th::text());
         }
     }
 
@@ -1674,7 +1688,7 @@ impl Ui {
             "(type)",
         );
         if t.happened.len() > 40 {
-            r.note(&format!("  {}", t.happened), TEXT);
+            r.note(&format!("  {}", t.happened), th::text());
         }
         r.text(
             "Expected",
@@ -1683,7 +1697,7 @@ impl Ui {
             "(type)",
         );
         if t.expected.len() > 40 {
-            r.note(&format!("  {}", t.expected), TEXT);
+            r.note(&format!("  {}", t.expected), th::text());
         }
         r.text(
             "Program",

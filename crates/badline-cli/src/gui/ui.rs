@@ -2,6 +2,7 @@
 //! `ui/settings.rs`, `ui/media.rs`), start card, OSD, status line, ROM dialog.
 //! Fonts (OFL, `assets/fonts`): Press Start 2P for titles, Departure Mono for text.
 
+use crate::gui::theme as th;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,15 +19,11 @@ use super::emu::{Cmd, DriveStatus, Status, TapeStatus};
 use badline_core::c64::datasette::Button as TapeKey;
 
 /// C64 light blue ($6C5EB5) and the lighter accent of the mockup.
-const LBLUE: Color32 = Color32::from_rgb(0x6C, 0x5E, 0xB5);
 pub(super) const ACCENT: Color32 = Color32::from_rgb(0x8F, 0x84, 0xE8);
 pub(super) const PANEL: Color32 = Color32::from_rgba_premultiplied(13, 13, 21, 236);
 pub(super) const MUTED: Color32 = Color32::from_rgb(0x88, 0x88, 0x99);
 const LED_RED: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x30);
-const WARN: Color32 = Color32::from_rgb(0xFF, 0xCF, 0x7A);
 /// Traffic lights in the C64 look: yellow (palette 7) and light red (10).
-const WARN_C64: Color32 = menu::WARN;
-const BAD_C64: Color32 = Color32::from_rgb(0xD0, 0x7C, 0x70);
 /// Status line height (points).
 pub const STATUS_H: f32 = 24.0;
 
@@ -98,33 +95,45 @@ pub fn setup(ctx: &egui::Context) {
         vec!["departure".into(), "petscii".into(), "Hack".into()],
     );
     ctx.set_fonts(fonts);
+    apply_visuals(ctx);
+    ctx.all_styles_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(8.0, 5.0);
+        s.spacing.button_padding = Vec2::new(9.0, 3.0);
+    });
+}
 
-    // C64 screen colours, square corners (M24) – the same look as the menu.
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = menu::SCREEN;
-    v.window_fill = menu::SCREEN;
-    v.window_stroke = Stroke::new(2.0, menu::LABEL);
+/// The current theme's colours (#144) as egui visuals, square corners (M24) – the
+/// same look as the menu. Call again after [`th::set`] changed the theme.
+pub fn apply_visuals(ctx: &egui::Context) {
+    let mut v = if th::t().light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    v.panel_fill = th::screen();
+    v.window_fill = th::screen();
+    v.window_stroke = Stroke::new(2.0, th::label());
     v.window_corner_radius = CornerRadius::ZERO;
     v.window_shadow = egui::Shadow::NONE;
     v.popup_shadow = egui::Shadow::NONE;
     v.menu_corner_radius = CornerRadius::ZERO;
-    v.extreme_bg_color = Color32::from_rgb(40, 30, 96);
-    v.faint_bg_color = Color32::from_rgb(62, 48, 136);
-    v.selection.bg_fill = menu::LABEL;
-    v.selection.stroke = Stroke::new(1.0, menu::TEXT);
-    v.hyperlink_color = WARN;
+    v.extreme_bg_color = th::deep();
+    v.faint_bg_color = th::faint();
+    v.selection.bg_fill = th::label();
+    v.selection.stroke = Stroke::new(1.0, th::text());
+    v.hyperlink_color = th::warn();
     v.override_text_color = None;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, menu::LABEL);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, menu::LINE);
-    v.widgets.inactive.weak_bg_fill = menu::LINE;
-    v.widgets.inactive.bg_fill = menu::LINE;
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, menu::TEXT);
-    v.widgets.hovered.weak_bg_fill = menu::LABEL;
-    v.widgets.hovered.bg_fill = menu::LABEL;
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, menu::SCREEN);
-    v.widgets.active.weak_bg_fill = menu::TEXT;
-    v.widgets.active.bg_fill = menu::TEXT;
-    v.widgets.active.fg_stroke = Stroke::new(1.0, menu::SCREEN);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, th::label());
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, th::line());
+    v.widgets.inactive.weak_bg_fill = th::line();
+    v.widgets.inactive.bg_fill = th::line();
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0, th::text());
+    v.widgets.hovered.weak_bg_fill = th::label();
+    v.widgets.hovered.bg_fill = th::label();
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, th::screen());
+    v.widgets.active.weak_bg_fill = th::text();
+    v.widgets.active.bg_fill = th::text();
+    v.widgets.active.fg_stroke = Stroke::new(1.0, th::screen());
     for w in [
         &mut v.widgets.noninteractive,
         &mut v.widgets.inactive,
@@ -135,11 +144,9 @@ pub fn setup(ctx: &egui::Context) {
         w.corner_radius = CornerRadius::ZERO;
         w.expansion = 0.0;
     }
-    ctx.set_visuals(v);
-    ctx.all_styles_mut(|s| {
-        s.spacing.item_spacing = Vec2::new(8.0, 5.0);
-        s.spacing.button_padding = Vec2::new(9.0, 3.0);
-    });
+    // Whatever the system's dark/light preference: the theme decides.
+    ctx.set_visuals_of(egui::Theme::Dark, v.clone());
+    ctx.set_visuals_of(egui::Theme::Light, v);
 }
 
 /// What the UI asks the app to do.
@@ -516,9 +523,9 @@ impl Ui {
                     let b = egui::Button::new(
                         RichText::new(format!(" MENU  {key} "))
                             .font(egui::FontId::new(14.0, menu::body_family()))
-                            .color(menu::SCREEN),
+                            .color(th::screen()),
                     )
-                    .fill(menu::LABEL)
+                    .fill(th::label())
                     .corner_radius(0);
                     if ui.add(b).clicked() {
                         self.toggle();
@@ -687,23 +694,23 @@ impl Ui {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(menu::SCREEN)
-                    .stroke(Stroke::new(m.title / 4.0, menu::BORDER))
+                    .fill(th::screen())
+                    .stroke(Stroke::new(m.title / 4.0, th::border()))
                     .inner_margin(Margin::same((m.ch * 2.0) as i8))
                     .show(ui, |ui| {
                         ui.set_max_width(m.ch * 52.0);
                         ui.spacing_mut().item_spacing = Vec2::new(m.ch, m.body * 0.35);
                         let heading = |ui: &mut egui::Ui, t: &str| {
-                            ui.label(RichText::new(t).font(title.clone()).color(menu::SECTION));
+                            ui.label(RichText::new(t).font(title.clone()).color(th::section()));
                             ui.add_space(m.body * 0.3);
                         };
                         if !issues.is_empty() {
                             heading(ui, "SYSTEM CHECK");
                             for c in &issues {
                                 let color = match c.level {
-                                    Level::Ok => menu::TEXT,
-                                    Level::Warn => WARN_C64,
-                                    Level::Bad => BAD_C64,
+                                    Level::Ok => th::text(),
+                                    Level::Warn => th::warn(),
+                                    Level::Bad => th::bad(),
                                 };
                                 ui.horizontal_top(|ui| {
                                     // Square LED on the first text line.
@@ -722,17 +729,17 @@ impl Ui {
                                         egui::Layout::left_to_right(egui::Align::Min),
                                         |ui| {
                                             ui.set_min_width(m.ch * 8.0);
-                                            ui.label(text(c.what, menu::LABEL));
+                                            ui.label(text(c.what, th::label()));
                                         },
                                     );
                                     ui.vertical(|ui| {
-                                        ui.label(text(&c.detail, menu::TEXT));
+                                        ui.label(text(&c.detail, th::text()));
                                         if let Some(a) = c.advice {
                                             ui.label(text(&format!("→ {a}"), color));
                                         }
                                         if c.fetch_roms
                                             && ui
-                                                .button(text("Download ROMs", menu::TEXT))
+                                                .button(text("Download ROMs", th::text()))
                                                 .clicked()
                                         {
                                             self.actions.push(Action::FetchRoms);
@@ -762,8 +769,8 @@ impl Ui {
                                         if k.is_empty() {
                                             continue;
                                         }
-                                        ui.label(text(&k, menu::TEXT));
-                                        ui.label(text(h.label(), menu::LABEL));
+                                        ui.label(text(&k, th::text()));
+                                        ui.label(text(h.label(), th::label()));
                                         ui.end_row();
                                     }
                                 });
@@ -775,7 +782,7 @@ impl Ui {
                                 .add(
                                     egui::Button::new(text(
                                         &format!("Hotkeys at start  < {on} >"),
-                                        menu::TEXT,
+                                        th::text(),
                                     ))
                                     .frame(false),
                                 )
@@ -787,7 +794,7 @@ impl Ui {
                             ui.add_space(m.ch * 2.0);
                             if ui
                                 .add(
-                                    egui::Button::new(text(" OK ", menu::SCREEN)).fill(menu::LABEL),
+                                    egui::Button::new(text(" OK ", th::screen())).fill(th::label()),
                                 )
                                 .clicked()
                             {
@@ -828,9 +835,9 @@ pub fn volume(cfg: &Config) -> f32 {
 }
 
 fn primary(text: &str) -> egui::Button<'static> {
-    egui::Button::new(px(text.to_string(), 14.0).color(Color32::WHITE))
-        .fill(LBLUE)
-        .stroke(Stroke::new(1.0, ACCENT))
+    egui::Button::new(px(text.to_string(), 14.0).color(th::text()))
+        .fill(th::line())
+        .stroke(Stroke::new(1.0, th::label()))
 }
 
 fn led(ui: &mut egui::Ui, level: f32, size: f32) {
@@ -974,11 +981,11 @@ fn osd(ctx: &egui::Context, v: &View) {
         .interactable(false)
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                let badge = |ui: &mut egui::Ui, text: &str, fill: Color32| {
+                let badge = |ui: &mut egui::Ui, text: &str, fill: Color32, ink: Color32| {
                     Frame::new()
                         .fill(fill)
                         .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| ui.label(px(text, 14.0).color(Color32::WHITE)));
+                        .show(ui, |ui| ui.label(px(text, 14.0).color(ink)));
                 };
                 if let Some(secs) = rec {
                     let s = secs as u64;
@@ -987,24 +994,23 @@ fn osd(ctx: &egui::Context, v: &View) {
                     } else {
                         format!("● REC {}:{:02}", s / 60, s % 60)
                     };
-                    badge(ui, &text, Color32::from_rgb(170, 30, 30));
+                    badge(ui, &text, Color32::from_rgb(170, 30, 30), Color32::WHITE);
                 }
                 if v.paused {
-                    badge(ui, "PAUSED", Color32::from_rgb(136, 57, 50));
+                    badge(ui, "PAUSED", Color32::from_rgb(136, 57, 50), Color32::WHITE);
                 } else if v.warp {
-                    badge(ui, "WARP", menu::LABEL);
+                    badge(ui, "WARP", th::label(), th::screen());
                 }
                 if let Some(m) = msg {
-                    let a = |c: u8| (c as f32 * alpha) as u8;
                     Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(53, 40, 121, a(230)))
+                        .fill(th::fade(th::screen(), alpha * 230.0 / 255.0))
                         .inner_margin(Margin::symmetric(8, 4))
                         .show(ui, |ui| {
                             ui.set_max_width(ctx.content_rect().width() * 0.7);
                             ui.label(
                                 RichText::new(m)
                                     .size(13.0)
-                                    .color(Color32::from_rgba_unmultiplied(255, 255, 255, a(255))),
+                                    .color(th::fade(th::text(), alpha)),
                             );
                         });
                 }
@@ -1020,16 +1026,11 @@ fn telemetry_box(ctx: &egui::Context, lines: &[String]) {
         .interactable(false)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(53, 40, 121, 220))
+                .fill(th::fade(th::screen(), 220.0 / 255.0))
                 .inner_margin(Margin::symmetric(8, 5))
                 .show(ui, |ui| {
                     for l in lines {
-                        ui.label(
-                            RichText::new(l)
-                                .monospace()
-                                .size(12.0)
-                                .color(Color32::from_gray(225)),
-                        );
+                        ui.label(RichText::new(l).monospace().size(12.0).color(th::text()));
                     }
                 });
         });
@@ -1071,14 +1072,14 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
         .interactable(false)
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(10, 10, 18, 170))
+                .fill(th::status_bg())
                 .inner_margin(Margin::symmetric(12, 3))
                 .show(ui, |ui| {
                     ui.set_width(width - 24.0);
                     ui.set_height(STATUS_H - 6.0);
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        let f = |t: String| px(t, 14.0).color(Color32::from_rgb(200, 200, 216));
+                        let f = |t: String| px(t, 14.0).color(th::status_text());
                         for (i, d) in v.status.drives.iter().enumerate() {
                             if d.mode == DriveMode::Off {
                                 continue;
@@ -1109,7 +1110,7 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                         }
                         if let Some(m) = v.message.filter(|_| !cfg.video.osd) {
                             ui.add(
-                                egui::Label::new(RichText::new(m).color(WARN).size(12.0))
+                                egui::Label::new(RichText::new(m).color(th::warn()).size(12.0))
                                     .truncate(),
                             );
                         }
@@ -1416,23 +1417,23 @@ impl FileBrowser {
             ui.add(egui::Label::new(RichText::new(self.title()).monospace()).truncate());
         });
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Filter").color(MUTED));
+            ui.label(RichText::new("Filter").color(th::section()));
             ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(180.0));
             if self.dirs_pickable {
                 ui.label(
                     RichText::new("no selection = this folder")
-                        .color(MUTED)
+                        .color(th::section())
                         .small(),
                 );
             }
         });
         if let Some(e) = &self.error {
-            ui.label(RichText::new(e).color(WARN));
+            ui.label(RichText::new(e).color(th::warn()));
         }
         let filter = self.filter.to_lowercase();
         let inside = self.in_archive();
         Frame::new()
-            .fill(Color32::from_rgb(40, 30, 96))
+            .fill(th::deep())
             .inner_margin(Margin::same(4))
             .show(ui, |ui| {
                 // Fixed height: dialogs around the list must not jump while filtering.
@@ -1446,8 +1447,10 @@ impl FileBrowser {
                                 continue;
                             }
                             let text = match kind {
-                                Entry::Dir => RichText::new(format!("{name}/")).color(ACCENT),
-                                Entry::Archive => RichText::new(format!("{name} ▸")).color(ACCENT),
+                                Entry::Dir => RichText::new(format!("{name}/")).color(th::label()),
+                                Entry::Archive => {
+                                    RichText::new(format!("{name} ▸")).color(th::label())
+                                }
                                 Entry::File => RichText::new(name.as_str()),
                             };
                             let r = ui.add(
@@ -1516,13 +1519,13 @@ impl RomDialog {
         ctx.layer_painter(egui::LayerId::background()).rect_filled(
             ctx.content_rect(),
             0.0,
-            Color32::from_rgb(0x35, 0x28, 0x79),
+            th::screen(),
         );
         egui::Modal::new(egui::Id::unique("roms")).show(ctx, |ui| {
             ui.set_width(520.0);
-            ui.label(px("C64 ROMs needed", 20.0).color(Color32::WHITE));
+            ui.label(px("C64 ROMs needed", 20.0).color(th::text()));
             ui.label(format!("No usable ROM set in {}.", self.dir.display()));
-            ui.label(RichText::new(&self.error).color(MUTED).small());
+            ui.label(RichText::new(&self.error).color(th::section()).small());
             ui.add_space(4.0);
             ui.label(
                 "Download fetches the stock KERNAL, BASIC, character and 1541 DOS ROMs \

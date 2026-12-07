@@ -10,6 +10,7 @@
 //! key, so the existing pause handling (hotkey, OSD) applies.
 
 use super::ui::menu;
+use crate::gui::theme as th;
 use badline_core::c64::debug::{Kind, TraceEntry};
 use badline_core::cpu::{Cpu, disasm};
 use egui::{Color32, FontId, RichText, Sense};
@@ -242,15 +243,15 @@ impl Inspector {
                 ui.set_min_size(rect.size());
                 ui.set_max_size(rect.size());
                 ui.set_clip_rect(rect);
-                ui.painter().rect_filled(rect, 0.0, menu::SCREEN);
+                ui.painter().rect_filled(rect, 0.0, th::screen());
                 ui.painter().line_segment(
                     [rect.left_top(), rect.left_bottom()],
-                    egui::Stroke::new(2.0, menu::BORDER),
+                    egui::Stroke::new(2.0, th::border()),
                 );
                 egui::Frame::new()
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
-                        ui.visuals_mut().override_text_color = Some(menu::TEXT);
+                        ui.visuals_mut().override_text_color = Some(th::text());
                         ui.horizontal(|ui| {
                             for (t, name) in [
                                 (Tab::Cpu, "CPU"),
@@ -320,7 +321,7 @@ impl Inspector {
         });
         if s.remote {
             ui.label(
-                mono("A remote debugger is connected – it controls the run.").color(menu::WARN),
+                mono("A remote debugger is connected – it controls the run.").color(th::warn()),
             );
         }
         let state = match (&s.stopped, paused) {
@@ -328,7 +329,7 @@ impl Inspector {
             (_, true) => "paused".into(),
             _ => "running".into(),
         };
-        ui.label(mono(state).color(if paused { menu::WARN } else { menu::SECTION }));
+        ui.label(mono(state).color(if paused { th::warn() } else { th::section() }));
         let c = &s.cpu;
         let flags: String = "NV-BDIZC"
             .chars()
@@ -344,7 +345,7 @@ impl Inspector {
                 "line {:3}  cycle {:2}  clock {}",
                 s.line, s.cycle, c.cycles
             ))
-            .color(menu::SECTION),
+            .color(th::section()),
         );
         ui.separator();
         // Disassembly: the last instructions from the history, then from PC on.
@@ -385,9 +386,9 @@ impl Inspector {
             let cursor = if current { "▶" } else { " " };
             let mut t = mono(format!("{mark}{cursor} {addr:04X}  {text}"));
             if current {
-                t = t.color(menu::WARN);
+                t = t.color(th::warn());
             } else if back.contains(&addr) {
-                t = t.color(menu::SECTION);
+                t = t.color(th::section());
             }
             let r = ui.add(egui::Label::new(t).sense(Sense::click()));
             if r.clicked() {
@@ -399,7 +400,7 @@ impl Inspector {
             r.on_hover_text("click: breakpoint on/off");
         }
         ui.separator();
-        ui.label(mono("BREAKPOINTS").color(menu::SECTION));
+        ui.label(mono("BREAKPOINTS").color(th::section()));
         ui.horizontal(|ui| {
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.break_text)
@@ -420,7 +421,7 @@ impl Inspector {
             }
         });
         if let Some(e) = &self.error {
-            ui.label(mono(e).color(menu::WARN));
+            ui.label(mono(e).color(th::warn()));
         }
         for b in &s.breaks {
             ui.horizontal(|ui| {
@@ -474,7 +475,7 @@ impl Inspector {
                     let base = self.mem_addr.wrapping_add(row * 8);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(mono(format!("{base:04X}")).color(menu::SECTION));
+                        ui.label(mono(format!("{base:04X}")).color(th::section()));
                         for i in 0..8u16 {
                             let a = base.wrapping_add(i);
                             let v = mem[a as usize];
@@ -490,7 +491,7 @@ impl Inspector {
                                 ));
                             }
                             if self.selected == Some(a) {
-                                t = t.color(menu::WARN).underline();
+                                t = t.color(th::warn()).underline();
                             }
                             if ui.add(egui::Label::new(t).sense(Sense::click())).clicked() {
                                 self.selected = Some(a);
@@ -507,7 +508,7 @@ impl Inspector {
                                 }
                             })
                             .collect();
-                        ui.label(mono(text).color(menu::SECTION));
+                        ui.label(mono(text).color(th::section()));
                     });
                 }
             })
@@ -637,7 +638,7 @@ impl Inspector {
         };
         ui.add(egui::Image::new(&*tex).fit_to_exact_size(egui::vec2(256.0, 256.0)));
         ui.separator();
-        ui.label(mono("SPRITES").color(menu::SECTION));
+        ui.label(mono("SPRITES").color(th::section()));
         let enabled = v[0x15];
         let msb = v[0x10];
         let mc = v[0x1C];
@@ -691,9 +692,9 @@ impl Inspector {
                         );
                         let on = enabled & (1 << n) != 0;
                         ui.label(mono(format!("#{n} {x},{y}")).size(12.0).color(if on {
-                            menu::TEXT
+                            th::text()
                         } else {
-                            menu::LINE
+                            th::line()
                         }))
                         .on_hover_text(format!(
                             "sprite {n}: {} · data ${data:04X} (pointer ${ptr:02X}) · {}",
@@ -715,7 +716,7 @@ impl Inspector {
     fn cheats_tab(&mut self, ui: &mut egui::Ui, s: &Snap, cmds: &mut Vec<DebugCmd>) {
         ui.label(
             mono("Find a counter (lives, energy …): start a search, play, then keep what changed the way the counter did.")
-                .color(menu::SECTION),
+                .color(th::section()),
         );
         ui.horizontal_wrapped(|ui| {
             if ui.button(mono("New search")).clicked() {
@@ -779,9 +780,9 @@ impl Inspector {
                 });
         }
         ui.separator();
-        ui.label(mono("FROZEN").color(menu::SECTION));
+        ui.label(mono("FROZEN").color(th::section()));
         if s.frozen.is_empty() {
-            ui.label(mono("nothing frozen").color(menu::LINE));
+            ui.label(mono("nothing frozen").color(th::line()));
         }
         for &(a, v) in &s.frozen {
             ui.horizontal(|ui| {

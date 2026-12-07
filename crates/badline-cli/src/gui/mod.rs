@@ -37,6 +37,7 @@ pub mod states_page;
 pub mod sync;
 pub mod syscheck;
 pub mod system;
+pub mod theme;
 pub mod ui;
 pub mod video;
 pub mod wintimer;
@@ -145,6 +146,7 @@ pub fn run(opts: Options) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     quit_signal::install();
     let egui_ctx = egui::Context::default();
+    theme::set(&cfg.ui.theme);
     ui::setup(&egui_ctx);
     // System changes left over from a crash: undo them first (M13 S4).
     let system = system::System::new(&config::config_dir()).shared();
@@ -2566,6 +2568,10 @@ CPU threads: {}",
         let pad_live: Vec<_> = (0..self.pad_names.len())
             .map(|n| self.pads.held(n))
             .collect();
+        // Theme switched on the SYSTEM page (#144): new colours from this frame on.
+        if theme::set(&self.cfg.ui.theme) {
+            ui::apply_visuals(&self.egui_ctx);
+        }
         if self.cfg.ui.easter_eggs {
             let at = status.at_prompt && !paused && !warp;
             if let Some(m) = self.eggs.prompt(at, self.shared.now()) {

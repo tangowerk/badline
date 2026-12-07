@@ -6,18 +6,10 @@
 //! fed in by the app as [`Nav`] events) and mouse (hover focuses, click acts,
 //! right click = more). The focused row's help shows at the bottom.
 
+use crate::gui::theme as th;
 use std::time::{Duration, Instant};
 
 use egui::{Align, Align2, Color32, FontFamily, FontId, Rect, Sense, Vec2, pos2, vec2};
-
-/// Colours of the approved mockup (C64 blue / light blue, softened white).
-pub const BORDER: Color32 = Color32::from_rgb(120, 106, 196);
-pub const SCREEN: Color32 = Color32::from_rgb(53, 40, 121);
-pub const TEXT: Color32 = Color32::from_rgb(240, 240, 240);
-pub const LABEL: Color32 = BORDER;
-pub const SECTION: Color32 = Color32::from_rgb(150, 140, 200);
-pub const LINE: Color32 = Color32::from_rgb(88, 76, 160);
-pub const WARN: Color32 = Color32::from_rgb(205, 214, 128);
 
 pub fn title_family() -> FontFamily {
     FontFamily::Name("c64title".into())
@@ -498,7 +490,7 @@ impl<'u> Rows<'u> {
             Align2::LEFT_CENTER,
             title,
             FontId::new(self.m.title, title_family()),
-            SECTION,
+            th::section(),
         );
     }
 
@@ -599,14 +591,14 @@ impl<'u> Rows<'u> {
         }
         let p = self.ui.painter().clone();
         if focused {
-            p.rect_filled(rect, 0.0, LABEL);
+            p.rect_filled(rect, 0.0, th::label());
         }
         let (lc, vc) = if focused {
-            (SCREEN, SCREEN)
+            (th::screen(), th::screen())
         } else if !enabled {
-            (LINE, LINE)
+            (th::line(), th::line())
         } else {
-            (LABEL, TEXT)
+            (th::label(), th::text())
         };
         let font = FontId::new(m.body, body_family());
         let y = rect.top() + m.row / 2.0;
@@ -634,19 +626,19 @@ impl<'u> Rows<'u> {
                         Align2::LEFT_TOP,
                         label,
                         font.clone(),
-                        if focused { SCREEN } else { TEXT },
+                        if focused { th::screen() } else { th::text() },
                     );
                     let g = p.layout(v.to_string(), font.clone(), vc, rect.right() - x - m.ch);
                     p.galley(pos2(x, rect.top() + m.body * 1.6), g, vc);
                 } else {
-                    text(x, label, if focused { SCREEN } else { lc });
+                    text(x, label, if focused { th::screen() } else { lc });
                     text(vx, v, vc);
                 }
                 value_text = v.to_string();
             }
             Kind::C64(codes, _) => {
                 if let Some((tex, side)) = self.c64 {
-                    let c = if focused { SCREEN } else { TEXT };
+                    let c = if focused { th::screen() } else { th::text() };
                     for (i, &code) in codes.iter().enumerate() {
                         let r = Rect::from_min_size(
                             pos2(lx + i as f32 * side, rect.top()),
@@ -681,7 +673,7 @@ impl<'u> Rows<'u> {
                         pos2(b0 + c as f32 * cw, y - m.body * 0.3),
                         vec2(cw - (m.body / 11.0).max(1.0), m.body * 0.6),
                     );
-                    p.rect_filled(r, 0.0, if c < on { vc } else { LINE });
+                    p.rect_filled(r, 0.0, if c < on { vc } else { th::line() });
                 }
                 let r = text(b1 + m.ch, v, vc);
                 text(r + m.ch, ">", vc);
@@ -834,7 +826,7 @@ impl<'u> Rows<'u> {
 
     /// Label + value, not focusable.
     pub fn info(&mut self, label: &str, value: &str) {
-        self.row(label, "", Kind::Info(value, TEXT), true);
+        self.row(label, "", Kind::Info(value, th::text()), true);
     }
 
     pub fn info_color(&mut self, label: &str, value: &str, color: Color32) {
@@ -874,13 +866,13 @@ impl<'u> Rows<'u> {
         self.count += 1;
         self.rects.push(rect);
         let p = self.ui.painter().clone();
-        p.rect_filled(rect, 0.0, LABEL);
+        p.rect_filled(rect, 0.0, th::label());
         p.text(
             pos2(rect.left() + m.ch * 0.5, rect.center().y),
             Align2::LEFT_CENTER,
             label,
             FontId::new(m.body, body_family()),
-            SCREEN,
+            th::screen(),
         );
         let er = Rect::from_min_max(
             pos2(rect.left() + self.label_w, rect.top() + m.body * 0.15),
@@ -892,8 +884,8 @@ impl<'u> Rows<'u> {
             .scope_builder(egui::UiBuilder::new().max_rect(er), |ui| {
                 let te = egui::TextEdit::singleline(&mut e.text)
                     .font(FontId::new(m.body, body_family()))
-                    .text_color(TEXT)
-                    .background_color(SCREEN)
+                    .text_color(th::text())
+                    .background_color(th::screen())
                     .frame(egui::Frame::NONE)
                     .desired_width(er.width())
                     .id(id);
@@ -1024,22 +1016,22 @@ pub fn frame(
     let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique("menu"));
     let painter = ctx.layer_painter(layer);
     if !peek {
-        painter.rect_filled(screen, 0.0, BORDER);
-        painter.rect_filled(inner, 0.0, SCREEN);
+        painter.rect_filled(screen, 0.0, th::border());
+        painter.rect_filled(inner, 0.0, th::screen());
         let tf = FontId::new(m.title, title_family());
         painter.text(
             pos2(content_x.0, title_y),
             Align2::LEFT_CENTER,
             "**** BADLINE ****",
             tf.clone(),
-            LABEL,
+            th::label(),
         );
         painter.text(
             pos2(content_x.1, title_y),
             Align2::RIGHT_CENTER,
             status,
             FontId::new(m.body, body_family()),
-            SECTION,
+            th::section(),
         );
     }
 
@@ -1088,16 +1080,16 @@ pub fn frame(
                 let resp = ui.interact(r, egui::Id::unique(("tab", t.label())), Sense::click());
                 let on = t == menu.tab;
                 if on {
-                    ui.painter().rect_filled(r, 0.0, LABEL);
+                    ui.painter().rect_filled(r, 0.0, th::label());
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(r, 0.0, LINE);
+                    ui.painter().rect_filled(r, 0.0, th::line());
                 }
                 ui.painter().text(
                     r.center(),
                     Align2::CENTER_CENTER,
                     t.label(),
                     tab_font.clone(),
-                    if on { SCREEN } else { LABEL },
+                    if on { th::screen() } else { th::label() },
                 );
                 if resp.clicked() {
                     clicked_tab = Some(t);
@@ -1109,7 +1101,7 @@ pub fn frame(
                     pos2(content_x.0, rows_top - m.row * 0.35),
                     pos2(content_x.1, rows_top - m.row * 0.35),
                 ],
-                (snap(m.body / 11.0).max(1.0), LINE),
+                (snap(m.body / 11.0).max(1.0), th::line()),
             );
             // Back link for the mouse on sub-pages.
             let deep = menu.stack().len() > 1;
@@ -1138,7 +1130,7 @@ pub fn frame(
                             egui::Label::new(
                                 egui::RichText::new("← back")
                                     .font(FontId::new(m.body, body_family()))
-                                    .color(SECTION),
+                                    .color(th::section()),
                             )
                             .sense(Sense::click()),
                         );
@@ -1235,13 +1227,13 @@ pub fn frame(
         // Only a strip with the focused setting: the picture stays visible.
         let font = FontId::new(m.body, body_family());
         let text = format!("{}   < {} >", focus_text.0, focus_text.1);
-        let g = painter.layout_no_wrap(text, font, SCREEN);
+        let g = painter.layout_no_wrap(text, font, th::screen());
         let r = Rect::from_center_size(
             pos2(screen.center().x, screen.bottom() - m.row * 2.0),
             g.size() + vec2(m.ch * 4.0, m.body),
         );
-        painter.rect_filled(r, 0.0, LABEL);
-        painter.galley(r.center() - g.size() / 2.0, g, SCREEN);
+        painter.rect_filled(r, 0.0, th::label());
+        painter.galley(r.center() - g.size() / 2.0, g, th::screen());
         ctx.request_repaint_after(Duration::from_millis(100));
         return out;
     }
@@ -1250,10 +1242,10 @@ pub fn frame(
     let font = FontId::new(m.body, body_family());
     painter.line_segment(
         [pos2(content_x.0, help_top), pos2(content_x.1, help_top)],
-        (snap(m.body / 11.0).max(1.0), LINE),
+        (snap(m.body / 11.0).max(1.0), th::line()),
     );
-    let g = painter.layout(help, font.clone(), LABEL, content_x.1 - content_x.0);
-    painter.galley(pos2(content_x.0, help_top + m.body * 0.6), g, LABEL);
+    let g = painter.layout(help, font.clone(), th::label(), content_x.1 - content_x.0);
+    painter.galley(pos2(content_x.0, help_top + m.body * 0.6), g, th::label());
     painter.text(
         pos2(content_x.0, inner.bottom() - m.row * 0.8),
         Align2::LEFT_CENTER,
@@ -1263,7 +1255,7 @@ pub fn frame(
             footer(menu.device, hint, menu.stacks[menu.tab.index()].len() > 1)
         },
         font.clone(),
-        SECTION,
+        th::section(),
     );
 
     // Popup box.
@@ -1290,14 +1282,14 @@ pub fn frame(
             egui::Order::Tooltip,
             egui::Id::unique("menu-popup"),
         ));
-        lp.rect_filled(r.expand(m.ch * 0.5), 0.0, LABEL);
-        lp.rect_filled(r, 0.0, SCREEN);
+        lp.rect_filled(r.expand(m.ch * 0.5), 0.0, th::label());
+        lp.rect_filled(r, 0.0, th::screen());
         lp.text(
             pos2(r.left() + m.ch * 2.0, r.top() + m.row * 0.7),
             Align2::LEFT_CENTER,
             &pop.title,
             FontId::new(m.title, title_family()),
-            SECTION,
+            th::section(),
         );
         for (i, l) in pop.lines.iter().enumerate() {
             lp.text(
@@ -1305,7 +1297,7 @@ pub fn frame(
                 Align2::LEFT_CENTER,
                 l,
                 font.clone(),
-                TEXT,
+                th::text(),
             );
         }
         let mut chosen = None;
@@ -1330,14 +1322,14 @@ pub fn frame(
             }
             let on = i == pop.focus;
             if on {
-                lp.rect_filled(rr, 0.0, LABEL);
+                lp.rect_filled(rr, 0.0, th::label());
             }
             lp.text(
                 pos2(rr.left() + m.ch, rr.center().y),
                 Align2::LEFT_CENTER,
                 it,
                 font.clone(),
-                if on { SCREEN } else { TEXT },
+                if on { th::screen() } else { th::text() },
             );
         }
         if let Some(i) = hover

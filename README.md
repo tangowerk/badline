@@ -205,6 +205,8 @@ All hotkeys can be rebound in INPUT → Hotkeys, to other keys or to gamepad but
   a disk are never written behind your back – on eject or quit badline asks
   whether to save them to the image (D64, or a G64 beside it).
 - **Status line**: drive LEDs and track, joystick ports, keyboard mode, speed, FPS.
+- **Themes**: SYSTEM → Theme colours the menu, notices and status line – C64 (the
+  machine's own blue), Cyberpunk, Pin-up or Matte Black; switches at once.
 - Settings live in `config.toml` (`~/.config/badline/`, `~/Library/Application
   Support/badline/` or `%APPDATA%\badline\`).
 
