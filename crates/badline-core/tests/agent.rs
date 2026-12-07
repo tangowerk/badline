@@ -295,3 +295,18 @@ fn practice_scores_rule_sets() {
     // Deterministic.
     assert_eq!(play(&m, &careful, &trial), good);
 }
+
+#[test]
+fn agent_time_is_counted() {
+    let mut m = game();
+    let mut rec = Recording::start(&m);
+    m.run_cycles(1000);
+    rec.set_control(&m, true);
+    m.run_cycles(500);
+    rec.set_control(&m, false);
+    m.run_cycles(200);
+    rec.set_control(&m, true);
+    m.run_cycles(300);
+    assert_eq!(rec.agent_cycles(m.cpu.cycles), 800);
+    assert!(rec.agent_at(m.cpu.cycles));
+}

@@ -26,6 +26,90 @@ pub struct Session {
     pub note: Option<String>,
     /// Worker threads for practice runs.
     pub cores: usize,
+    /// The game being played and what the agent remembers about it.
+    pub game: Option<Game>,
+    /// The host records the session (GUI, coach): `record`/`record_stop` are refused,
+    /// so the coach cannot throw the player's recording away.
+    pub host_records: bool,
+}
+
+/// The program on the machine (host-side identity, #132 fingerprint) and the
+/// agent's memory of it, kept in a file per game.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Game {
+    pub fingerprint: String,
+    pub name: String,
+    /// The memory file (`<dir>/<fingerprint>.json`).
+    pub path: std::path::PathBuf,
+    pub memory: Memory,
+}
+
+/// What the agent keeps about one game between sessions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Memory {
+    /// The coach's notes: RAM map, how the game works, what worked.
+    pub notes: String,
+    /// The last rule set (applied when the game starts again).
+    pub rules: String,
+    /// The coach's score expression for practice runs.
+    pub score: String,
+}
+
+impl Memory {
+    pub fn is_empty(&self) -> bool {
+        self.notes.is_empty() && self.rules.is_empty() && self.score.is_empty()
+    }
+
+    fn to_json(&self, g: &Game) -> String {
+        let v = serde_json::json!({
+            "name": g.name,
+            "fingerprint": g.fingerprint,
+            "notes": self.notes,
+            "rules": self.rules,
+            "score": self.score,
+        });
+        serde_json::to_string_pretty(&v).expect("json") + "\n"
+    }
+
+    fn from_json(s: &str) -> Memory {
+        let v: Value = serde_json::from_str(s).unwrap_or(Value::Null);
+        let f = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+        Memory {
+            notes: f("notes"),
+            rules: f("rules"),
+            score: f("score"),
+        }
+    }
+}
+
+impl Game {
+    /// The game with its memory from `dir` (empty when there is none yet).
+    pub fn load(dir: &std::path::Path, fingerprint: &str, name: &str) -> Game {
+        let path = dir.join(format!("{fingerprint}.json"));
+        let memory = std::fs::read_to_string(&path)
+            .map(|s| Memory::from_json(&s))
+            .unwrap_or_default();
+        Game {
+            fingerprint: fingerprint.into(),
+            name: name.into(),
+            path,
+            memory,
+        }
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        if let Some(d) = self.path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&self.path, self.memory.to_json(self))
+            .map_err(|e| format!("{}: {e}", self.path.display()))
+    }
+
+    /// Forget everything learned about the game (deletes the file).
+    pub fn forget(&mut self) {
+        self.memory = Memory::default();
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 impl Default for Session {
@@ -36,6 +120,8 @@ impl Default for Session {
             reflexes: Reflexes::default(),
             note: None,
             cores: default_cores(),
+            game: None,
+            host_records: false,
         }
     }
 }
@@ -81,6 +167,28 @@ impl Session {
     pub fn set_control(&mut self, m: &C64, agent: bool) {
         if let Some(rec) = &mut self.rec {
             rec.set_control(m, agent);
+        }
+    }
+
+    /// A new game is on the machine (`None` = unknown program): its remembered
+    /// rules replace the current ones. Returns whether there was a memory.
+    pub fn set_game(&mut self, game: Option<Game>) -> bool {
+        let known = game.as_ref().is_some_and(|g| !g.memory.is_empty());
+        let rules = game
+            .as_ref()
+            .and_then(|g| RuleSet::parse(&g.memory.rules).ok())
+            .unwrap_or_default();
+        self.reflexes.set_rules(rules);
+        self.game = game;
+        known
+    }
+
+    /// Save the memory (if a game is known); errors go into the status note.
+    fn save_memory(&mut self) {
+        if let Some(g) = &self.game
+            && let Err(e) = g.save()
+        {
+            self.note = Some(format!("memory not saved: {e}"));
         }
     }
 
@@ -194,6 +302,9 @@ fn secs(frames: usize) -> String {
 /// The MCP tool `agent`.
 pub fn tool(s: &mut Session, m: &mut C64, a: &Value) -> Result<String, String> {
     let action = get_str(a, "action").unwrap_or("status");
+    if s.host_records && matches!(action, "record" | "record_stop") {
+        return Err("badline records the session itself – nothing to start or stop".into());
+    }
     match action {
         "status" => Ok(status(s, m)),
         "record" => {
@@ -322,6 +433,10 @@ pub fn tool(s: &mut Session, m: &mut C64, a: &Value) -> Result<String, String> {
             let text = get_str(a, "rules").ok_or("missing argument: rules (one rule per line)")?;
             let set = RuleSet::parse(text)?;
             s.reflexes.set_rules(set);
+            if let Some(g) = &mut s.game {
+                g.memory.rules = s.reflexes.rules().to_string();
+            }
+            s.save_memory();
             Ok(rules_text(&s.reflexes))
         }
         "play" => {
@@ -336,13 +451,72 @@ pub fn tool(s: &mut Session, m: &mut C64, a: &Value) -> Result<String, String> {
             Ok(out)
         }
         "practice" => practice_tool(s, m, a),
+        "memory" => Ok(memory_text(s)),
+        "remember" => {
+            let g = s
+                .game
+                .as_mut()
+                .ok_or("no known game on the machine – nothing to remember it by")?;
+            let notes = get_str(a, "notes");
+            let score = get_str(a, "score");
+            if notes.is_none() && score.is_none() {
+                return Err("pass notes (replaces the notes) and/or score".into());
+            }
+            if let Some(sc) = score {
+                Cond::parse(sc).map_err(|e| format!("score: {e}"))?;
+                g.memory.score = sc.trim().to_string();
+            }
+            if let Some(n) = notes {
+                if n.len() > MAX_NOTES {
+                    return Err(format!(
+                        "notes: {} bytes, at most {MAX_NOTES} – keep them short",
+                        n.len()
+                    ));
+                }
+                g.memory.notes = n.trim().to_string();
+            }
+            s.save_memory();
+            Ok(memory_text(s))
+        }
         _ => Err(format!(
-            "unknown action '{action}' (status, record, record_stop, motion, counters, timeline, ram, inputs_when, rules, set_rules, play, practice)"
+            "unknown action '{action}' (status, record, record_stop, motion, counters, timeline, ram, inputs_when, rules, set_rules, play, practice, memory, remember)"
         )),
     }
 }
 
-fn rules_text(r: &Reflexes) -> String {
+/// Longest notes the agent may keep per game (they go into every first prompt).
+pub const MAX_NOTES: usize = 8 * 1024;
+
+fn memory_text(s: &Session) -> String {
+    match &s.game {
+        None => "game: unknown (no medium identified) – memory off\n".into(),
+        Some(g) => {
+            let m = &g.memory;
+            let mut out = format!("game: {} ({})\n", g.name, g.fingerprint);
+            if m.is_empty() {
+                out.push_str("memory: empty (first time with this game)\n");
+                return out;
+            }
+            if !m.score.is_empty() {
+                out.push_str(&format!("score: {}\n", m.score));
+            }
+            out.push_str(&format!(
+                "notes:\n{}\n",
+                if m.notes.is_empty() {
+                    "  (none)"
+                } else {
+                    &m.notes
+                }
+            ));
+            if !m.rules.is_empty() {
+                out.push_str(&format!("rules:\n{}\n", m.rules.trim_end()));
+            }
+            out
+        }
+    }
+}
+
+pub fn rules_text(r: &Reflexes) -> String {
     if r.rules().rules.is_empty() {
         return "rules: none\n".into();
     }
@@ -380,6 +554,18 @@ fn status(s: &mut Session, m: &C64) -> String {
                 ""
             }
         ));
+    }
+    match &s.game {
+        Some(g) => out.push_str(&format!(
+            "game: {} – memory {}\n",
+            g.name,
+            if g.memory.is_empty() {
+                "empty"
+            } else {
+                "kept (action memory)"
+            }
+        )),
+        None => out.push_str("game: unknown – memory off\n"),
     }
     out.push_str(&rules_text(&s.reflexes));
     out.push_str(&format!("practice threads: {}\n", s.cores));
@@ -586,5 +772,66 @@ mod tests {
         // The agent's play went into the recording as agent frames.
         let out = call(&mut s, &mut m, serde_json::json!({"action":"status"})).unwrap();
         assert!(out.contains("recording:"), "{out}");
+    }
+
+    #[test]
+    fn memory_is_kept_per_game() {
+        let dir = std::env::temp_dir().join(format!("badline-agent-mem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = game();
+        let mut s = Session::default();
+        let call = |s: &mut Session, m: &mut C64, v: Value| tool(s, m, &v);
+        assert!(
+            call(
+                &mut s,
+                &mut m,
+                serde_json::json!({"action":"remember","notes":"x"})
+            )
+            .is_err()
+        );
+        assert!(!s.set_game(Some(Game::load(&dir, "00ff00ff00ff00ff", "Test Game"))));
+        call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"set_rules","rules":"home: [$FB] < $90 => joy2 right"}),
+        )
+        .unwrap();
+        let out = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"remember","notes":"$FB = ship X","score":"[$FB]"}),
+        )
+        .unwrap();
+        assert!(
+            out.contains("$FB = ship X") && out.contains("score: [$FB]"),
+            "{out}"
+        );
+        assert!(
+            call(
+                &mut s,
+                &mut m,
+                serde_json::json!({"action":"remember","score":"[$"})
+            )
+            .is_err()
+        );
+        // A new session on the same game starts with the remembered rules.
+        let mut t = Session::default();
+        assert!(t.set_game(Some(Game::load(&dir, "00ff00ff00ff00ff", "Test Game"))));
+        assert_eq!(t.reflexes.rules().rules.len(), 1);
+        assert_eq!(t.game.as_ref().unwrap().memory.notes, "$FB = ship X");
+        // Another game: no rules, empty memory.
+        assert!(!t.set_game(Some(Game::load(&dir, "1111111111111111", "Other"))));
+        assert!(t.reflexes.rules().rules.is_empty());
+        let mut g = Game::load(&dir, "00ff00ff00ff00ff", "Test Game");
+        g.forget();
+        assert!(
+            Game::load(&dir, "00ff00ff00ff00ff", "Test Game")
+                .memory
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // A host-run recording cannot be dropped by the coach.
+        t.host_records = true;
+        assert!(call(&mut t, &mut m, serde_json::json!({"action":"record_stop"})).is_err());
     }
 }

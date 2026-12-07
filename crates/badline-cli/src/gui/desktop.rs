@@ -162,7 +162,10 @@ mod tests {
     #[test]
     fn exec_line_is_quoted_per_spec() {
         let t = entry_text(Path::new("/home/user/.local/bin/badline"));
-        assert!(t.contains("\nExec=/home/user/.local/bin/badline %f\n"), "{t}");
+        assert!(
+            t.contains("\nExec=/home/user/.local/bin/badline %f\n"),
+            "{t}"
+        );
         assert!(t.contains("\nIcon=badline\n"));
         let t = entry_text(Path::new("/home/k c/My $Apps/100%/bad\"line"));
         assert!(

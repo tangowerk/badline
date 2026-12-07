@@ -3,6 +3,7 @@
 use badline_core::cpu::Cpu;
 use badline_core::cpu::disasm;
 use badline_core::machine::Machine;
+use std::path::PathBuf;
 
 /// Parse `$C000`, `0xC000`, `%1010` or decimal.
 pub fn parse_num(s: &str) -> Result<u32, String> {
@@ -250,4 +251,34 @@ pub fn t64_entry(path: &std::path::Path, n: usize) -> Result<(Vec<u8>, String), 
         .get(n)
         .ok_or(format!("{}: no entry {n}", path.display()))?;
     Ok((e.to_prg(), list))
+}
+
+/// Platform config directory for badline.
+pub fn config_dir() -> PathBuf {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let home = || env("HOME").unwrap_or_default();
+    let base = if cfg!(windows) {
+        env("APPDATA").unwrap_or_default()
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support")
+    } else {
+        env("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"))
+    };
+    base.join("badline")
+}
+
+/// Platform data directory for badline (saved states): `$XDG_DATA_HOME/badline`
+/// (`~/.local/share/badline`) on Linux, the config folder elsewhere.
+pub fn data_dir() -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        return config_dir();
+    }
+    let env = |k: &str| {
+        std::env::var_os(k)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    env("XDG_DATA_HOME")
+        .unwrap_or_else(|| env("HOME").unwrap_or_default().join(".local/share"))
+        .join("badline")
 }

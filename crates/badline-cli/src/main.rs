@@ -472,6 +472,34 @@ enum Cmd {
         #[arg(long)]
         roms: Option<PathBuf>,
     },
+    /// Headless test stand for the AI agent's coach (#109): starts the game, gives
+    /// the coach (Claude Code or another CLI agent, logged in as you) a turn, lets its
+    /// rules play in warp, repeats. Prints what the coach does.
+    Coach {
+        file: PathBuf,
+        /// Coach turns to run.
+        #[arg(long, default_value_t = 2)]
+        turns: u32,
+        /// Game seconds the rules play between turns.
+        #[arg(long, default_value_t = 30.0)]
+        interval: f64,
+        /// Claude model (alias or id) for the Claude Code backend.
+        #[arg(long)]
+        model: Option<String>,
+        /// Other CLI agent instead of Claude Code: a shell command run per turn (turn
+        /// message on stdin; endpoint in $BADLINE_MCP_URL/$BADLINE_MCP_TOKEN, MCP
+        /// config file in $BADLINE_MCP_CONFIG, system prompt file in
+        /// $BADLINE_SYSTEM_PROMPT).
+        #[arg(long)]
+        command: Option<String>,
+        /// Memory folder (default: the data folder's `agent`).
+        #[arg(long)]
+        memory: Option<PathBuf>,
+        #[arg(long)]
+        screenshot: Option<PathBuf>,
+        #[arg(long)]
+        roms: Option<PathBuf>,
+    },
     /// Serve the MCP endpoint (streamable HTTP).
     Mcp {
         #[arg(long, default_value = "127.0.0.1:6464")]
@@ -852,6 +880,30 @@ fn main() -> ExitCode {
             file,
             warp,
         ),
+        Cmd::Coach {
+            file,
+            turns,
+            interval,
+            model,
+            command,
+            memory,
+            screenshot,
+            roms,
+        } => badline_cli::coach::headless(badline_cli::coach::HeadlessOptions {
+            file,
+            roms: roms::resolve_dir(roms.as_deref()),
+            backend: match command {
+                Some(c) => badline_cli::coach::Backend::Command(c),
+                None => badline_cli::coach::Backend::Claude {
+                    program: "claude".into(),
+                    model,
+                },
+            },
+            turns,
+            interval,
+            memory_dir: memory.unwrap_or_else(badline_cli::coach::memory_dir),
+            screenshot,
+        }),
         Cmd::Mcp { listen, roms } => {
             badline_cli::mcp::serve(&listen, roms::resolve_dir(roms.as_deref()))
         }

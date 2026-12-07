@@ -723,35 +723,7 @@ pub fn next_screenshot(dir: &Path) -> PathBuf {
         .unwrap()
 }
 
-/// Platform config directory for badline.
-pub fn config_dir() -> PathBuf {
-    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
-    let home = || env("HOME").unwrap_or_default();
-    let base = if cfg!(windows) {
-        env("APPDATA").unwrap_or_default()
-    } else if cfg!(target_os = "macos") {
-        home().join("Library/Application Support")
-    } else {
-        env("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config"))
-    };
-    base.join("badline")
-}
-
-/// Platform data directory for badline (saved states): `$XDG_DATA_HOME/badline`
-/// (`~/.local/share/badline`) on Linux, the config folder elsewhere.
-pub fn data_dir() -> PathBuf {
-    if cfg!(any(windows, target_os = "macos")) {
-        return config_dir();
-    }
-    let env = |k: &str| {
-        std::env::var_os(k)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    env("XDG_DATA_HOME")
-        .unwrap_or_else(|| env("HOME").unwrap_or_default().join(".local/share"))
-        .join("badline")
-}
+pub use crate::util::{config_dir, data_dir};
 
 #[cfg(test)]
 mod tests {

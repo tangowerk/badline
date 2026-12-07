@@ -609,6 +609,24 @@ impl Recording {
         i > 0 && self.control[i - 1].1
     }
 
+    /// Cycles from the start up to `now` the agent was in control.
+    pub fn agent_cycles(&self, now: u64) -> u64 {
+        let mut total = 0;
+        let mut since: Option<u64> = None;
+        for &(c, agent) in &self.control {
+            let c = c.min(now);
+            match (agent, since) {
+                (true, None) => since = Some(c),
+                (false, Some(s)) => {
+                    total += c - s;
+                    since = None;
+                }
+                _ => {}
+            }
+        }
+        total + since.map_or(0, |s| now.saturating_sub(s))
+    }
+
     /// First recorded cycle.
     pub fn start_cycle(&self) -> u64 {
         self.start.cpu.cycles

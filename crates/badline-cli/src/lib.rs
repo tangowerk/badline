@@ -8,6 +8,7 @@ pub mod agent;
 pub mod archive;
 pub mod audio;
 pub mod binmon;
+pub mod coach;
 pub mod dashboard;
 pub mod diskset;
 pub mod fastloaders;

@@ -633,7 +633,7 @@ impl App {
                 let (tx, handle) = emu::spawn(setup, Arc::clone(&self.shared), file);
                 if let Some(listen) = self.opts.mcp.take() {
                     let tx = tx.clone();
-                    let r = crate::mcp::serve_with(&listen, move |body| {
+                    let r = crate::mcp::serve_with(&listen, None, move |body| {
                         let (rtx, rrx) = std::sync::mpsc::channel();
                         let busy = || {
                             tiny_http::Response::from_string("emulation not running")

@@ -40,28 +40,62 @@ pub fn serve(listen: &str, roms_dir: PathBuf) -> Result<(), String> {
         }
     };
     let mut state = State::new(m, roms_dir);
-    http_loop(&server, |body| state.handle_http(body));
+    http_loop(&server, None, |body| state.handle_http(body));
     Ok(())
 }
 
 /// MCP endpoint whose requests are answered elsewhere (the GUI's emulation thread,
 /// [`State::embedded`]): `handle` gets the POST body and returns the response.
+/// `listen` may use port 0 (a free port is picked); the bound address is returned.
+/// With `token`, only requests carrying `Authorization: Bearer <token>` get through
+/// (the coach's private endpoint, #109).
 pub fn serve_with(
     listen: &str,
+    token: Option<String>,
     handle: impl FnMut(&str) -> HttpResponse + Send + 'static,
-) -> Result<(), String> {
+) -> Result<std::net::SocketAddr, String> {
     let server = Server::http(listen).map_err(|e| format!("bind {listen}: {e}"))?;
-    eprintln!("badline MCP server on http://{listen}/mcp (GUI machine)");
+    let addr = server
+        .server_addr()
+        .to_ip()
+        .ok_or_else(|| format!("bind {listen}: not an IP address"))?;
+    if token.is_none() {
+        eprintln!("badline MCP server on http://{addr}/mcp (GUI machine)");
+    }
     let mut handle = handle;
     std::thread::Builder::new()
         .name("mcp".into())
-        .spawn(move || http_loop(&server, &mut handle))
+        .spawn(move || http_loop(&server, token.as_deref(), &mut handle))
         .map_err(|e| e.to_string())?;
-    Ok(())
+    Ok(addr)
 }
 
-fn http_loop(server: &Server, mut handle: impl FnMut(&str) -> HttpResponse) {
+/// A random bearer token for a private endpoint (from the OS's hashed randomness).
+pub fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    (0..4)
+        .map(|i| {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_u64(i);
+            h.write_u128(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+            );
+            format!("{:016x}", h.finish())
+        })
+        .collect()
+}
+
+fn http_loop(server: &Server, token: Option<&str>, mut handle: impl FnMut(&str) -> HttpResponse) {
     for mut req in server.incoming_requests() {
+        let authorized = token.is_none_or(|t| {
+            req.headers().iter().any(|h| {
+                h.field.equiv("Authorization")
+                    && h.value.as_str().strip_prefix("Bearer ") == Some(t)
+            })
+        });
         let origin_ok = req
             .headers()
             .iter()
@@ -75,6 +109,8 @@ fn http_loop(server: &Server, mut handle: impl FnMut(&str) -> HttpResponse) {
         let path = req.url().split('?').next().unwrap_or("").to_string();
         let resp = if !origin_ok {
             Response::from_string("forbidden origin").with_status_code(403)
+        } else if !authorized {
+            Response::from_string("unauthorized").with_status_code(401)
         } else if path != "/mcp" {
             Response::from_string("not found").with_status_code(404)
         } else {
@@ -2223,8 +2259,8 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"max_cycles":{"type":["string","integer"]}}}},
         {"name":"debug","description":"C64 debugger (#134). action: 'list' (default) shows the breakpoints; 'add' sets one: kind = exec | read | write | access | raster, address (or from/to for a range; raster: line numbers), cond = condition (A X Y S P PC, LINE, CYC, flags N V B D I Z C, [addr] = memory byte, $hex %bin decimal, == != < > <= >= & | + - * && || ! ( ) – e.g. 'A == $20 && [$D012] > 100'), ignore = matches to skip, once = remove after the first stop; 'remove'/'enable'/'disable' with id; 'clear' removes all; 'run' runs until one hits (watchpoints stop after the accessing instruction, raster at the next instruction boundary; also trap/JAM/max_cycles, default 10M); 'step_into' (count), 'step_over' (a JSR runs until it returns), 'step_out' (until the current subroutine/handler returns) – all stop at breakpoints too; 'history' shows the last `count` (default 40, max 1000) instructions the debugger executed with cycle, raster line/cycle and registers (history_len sets how many are kept, default 10000); 'profile_start'/'profile_stop' switch the profiler (executions and cycles per instruction address while the debugger runs), 'profile' lists the top `count` (default 20) addresses by cycles. Runs under the debugger decode accesses per instruction and are slower than `run`; the plain `breakpoints`/`run` tools are separate.",
          "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove","enable","disable","clear","run","step_into","step_over","step_out","history","profile_start","profile_stop","profile"]},"kind":{"type":"string","enum":["exec","read","write","access","raster"]},"address":addr,"from":addr,"to":addr,"cond":{"type":"string"},"ignore":{"type":"integer"},"once":{"type":"boolean"},"id":{"type":"integer"},"count":{"type":["string","integer"]},"max_cycles":{"type":["string","integer"]},"history_len":{"type":"integer"}}}},
-        {"name":"agent","description":"AI agent (#109): learns a game from a recorded play session and plays it with rules that run every frame (real time; the model only writes and revises them). action: 'status' (default); 'record' starts recording the session at the current state (inputs from joystick/keys/port_device/lightpen and play are noted per cycle; tools that change the machine otherwise – write_memory, load_file, machine_reset, state load … – restart the recording); 'record_stop' drops it. Questions about the recording (frame numbers count from its start, 50 per second): 'motion' (top, agent_too) = RAM bytes that move with a joystick axis (player position; lag = frames until the move); 'counters' (top, max_changes) = bytes that rarely fall (lives, energy, time) or only rise (score) with their history; 'timeline' (address, max) = a byte's changes; 'ram' (frame, address, length) = RAM at a frame; 'inputs_when' (cond over [addr] only, port) = what the player pressed in frames where cond held. Rules: 'rules' shows them, 'set_rules' (rules = text, one per line: `name: <condition> => joy2 left+fire key SPACE hold N rest N`; condition as in debug incl. * ; first rule to claim a joystick axis wins, fire/keys add up, hold = frames pressed after firing, rest = frames released afterwards (taps fire)); 'play' (frames, default 250) runs the game with the rules in control and returns the screen. 'practice' tries rule sets on machine copies in warp on worker threads: variants (array of rule texts, default the current rules), starts (omit = now, a count = evenly spread over the recording, or frame numbers), frames (default 1500), score (expression: value at the end minus at the start, e.g. '[$FE] * 1000 + [$FC]'), until (stop condition, e.g. game over), cores.",
-         "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","record","record_stop","motion","counters","timeline","ram","inputs_when","rules","set_rules","play","practice"]},"top":{"type":"integer"},"agent_too":{"type":"boolean"},"max_changes":{"type":"integer"},"address":{"type":["string","integer"]},"max":{"type":"integer"},"frame":{"type":"integer"},"length":{"type":"integer"},"cond":{"type":"string"},"port":{"type":"integer","enum":[1,2]},"rules":{"type":"string"},"frames":{"type":"integer"},"variants":{"type":"array","items":{"type":"string"}},"starts":{"type":["integer","array"]},"score":{"type":"string"},"until":{"type":"string"},"cores":{"type":"integer"}}}},
+        {"name":"agent","description":"AI agent (#109): learns a game from a recorded play session and plays it with rules that run every frame (real time; the model only writes and revises them). action: 'status' (default); 'record' starts recording the session at the current state (inputs from joystick/keys/port_device/lightpen and play are noted per cycle; tools that change the machine otherwise – write_memory, load_file, machine_reset, state load … – restart the recording); 'record_stop' drops it. Questions about the recording (frame numbers count from its start, 50 per second): 'motion' (top, agent_too) = RAM bytes that move with a joystick axis (player position; lag = frames until the move); 'counters' (top, max_changes) = bytes that rarely fall (lives, energy, time) or only rise (score) with their history; 'timeline' (address, max) = a byte's changes; 'ram' (frame, address, length) = RAM at a frame; 'inputs_when' (cond over [addr] only, port) = what the player pressed in frames where cond held. Rules: 'rules' shows them, 'set_rules' (rules = text, one per line: `name: <condition> => joy2 left+fire key SPACE hold N rest N`; condition as in debug incl. * ; first rule to claim a joystick axis wins, fire/keys add up, hold = frames pressed after firing, rest = frames released afterwards (taps fire)); 'play' (frames, default 250) runs the game with the rules in control and returns the screen. 'practice' tries rule sets on machine copies in warp on worker threads: variants (array of rule texts, default the current rules), starts (omit = now, a count = evenly spread over the recording, or frame numbers), frames (default 1500), score (expression: value at the end minus at the start, e.g. '[$FE] * 1000 + [$FC]'), until (stop condition, e.g. game over), cores. Memory per game (when the program on the machine is known): 'memory' shows the notes, score expression and rules kept from earlier sessions (rules are restored when the game starts and saved on every set_rules); 'remember' (notes = full replacement text, at most 8 KiB: RAM map, how the game works, what worked; score = the score expression for practice) saves them.",
+         "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","record","record_stop","motion","counters","timeline","ram","inputs_when","rules","set_rules","play","practice","memory","remember"]},"notes":{"type":"string"},"top":{"type":"integer"},"agent_too":{"type":"boolean"},"max_changes":{"type":"integer"},"address":{"type":["string","integer"]},"max":{"type":"integer"},"frame":{"type":"integer"},"length":{"type":"integer"},"cond":{"type":"string"},"port":{"type":"integer","enum":[1,2]},"rules":{"type":"string"},"frames":{"type":"integer"},"variants":{"type":"array","items":{"type":"string"}},"starts":{"type":["integer","array"]},"score":{"type":"string"},"until":{"type":"string"},"cores":{"type":"integer"}}}},
         {"name":"breakpoints","description":"Add/remove/clear PC breakpoints; returns the list.",
          "inputSchema":{"type":"object","properties":{"add":{"type":"array","items":addr},"remove":{"type":"array","items":addr},"clear":{"type":"boolean"}}}},
         {"name":"disassemble","description":"Disassemble `count` instructions from address (default PC).",
