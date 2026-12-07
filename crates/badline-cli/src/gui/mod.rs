@@ -22,6 +22,7 @@ pub mod hotkeys;
 pub mod inspector;
 pub mod interlace;
 pub mod keymap;
+pub mod layerfx;
 pub mod mouse;
 pub mod padmap;
 pub mod pads;
@@ -693,7 +694,14 @@ impl App {
             r.crt = crt::look(&self.cfg.video.crt);
             r.set_palette(&self.cfg.video.palette);
             r.interlace = self.cfg.video.interlace_blend;
+            r.layer_fx = layerfx::uniforms(layerfx::values(
+                &self.cfg.video.layers,
+                &self.cfg.video.layer_custom,
+            ));
         }
+        self.send(Cmd::LayerFx(
+            layerfx::values(&self.cfg.video.layers, &self.cfg.video.layer_custom).is_some(),
+        ));
         self.send(Cmd::Interlace(self.cfg.video.interlace_blend));
         self.send(Cmd::Hitboxes(self.cfg.video.hitboxes));
         self.send(Cmd::Scope(self.cfg.audio.scope));

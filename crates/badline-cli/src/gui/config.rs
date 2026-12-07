@@ -124,6 +124,11 @@ pub struct VideoConfig {
     pub crt_power_on: bool,
     /// Sprite hitboxes (#94) over the picture.
     pub hitboxes: bool,
+    /// Layer effects (#24): preset name (`gui::layerfx::NAMES`, "off" = none).
+    pub layers: String,
+    /// Custom layer effect: brightness / saturation in percent for border,
+    /// background, text & graphics, sprites.
+    pub layer_custom: crate::gui::layerfx::Values,
 }
 
 impl Default for VideoConfig {
@@ -143,6 +148,8 @@ impl Default for VideoConfig {
             interlace_blend: true,
             crt_power_on: true,
             hitboxes: false,
+            layers: "off".into(),
+            layer_custom: crate::gui::layerfx::NEUTRAL,
         }
     }
 }

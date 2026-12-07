@@ -29,6 +29,9 @@ struct Uniforms {
     // CRT effects (#29): x = power-on progress (1 = done), y = degauss strength,
     // z = seconds since the degauss started.
     fx: vec4<f32>,
+    // Layer effects (#24): per group (border, background, foreground, sprites)
+    // x = brightness, y = saturation, w = 1 when on.
+    layers: array<vec4<f32>, 4>,
     palette: array<vec4<f32>, 16>,
 }
 
@@ -51,6 +54,10 @@ fn texel(t: texture_2d<u32>, p: vec2<i32>) -> vec4<f32> {
     let size = vec2<i32>(ceil(u.crop.xy + u.crop.zw)) - o;
     let c = clamp(p, vec2<i32>(0), size - vec2<i32>(1)) + o;
     let v = textureLoad(t, c, 0).r;
+    return layer_fx(colour(v), v >> 8u);
+}
+
+fn colour(v: u32) -> vec4<f32> {
     let a = u.palette[v & 15u];
     let m = (v >> 4u) & 15u;
     if (u.params.w < 0.5 || m == (v & 15u)) {
@@ -62,6 +69,29 @@ fn texel(t: texture_2d<u32>, p: vec2<i32>) -> vec4<f32> {
         return vec4<f32>(to_srgb(0.5 * (to_linear(a.rgb) + to_linear(b.rgb))), 1.0);
     }
     return 0.5 * (a + b);
+}
+
+// Layer effects (#24): brightness and saturation of the pixel's layer group
+// (1 = border … 4 = sprites, 0 = no layer map), in linear light.
+fn layer_fx(c: vec4<f32>, g: u32) -> vec4<f32> {
+    if (g == 0u || g > 4u || u.layers[0].w < 0.5) {
+        return c;
+    }
+    let k = u.layers[g - 1u];
+    var l = c.rgb;
+    if (u.bfi2.z > 0.5) {
+        l = to_linear(l);
+    }
+    let y = dot(l, vec3<f32>(0.2126, 0.7152, 0.0722));
+    l = max(mix(vec3<f32>(y), l, k.y) * k.x, vec3<f32>(0.0));
+    let top = max(l.r, max(l.g, l.b));
+    if (top > 1.0) {
+        l = l / top;
+    }
+    if (u.bfi2.z > 0.5) {
+        l = to_srgb(l);
+    }
+    return vec4<f32>(l, c.a);
 }
 
 // Bilinear between the four nearest texels with the weights squeezed to a one

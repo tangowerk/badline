@@ -205,6 +205,10 @@ All hotkeys can be rebound in INPUT → Hotkeys, to other keys or to gamepad but
   a disk are never written behind your back – on eject or quit badline asks
   whether to save them to the image (D64, or a G64 beside it).
 - **Status line**: drive LEDs and track, joystick ports, keyboard mode, speed, FPS.
+- **Layer effects**: VIDEO → "Layer effects" gives border, background, text and
+  graphics, and sprites their own brightness and colour – the VIC-II knows where
+  every pixel comes from. Presets (dim the border, spotlight on sprites, colour only
+  for sprites, focus on text) or your own values.
 - **Themes**: SYSTEM → Theme colours the menu, notices and status line – C64 (the
   machine's own blue), Cyberpunk, Pin-up or Matte Black; switches at once.
 - Settings live in `config.toml` (`~/.config/badline/`, `~/Library/Application

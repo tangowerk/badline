@@ -78,6 +78,9 @@ pub struct Frame {
     pub pixels: Box<[u8]>,
     /// Sprite hitboxes (#94) in frame coordinates, when shown.
     pub boxes: Vec<super::hitbox::SpriteBox>,
+    /// Layer of every pixel (`vic::layer` codes, rows like `pixels`) while layer
+    /// effects (#24) are on.
+    pub layers: Option<Box<[u8]>>,
 }
 
 impl Frame {
@@ -466,6 +469,8 @@ pub enum Cmd {
     ReplayBuffer(u32),
     /// Interlace blender (#26) on / off.
     Interlace(bool),
+    /// Layer effects (#24) on / off: frames carry the VIC's layer map.
+    LayerFx(bool),
     /// Sprite hitboxes (#94) on / off.
     Hitboxes(bool),
     /// SID oscilloscope (#39) on / off.
@@ -649,6 +654,8 @@ pub struct Emu {
     interlace: Option<super::interlace::Interlace>,
     /// Sprite hitboxes (#94): the VIC keeps its layer map.
     hitboxes: bool,
+    /// Layer effects (#24): frames carry the layer map.
+    layer_fx: bool,
     /// SID oscilloscope (#39): traces being collected, publish counter.
     scope: Option<[VecDeque<i16>; 4]>,
     scope_tick: u32,
@@ -767,6 +774,7 @@ impl Emu {
             replay_audio: Vec::new(),
             interlace: None,
             hitboxes: false,
+            layer_fx: false,
             scope: None,
             scope_tick: 0,
             net: crate::modem_net::NetModem::new(phonebook),
@@ -1426,20 +1434,44 @@ impl Emu {
         }
     }
 
+    /// Layer map on while hitboxes or layer effects need it (switching it on again
+    /// would reset the map).
+    fn want_layers(&mut self) {
+        let want = self.hitboxes || self.layer_fx;
+        if self.c64.bus.vic.last_layers().is_some() != want {
+            self.c64.bus.vic.set_layers(want);
+        }
+    }
+
     fn publish(&mut self) {
         self.seq += 1;
         self.published_at = self.shared.epoch.elapsed();
-        if self.hitboxes && self.c64.bus.vic.last_layers().is_none() {
+        let want_layers = self.hitboxes || self.layer_fx;
+        if want_layers && self.c64.bus.vic.last_layers().is_none() {
             // A new machine (state load, rewind copy from before): ask again.
             self.c64.bus.vic.set_layers(true);
         }
-        let boxes = |vic: &badline_core::c64::vic::Vic| {
-            vic.last_layers().map_or_else(Vec::new, |l| {
-                let t = vic.timing();
-                super::hitbox::boxes(&super::geometry::frame_pixels(l, t), t.fb_width)
-            })
-        };
         self.publish_debug();
+        let (hitboxes, layer_fx) = (self.hitboxes, self.layer_fx);
+        let (seq, n, at) = (self.seq, self.frame_no - 1, self.shared.epoch.elapsed());
+        let make = |vic: &badline_core::c64::vic::Vic, model| {
+            let t = vic.timing();
+            let layers = vic
+                .last_layers()
+                .map(|l| super::geometry::frame_pixels(l, t));
+            Frame {
+                seq,
+                n,
+                at,
+                model,
+                pixels: super::geometry::frame_pixels(&vic.last_frame[..], t),
+                boxes: match (&layers, hitboxes) {
+                    (Some(l), true) => super::hitbox::boxes(l, t.fb_width),
+                    _ => Vec::new(),
+                },
+                layers: layers.filter(|_| layer_fx),
+            }
+        };
         let mut frame = if self.ahead_frames() > 0
             && self.inspect.is_none()
             && !self.warp
@@ -1448,33 +1480,9 @@ impl Emu {
             && self.autostart.is_none()
         {
             let ahead = self.c64.run_ahead(self.ahead_frames());
-            let vic = &ahead.bus.vic;
-            Frame {
-                seq: self.seq,
-                n: self.frame_no - 1,
-                at: self.shared.epoch.elapsed(),
-                model: self.c64.bus.vic.model,
-                pixels: super::geometry::frame_pixels(&vic.last_frame[..], vic.timing()),
-                boxes: if self.hitboxes {
-                    boxes(vic)
-                } else {
-                    Vec::new()
-                },
-            }
+            make(&ahead.bus.vic, self.c64.bus.vic.model)
         } else {
-            let vic = &self.c64.bus.vic;
-            Frame {
-                seq: self.seq,
-                n: self.frame_no - 1,
-                at: self.shared.epoch.elapsed(),
-                model: vic.model,
-                pixels: super::geometry::frame_pixels(&vic.last_frame[..], vic.timing()),
-                boxes: if self.hitboxes {
-                    boxes(vic)
-                } else {
-                    Vec::new()
-                },
-            }
+            make(&self.c64.bus.vic, self.c64.bus.vic.model)
         };
         if let Some(il) = &mut self.interlace {
             il.apply(&mut frame.pixels);
@@ -1855,6 +1863,7 @@ impl Emu {
                     | Cmd::ReplayBuffer(_)
                     | Cmd::Interlace(_)
                     | Cmd::Hitboxes(_)
+                    | Cmd::LayerFx(_)
                     | Cmd::Scope(_)
                     | Cmd::DegaussSound
                     | Cmd::SaveReplay(..)
@@ -2282,10 +2291,13 @@ impl Emu {
                 Ok(())
             }
             Cmd::Hitboxes(on) => {
-                if on != self.hitboxes {
-                    self.hitboxes = on;
-                    self.c64.bus.vic.set_layers(on);
-                }
+                self.hitboxes = on;
+                self.want_layers();
+                Ok(())
+            }
+            Cmd::LayerFx(on) => {
+                self.layer_fx = on;
+                self.want_layers();
                 Ok(())
             }
             Cmd::Interlace(on) => {

@@ -44,6 +44,7 @@ struct Uniforms {
     bfi2: [f32; 4],
     crt: [[f32; 4]; 3],
     fx: [f32; 4],
+    layers: [[f32; 4]; 4],
     palette: [[f32; 4]; 16],
 }
 
@@ -88,6 +89,10 @@ pub struct Renderer {
     /// CRT power-on animation and degauss (#29): when each started.
     pub power_on: Option<std::time::Instant>,
     pub degauss: Option<std::time::Instant>,
+    /// Layer effects (#24): shader values per layer group (`layerfx::uniforms`).
+    pub layer_fx: [[f32; 4]; 4],
+    /// Frame texels being uploaded (colour + layer group).
+    texel_buf: Vec<u16>,
     /// Power-on asked for: starts with the next picture shown.
     power_pending: bool,
     /// Smart crop state (crop name `smart`) and the frame it saw last.
@@ -193,7 +198,9 @@ impl Renderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Uint,
+                // Low byte: colour index (+ interlace nibble), high byte: layer
+                // group (#24).
+                format: wgpu::TextureFormat::R16Uint,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
@@ -245,6 +252,8 @@ impl Renderer {
             ubuf,
             textures,
             loaded: [0; 2],
+            layer_fx: [[0.0; 4]; 4],
+            texel_buf: Vec::new(),
             palette,
             palette_name: "colodore".into(),
             palette_for: ("colodore".into(), false),
@@ -325,12 +334,13 @@ impl Renderer {
         if self.loaded[slot] == frame.seq {
             return;
         }
+        super::layerfx::texels(&frame.pixels, frame.layers.as_deref(), &mut self.texel_buf);
         self.queue.write_texture(
             self.textures[slot].as_image_copy(),
-            &frame.pixels,
+            bytemuck::cast_slice(&self.texel_buf),
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(frame.width() as u32),
+                bytes_per_row: Some(frame.width() as u32 * 2),
                 rows_per_image: Some(frame.height() as u32),
             },
             wgpu::Extent3d {
@@ -494,6 +504,7 @@ impl Renderer {
                 self.power_on.map(|t| t.elapsed().as_secs_f32()),
                 self.degauss.map(|t| t.elapsed().as_secs_f32()),
             ),
+            layers: self.layer_fx,
             palette: self.palette,
         };
         self.queue

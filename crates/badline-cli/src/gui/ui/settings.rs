@@ -479,6 +479,43 @@ impl Ui {
             cfg.video.hitboxes = on;
             self.config();
         }
+        {
+            use crate::gui::layerfx;
+            let cur = layerfx::NAMES
+                .iter()
+                .position(|&n| n == cfg.video.layers)
+                .unwrap_or(0);
+            if let Some(i) = r.choice(
+                "Layer effects",
+                "The VIC-II knows where each pixel comes from: border, background, text \
+                 and graphics, or a sprite. Each gets its own brightness and colour. \
+                 Costs a little speed while on.",
+                &layerfx::LABELS,
+                cur,
+            ) {
+                cfg.video.layers = layerfx::NAMES[i].into();
+                r.peek = true;
+                self.config();
+            }
+            if cfg.video.layers == "custom" {
+                for (g, name) in layerfx::GROUPS.iter().enumerate() {
+                    for (k, what) in ["brightness", "colour"].into_iter().enumerate() {
+                        let v = cfg.video.layer_custom[g][k] as f32;
+                        if let Some(n) = r.slider(
+                            &format!("{name} {what}"),
+                            "Custom layer effect: 100 % = unchanged; colour 0 % = grey.",
+                            v,
+                            (0.0, 200.0, 10.0),
+                            &format!("{v:.0} %"),
+                        ) {
+                            cfg.video.layer_custom[g][k] = n as u16;
+                            r.peek = true;
+                            self.config();
+                        }
+                    }
+                }
+            }
+        }
 
         r.section("SMOOTH MOTION");
         if let Some(on) = r.toggle(
