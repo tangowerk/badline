@@ -55,7 +55,10 @@ impl Backend {
         match self {
             Backend::Claude { model: Some(m), .. } => format!("Claude Code ({m})"),
             Backend::Claude { .. } => "Claude Code".into(),
-            Backend::Command(c) => c.split_whitespace().next().unwrap_or("command").into(),
+            Backend::Command(c) => {
+                let prog = c.split_whitespace().next().unwrap_or("command");
+                prog.rsplit(['/', '\\']).next().unwrap_or(prog).into()
+            }
         }
     }
 }
@@ -101,7 +104,9 @@ revise them.
 
 Tools (MCP server 'badline'): mainly `agent` – action status, motion, counters, timeline, ram, inputs_when (study \
 the recorded session: frame numbers count from the recording's start, 50 per second), rules / set_rules, \
-practice (try rule variants on copies of the game in warp, scored by your expression), memory / remember. Also \
+practice (try rule variants on copies of the game in warp, scored by your expression), memory / remember, \
+play (hands control to your rules: in the emulator window the game then runs in real time and the player takes \
+over with any input – check later turns' updates instead of waiting). Also \
 screenshot, screen_text, read_memory, disassemble, get_registers, vic_state, sid_state to look at the game. \
 You have no other tools: no files, no shell. badline records the session itself (record/record_stop are not yours).
 

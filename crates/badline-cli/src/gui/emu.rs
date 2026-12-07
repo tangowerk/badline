@@ -201,6 +201,8 @@ pub struct Status {
     pub pad_port: Option<usize>,
     /// A suggestion waiting for accept / decline.
     pub proposal: Option<super::detect::Proposal>,
+    /// AI agent (#109; `None` = never started).
+    pub agent: Option<super::agent::AgentStatus>,
 }
 
 /// MEDIA info card (#132).
@@ -475,6 +477,10 @@ pub enum Cmd {
     /// An MCP request (POST body) on the running machine (`badline --mcp`); the
     /// response goes back through `reply`.
     Mcp(String, Sender<crate::mcp::HttpResponse>),
+    /// AI agent (#109): start/stop, chat, hand over, settings.
+    Agent(super::agent::AgentCmd),
+    /// An MCP request of the agent's coach (private endpoint).
+    Coach(String, Sender<crate::mcp::HttpResponse>),
     /// Remote monitor (#82): a client connected, sent a request or left.
     Binmon(crate::binmon::Event),
     /// Inspector panel (#80/#81) open (the machine runs under its debugger) or closed.
@@ -630,6 +636,13 @@ pub struct Emu {
     /// Embedded MCP server state and a spare machine to swap in while the real
     /// one is lent to it.
     mcp: Option<(crate::mcp::State, Box<C64>)>,
+    /// AI agent (#109); its `Session` lives in `mcp`'s state.
+    agent: super::agent::Host,
+    /// Studies coming back from worker threads that answered the coach.
+    agent_back: (
+        Sender<crate::agent::Session>,
+        Receiver<crate::agent::Session>,
+    ),
     /// Remote monitor client (#82): protocol state and its outgoing channel. While
     /// connected the machine runs under its debugger.
     binmon: Option<(crate::binmon::Session, Sender<Vec<u8>>)>,
@@ -788,6 +801,8 @@ impl Emu {
             speed: 1.0,
             wsola: Wsola::new(),
             mcp: None,
+            agent: Default::default(),
+            agent_back: std::sync::mpsc::channel(),
             binmon: None,
             inspect: None,
             debug_seq: 0,
@@ -1133,6 +1148,7 @@ impl Emu {
             self.run_chunk(if self.warp { u64::MAX } else { CHUNK });
             self.step_autostart();
             self.step_detect();
+            self.agent_pump();
             work += t0.elapsed();
             if self.status_t.elapsed() >= STATUS_INTERVAL {
                 self.publish_status();
@@ -1206,6 +1222,21 @@ impl Emu {
                     self.shared.notice(why);
                 }
                 self.publish_debug();
+            }
+        } else if self.agent.control
+            && self.autostart.is_none()
+            && let Some((st, _)) = &mut self.mcp
+        {
+            // The rules play (evaluated on the first cycle of every frame).
+            let s = &mut st.agent;
+            while n < max && self.c64.bus.vic.frame == frame {
+                if s.reflexes.on_cycle(&mut self.c64)
+                    && let Some(rec) = &mut s.rec
+                {
+                    rec.observe(&self.c64);
+                }
+                self.c64.tick();
+                n += 1;
             }
         } else if self.sampling(frame) {
             self.detect_probe.run(&mut self.c64, max);
@@ -1652,7 +1683,16 @@ impl Emu {
             medium: self.ident.as_ref().map(|i| MediumInfo {
                 name: i.medium.name.clone(),
                 fingerprint: i.medium.fingerprint.clone(),
-                lines: i.mem.lines(),
+                lines: {
+                    let mut l = i.mem.lines();
+                    if crate::coach::memory_dir()
+                        .join(format!("{}.json", i.medium.fingerprint))
+                        .exists()
+                    {
+                        l.push("AI agent: notes and rules".into());
+                    }
+                    l
+                },
                 pots: (i.mem.pots == Some(true))
                     .then(|| i.mem.pots_port.map(|p| p as usize - 1))
                     .flatten(),
@@ -1664,6 +1704,10 @@ impl Emu {
                 .filter(|_| self.setup.detect.on && self.setup.detect.joystick)
                 .and_then(|i| i.port),
             proposal: self.ident.as_ref().and_then(|i| i.pending.map(|p| p.0)),
+            agent: match &self.mcp {
+                Some((st, _)) => self.agent.status(&st.agent, &self.c64),
+                None => None,
+            },
             wic64: self.c64.bus.wic64.as_ref().map(|w| Wic64Status {
                 settings: self.wic.settings.clone(),
                 active: w.active() || self.wic.busy(),
@@ -1911,10 +1955,9 @@ impl Emu {
     /// Answer an MCP request on the running machine: lend it to the MCP state,
     /// take it back (a tool may have replaced it), re-apply the GUI's audio setup
     /// and restart the pacing (the call took real time).
-    fn mcp_call(&mut self, body: &str) -> crate::mcp::HttpResponse {
-        // MCP tools may change or replace the machine.
-        self.auto_ahead.cancel();
-        let (mut state, spare) = self.mcp.take().unwrap_or_else(|| {
+    /// The embedded MCP state (made on first use).
+    fn ensure_mcp(&mut self) {
+        if self.mcp.is_none() {
             let shared = Arc::clone(&self.shared);
             let roms = self.setup.roms_dir.clone();
             let telemetry: crate::mcp::TelemetryFn = Box::new(move || {
@@ -1925,21 +1968,177 @@ impl Emu {
                 j["warp"] = shared.warp.load(Ordering::Relaxed).into();
                 j
             });
-            (
+            self.mcp = Some((
                 crate::mcp::State::embedded(roms, telemetry),
                 Box::new(C64::new(self.setup.roms.clone())),
-            )
-        });
+            ));
+        }
+    }
+
+    fn mcp_call(&mut self, body: &str) -> crate::mcp::HttpResponse {
+        self.mcp_call_with(body, false)
+    }
+
+    /// `quiet`: the coach's look-only tools – no pacing restart (it would make a
+    /// gap in the sound on every call).
+    fn mcp_call_with(&mut self, body: &str, quiet: bool) -> crate::mcp::HttpResponse {
+        // MCP tools may change or replace the machine.
+        if !quiet {
+            self.auto_ahead.cancel();
+        }
+        self.ensure_mcp();
+        let (mut state, spare) = self.mcp.take().expect("made");
         let real = std::mem::replace(&mut self.c64, spare);
         state.lend(real);
         let resp = state.handle_http(body);
         let back = state.give_back().expect("the GUI's machine stays a C64");
         let spare = std::mem::replace(&mut self.c64, back);
         self.mcp = Some((state, spare));
-        self.c64.set_audio_rate(self.audio.rate);
-        self.c64.retune_audio_rate(self.rate);
-        self.rebase();
+        if !quiet {
+            self.c64.set_audio_rate(self.audio.rate);
+            self.c64.retune_audio_rate(self.rate);
+            self.rebase();
+        }
         resp
+    }
+
+    /// A request of the coach: study questions on a worker thread (the game keeps
+    /// running), `play` = hand over, the rest on the machine.
+    fn coach_call(&mut self, body: &str, reply: Sender<crate::mcp::HttpResponse>) {
+        self.ensure_mcp();
+        let call = crate::mcp::agent_call(body);
+        let action = call
+            .as_ref()
+            .and_then(|(_, a)| a.get("action").and_then(serde_json::Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let (st, _) = self.mcp.as_mut().expect("made");
+        let session_id = st.session_id().to_string();
+        if let Some((id, args)) = call {
+            if crate::agent::OFFLINE_ACTIONS.contains(&action.as_str()) {
+                st.agent.observe(&self.c64);
+                let mut off = st.agent.detach();
+                let mut m = (*self.c64).clone();
+                let back = self.agent_back.0.clone();
+                std::thread::Builder::new()
+                    .name("agent-study".into())
+                    .spawn(move || {
+                        let r = crate::agent::tool(&mut off, &mut m, &args);
+                        let _ = reply.send(crate::mcp::tool_response(id, r, &session_id));
+                        let _ = back.send(off);
+                    })
+                    .expect("thread");
+                return;
+            }
+            if action == "play" {
+                let r = self.agent.hand_back(&mut st.agent, &self.c64).map(|()| {
+                    "your rules have control now, in real time (the player can take over \
+                         at any input); watch with status, screen_text or screenshot – \
+                         don't wait for the game here"
+                        .to_string()
+                });
+                let _ = reply.send(crate::mcp::tool_response(id, r, &session_id));
+                return;
+            }
+        }
+        let _ = reply.send(self.mcp_call_with(body, true));
+    }
+
+    /// The program on the machine as the agent's game (memory per fingerprint).
+    fn agent_game(&self) -> Option<crate::agent::Game> {
+        self.ident.as_ref().map(|i| {
+            crate::agent::Game::load(
+                &crate::coach::memory_dir(),
+                &i.medium.fingerprint,
+                &i.medium.name,
+            )
+        })
+    }
+
+    /// Once per chunk: recording restarts, studies coming back, coach turns.
+    fn agent_pump(&mut self) {
+        if !self.agent.on {
+            return;
+        }
+        self.ensure_mcp();
+        let (st, _) = self.mcp.as_mut().expect("made");
+        while let Ok(off) = self.agent_back.1.try_recv() {
+            st.agent.attach_study(off);
+        }
+        if self.autostart.is_none()
+            && let Some(why) = self.agent.restart.take()
+        {
+            if st.agent.rec.is_none() {
+                st.agent.start_recording(&self.c64);
+            } else {
+                st.agent.restart(&self.c64, &why);
+            }
+            if self.agent.control {
+                st.agent.set_control(&self.c64, true);
+            }
+        }
+        self.agent.pump(&mut st.agent, &self.c64);
+    }
+
+    /// Note the player's input in the recording; a new press takes control from the
+    /// rules. Returns whether the player has control (else the input is not applied).
+    fn agent_input(&mut self, pressed: bool) -> bool {
+        if !self.agent.on {
+            return true;
+        }
+        let (st, _) = self.mcp.as_mut().expect("on implies made");
+        if pressed {
+            self.agent.player_input(&mut st.agent, &self.c64);
+        }
+        !self.agent.control
+    }
+
+    fn agent_observe(&mut self) {
+        if self.agent.on && self.autostart.is_none() && self.agent.restart.is_none() {
+            let (st, _) = self.mcp.as_mut().expect("on implies made");
+            st.agent.observe(&self.c64);
+        }
+    }
+
+    fn agent_cmd(&mut self, c: super::agent::AgentCmd) -> Result<(), String> {
+        use super::agent::AgentCmd as A;
+        let game = self.agent_game();
+        let ready = self.autostart.is_none();
+        self.ensure_mcp();
+        let (st, _) = self.mcp.as_mut().expect("made");
+        match c {
+            A::Start(cfg, ep) => {
+                if !self.agent.on {
+                    st.agent.set_game(game);
+                    self.agent.start(cfg, ep, &mut st.agent, &self.c64, ready);
+                }
+            }
+            A::Stop => {
+                if self.agent.on {
+                    self.agent.stop(&mut st.agent, &self.c64);
+                    // Neutral inputs: the player's own state.
+                    self.c64.bus.input.joy1 = self.joy[0];
+                    self.c64.bus.input.joy2 = self.joy[1];
+                    self.c64.bus.input.matrix = self.keys.0;
+                }
+            }
+            A::Chat(t) => {
+                if !self.agent.on {
+                    return Err("the agent is off – start it first".into());
+                }
+                self.agent.chat(&t);
+            }
+            A::HandBack => self.agent.hand_back(&mut st.agent, &self.c64)?,
+            A::TakeOver => {
+                self.agent.player_input(&mut st.agent, &self.c64);
+                self.c64.bus.input.joy1 = self.joy[0];
+                self.c64.bus.input.joy2 = self.joy[1];
+                self.c64.bus.input.matrix = self.keys.0;
+                st.agent.observe(&self.c64);
+            }
+            A::Config(cfg) => self.agent.config(cfg, &mut st.agent),
+        }
+        Ok(())
     }
 
     /// The SID rate follows the speed (pitch shifts with it) – or, keeping the
@@ -2005,11 +2204,31 @@ impl Emu {
             self.rebase();
             self.shared.paused.store(false, Ordering::Relaxed);
         }
+        if self.agent.on && changes_machine(&cmd) {
+            self.agent.restart = Some(cmd_name(&cmd).to_string());
+        }
+        let observe = matches!(
+            cmd,
+            Cmd::PotButtons(..) | Cmd::HostMouse(..) | Cmd::LightPen(_) | Cmd::Paste(_)
+        );
         let result = match cmd {
+            Cmd::Agent(c) => self.agent_cmd(c),
+            Cmd::Coach(body, reply) => {
+                self.coach_call(&body, reply);
+                Ok(())
+            }
             Cmd::Keys(matrix, restore) => {
-                if (0..8).any(|c| matrix[c] & !self.keys.0[c] != 0) || (restore && !self.keys.1) {
+                let pressed =
+                    (0..8).any(|c| matrix[c] & !self.keys.0[c] != 0) || (restore && !self.keys.1);
+                if pressed {
                     self.input_seen = true;
                 }
+                if !self.agent_input(pressed) {
+                    // The rules hold the keyboard; releases don't take it back.
+                    self.keys = (matrix, restore);
+                    return;
+                }
+                let took_over = pressed && self.agent.on;
                 if (matrix, restore) != self.keys
                     && self.autostart.is_none()
                     && self.c64.typer.is_none()
@@ -2026,7 +2245,13 @@ impl Emu {
                 if self.autostart.is_none() && self.c64.typer.is_none() && self.parked.is_none() {
                     self.c64.bus.input.matrix = matrix;
                     self.c64.bus.input.restore = restore;
+                    if took_over {
+                        // The rules' stick goes too.
+                        self.c64.bus.input.joy1 = self.joy[0];
+                        self.c64.bus.input.joy2 = self.joy[1];
+                    }
                 }
+                self.agent_observe();
                 Ok(())
             }
             Cmd::Pause(on) => {
@@ -2052,8 +2277,16 @@ impl Emu {
                 Ok(())
             }
             Cmd::Joy(joy) => {
-                if (0..2).any(|p| joy[p] & !self.joy[p] != 0) {
+                let pressed = (0..2).any(|p| joy[p] & !self.joy[p] != 0);
+                if pressed {
                     self.input_seen = true;
+                }
+                if !self.agent_input(pressed) {
+                    self.joy = joy;
+                    return;
+                }
+                if pressed && self.agent.on {
+                    self.c64.bus.input.matrix = self.keys.0;
                 }
                 if joy != self.joy {
                     self.probe_lag(|c| {
@@ -2064,6 +2297,7 @@ impl Emu {
                 self.joy = joy;
                 self.c64.bus.input.joy1 = joy[0];
                 self.c64.bus.input.joy2 = joy[1];
+                self.agent_observe();
                 Ok(())
             }
             Cmd::Open(path) => self
@@ -2484,6 +2718,18 @@ impl Emu {
                     let _ = self.media_store.save(&super::detect::Store::path());
                     self.shared
                         .notice(format!("forgot what was learned about {}", i.medium.name));
+                    let mut g = crate::agent::Game::load(
+                        &crate::coach::memory_dir(),
+                        &i.medium.fingerprint,
+                        &i.medium.name,
+                    );
+                    g.forget();
+                    if let Some((st, _)) = &mut self.mcp
+                        && st.agent.game.as_ref().map(|g| &g.fingerprint)
+                            == Some(&i.medium.fingerprint)
+                    {
+                        st.agent.set_game(Some(g));
+                    }
                 }
                 Ok(())
             }
@@ -2529,6 +2775,9 @@ impl Emu {
             }
             Cmd::Quit => Ok(()),
         };
+        if observe {
+            self.agent_observe();
+        }
         if let Err(e) = result {
             self.shared.notice(e);
         }
@@ -3180,6 +3429,12 @@ impl Emu {
         self.program = Some(s.medium.name.clone());
         self.ident = Some(s);
         self.ident_src = Some((path.to_path_buf(), entry));
+        if self.agent.on {
+            let game = self.agent_game();
+            if let Some((st, _)) = &mut self.mcp {
+                st.agent.set_game(game);
+            }
+        }
     }
 
     /// Sample this frame with the detection probe: a medium runs (autostart done),
@@ -3501,6 +3756,39 @@ impl Emu {
 
 /// BASIC's editor waits for a key (PC in the KERNAL GETIN loop).
 /// Absolute form of a media path (states are loaded from any working folder).
+/// What a command does to the machine that the agent's recording cannot replay
+/// (`None` = nothing: input, settings, outputs).
+fn machine_change(cmd: &Cmd) -> Option<&'static str> {
+    Some(match cmd {
+        Cmd::Open(_) | Cmd::OpenT64(..) | Cmd::Terminal(_) | Cmd::Wic64Portal(_) => {
+            "a program was started"
+        }
+        Cmd::Insert(..) | Cmd::Eject(_) | Cmd::NextDisk | Cmd::LoadFile(..) => "disk change",
+        Cmd::SetDrive(..) | Cmd::WriteProtect(..) | Cmd::Traps(_) => "drive change",
+        Cmd::EjectCart | Cmd::Freeze => "cartridge",
+        Cmd::InsertTape(_)
+        | Cmd::BlankTape(_)
+        | Cmd::EjectTape
+        | Cmd::TapeKey(_)
+        | Cmd::TapeRewindStart => "datasette",
+        Cmd::PortDevice(..) => "control port device",
+        Cmd::Debug(_) => "inspector",
+        Cmd::LoadState(_) => "state loaded",
+        Cmd::Rewind(_) => "rewind",
+        Cmd::Reset | Cmd::HardReset => "reset",
+        Cmd::Setup(SetupCmd::Enter) => "display setup",
+        _ => return None,
+    })
+}
+
+fn changes_machine(cmd: &Cmd) -> bool {
+    machine_change(cmd).is_some()
+}
+
+fn cmd_name(cmd: &Cmd) -> &'static str {
+    machine_change(cmd).unwrap_or("")
+}
+
 fn abs(p: &Option<PathBuf>) -> Option<PathBuf> {
     p.as_ref()
         .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))

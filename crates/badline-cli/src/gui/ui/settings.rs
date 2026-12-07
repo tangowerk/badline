@@ -1109,6 +1109,98 @@ impl Ui {
         ) {
             menu.open(Sub::Hotkeys);
         }
+        self.agent_section(r, cfg);
+    }
+
+    /// AI agent (#109): coach backend, practice threads, hand back, pacing.
+    fn agent_section(&mut self, r: &mut Rows, cfg: &mut Config) {
+        use crate::gui::agent::AgentConfig;
+        r.section("AI AGENT");
+        let before: AgentConfig = cfg.agent.clone();
+        let panel = self.chord(cfg, Hot::AgentPanel);
+        let hand = self.chord(cfg, Hot::AgentHandBack);
+        let a = &mut cfg.agent;
+        let backends = ["Claude Code", "Other CLI agent"];
+        let help = format!(
+            "Studies your play and writes the rules. Claude Code runs with your own \
+             login; badline stores no keys. Panel {panel}, hand over {hand}."
+        );
+        if let Some(i) = r.choice(
+            "Coach",
+            &help,
+            &backends,
+            usize::from(a.backend == "command"),
+        ) {
+            a.backend = if i == 1 { "command" } else { "claude" }.into();
+        }
+        let models = [
+            ("", "Default"),
+            ("haiku", "Haiku"),
+            ("sonnet", "Sonnet"),
+            ("opus", "Opus"),
+        ];
+        let cur = models.iter().position(|m| m.0 == a.model).unwrap_or(0);
+        let labels: Vec<&str> = models.iter().map(|m| m.1).collect();
+        if let Some(i) = r.choice(
+            "Claude model",
+            "Faster models answer sooner; bigger ones find the game's secrets better.",
+            &labels,
+            cur,
+        ) {
+            a.model = models[i].0.into();
+        }
+        let gaps = [15u32, 30, 60, 120];
+        let cur = gaps.iter().position(|&g| g == a.interval).unwrap_or(1);
+        let labels: Vec<String> = gaps.iter().map(|g| format!("{g} s")).collect();
+        let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+        if let Some(i) = r.choice(
+            "Coach turns",
+            "Least time between two turns of the coach (each turn uses your plan's quota).",
+            &labels,
+            cur,
+        ) {
+            a.interval = gaps[i];
+        }
+        let idles = [0u32, 10, 30, 60];
+        let cur = idles.iter().position(|&g| g == a.idle_back).unwrap_or(0);
+        let labels = ["Only by hotkey", "After 10 s", "After 30 s", "After 60 s"];
+        if let Some(i) = r.choice(
+            "Hand over",
+            "When you stop playing, the agent may take over by itself. Any input takes \
+             control back.",
+            &labels,
+            cur,
+        ) {
+            a.idle_back = idles[i];
+        }
+        let cores = [0u32, 1, 2, 4, 8];
+        let cur = cores.iter().position(|&c| c == a.cores).unwrap_or(0);
+        let labels = ["Auto (half)", "1", "2", "4", "8"];
+        if let Some(i) = r.choice(
+            "Practice threads",
+            "Cores the agent may use to try rule variants on copies of your game in \
+             warp (your game keeps priority).",
+            &labels,
+            cur,
+        ) {
+            a.cores = cores[i];
+        }
+        let mut cmd = a.command.clone();
+        if r.text(
+            "Agent command",
+            "Other CLI agent: a shell command per turn – message on stdin, thoughts on \
+             stdout, badline's MCP server in $BADLINE_MCP_URL / _TOKEN / _CONFIG.",
+            &mut cmd,
+            "(none)",
+        ) {
+            a.command = cmd.trim().to_string();
+        }
+        if cfg.agent != before {
+            self.emu(Cmd::Agent(crate::gui::agent::AgentCmd::Config(
+                cfg.agent.clone(),
+            )));
+            self.config();
+        }
     }
 
     fn hotkeys(&mut self, r: &mut Rows, menu: &mut Menu, cfg: &mut Config) {

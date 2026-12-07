@@ -74,7 +74,18 @@ disk you saved a highscore to stays the same program; MEDIA → "Running" shows 
 and forgets it. Nothing is looked up online. A *WiC64* (MACHINE → WiC64, or `--wic64`
 on the command line) puts the WiFi module on the user port: its portal ("Start
 portal"), WiC64 programs and demos load, post and chat over the host's internet
-connection. The picture is
+connection. The *AI agent* (Alt+E opens its panel, settings on the INPUT tab) learns
+a game from your play and plays on: after Start badline records your session, and a
+coach – Claude Code with your own login (`claude` installed and logged in; badline
+stores no keys), or any other CLI agent as a command – studies it over badline's
+MCP tools: which bytes follow the joystick, which count lives and score. It writes
+*rules* (`fire: 1 => joy2 fire hold 2 rest 4`, conditions over RAM) that badline
+runs every frame, tries variants on copies of your game in the background and
+revises them every 30 s or when you chat with it. Alt+K hands control to the rules;
+any key or joystick input takes it back at once (or let it take over by itself when
+you stop playing). What it learned is kept per program and reused next time; MEDIA →
+"Running" forgets it. `badline coach game.crt` runs the coach without a window. The
+picture is
 scaled sharply at the PAL pixel aspect or stretched to 4:3 (`--integer-scale`,
 `--crop visible|full|window|smart`; *smart* zooms onto the screen plus whatever the
 program draws into the border and follows it smoothly). CRT looks (VIDEO tab or
@@ -353,7 +364,8 @@ specs on machines of their own), `disk`, `cart`, `tape`, `state`
 `write_memory`, `read_memory` (also drive RAM), `get_registers`, `set_registers`,
 `step`, `run`, `breakpoints`, `disassemble`, `debug` (watchpoints on reads/writes,
 raster-line breakpoints, conditions like `A == $20 && [$D012] > 100`, step
-into/over/out, execution history).
+into/over/out, execution history), `agent` (the AI agent: record a session, study
+it, rules, practice on copies, memory per game).
 
 `badline --mcp` opens the window and serves the same tools on the running machine
 (plus `display`: the display telemetry); a tool call pauses the emulation while it

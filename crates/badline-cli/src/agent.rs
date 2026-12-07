@@ -11,6 +11,17 @@ use badline_core::c64::agent::{Recording, Reflexes, RuleSet};
 use badline_core::c64::debug::{Cond, parse_number};
 use serde_json::Value;
 
+/// Actions that only read the recording and its study (and practise on copies):
+/// a front end may answer them on a worker thread with [`Session::detach`].
+pub const OFFLINE_ACTIONS: &[&str] = &[
+    "motion",
+    "counters",
+    "timeline",
+    "ram",
+    "inputs_when",
+    "practice",
+];
+
 /// Seconds → PAL frames (only for messages and defaults).
 const FPS: f64 = 50.125;
 
@@ -189,6 +200,32 @@ impl Session {
             && let Err(e) = g.save()
         {
             self.note = Some(format!("memory not saved: {e}"));
+        }
+    }
+
+    /// A copy for answering [`OFFLINE_ACTIONS`] elsewhere: the recording so far,
+    /// the rules and the study (moved out – give it back with
+    /// [`attach_study`](Self::attach_study)).
+    pub fn detach(&mut self) -> Session {
+        Session {
+            rec: self.rec.clone(),
+            study: self.study.take(),
+            reflexes: self.reflexes.clone(),
+            note: None,
+            cores: self.cores,
+            game: self.game.clone(),
+            host_records: true,
+        }
+    }
+
+    /// Take a study back from a detached copy (kept only if it belongs to the
+    /// current recording and no newer one was made meanwhile).
+    pub fn attach_study(&mut self, from: Session) {
+        if let (Some(st), Some(rec), Some(old)) = (from.study, &self.rec, &from.rec)
+            && self.study.is_none()
+            && rec.start_cycle() == old.start_cycle()
+        {
+            self.study = Some(st);
         }
     }
 
@@ -590,9 +627,17 @@ fn practice_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> 
     }
     let trial = Trial {
         frames: get_u64(a, "frames")?.unwrap_or(1500).min(150_000),
-        score: Cond::parse(get_str(a, "score").ok_or(
-            "missing argument: score (expression, e.g. '[$FE] * 1000 + [$FC]' – value at the end minus at the start)",
-        )?)?,
+        score: Cond::parse(
+            get_str(a, "score")
+                .or(s
+                    .game
+                    .as_ref()
+                    .map(|g| g.memory.score.as_str())
+                    .filter(|t| !t.is_empty()))
+                .ok_or(
+                    "missing argument: score (expression, e.g. '[$FE] * 1000 + [$FC]' – value at the end minus at the start; remember one with action remember to make it the default)",
+                )?,
+        )?,
         until: get_str(a, "until").map(Cond::parse).transpose()?,
     };
     let cores = get_u64(a, "cores")?.map_or(s.cores, |c| c as usize).max(1);

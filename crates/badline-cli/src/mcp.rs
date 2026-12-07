@@ -257,6 +257,11 @@ impl State {
     }
 
     /// The machine after the call (a new one if a tool replaced it).
+    /// The MCP session id (for responses made outside [`handle_http`](Self::handle_http)).
+    pub fn session_id(&self) -> &str {
+        &self.session
+    }
+
     pub fn give_back(&mut self) -> Option<Box<C64>> {
         match std::mem::replace(&mut self.m, Mach::Bare(new_bare())) {
             Mach::C64(c) => Some(c),
@@ -1981,6 +1986,32 @@ impl State {
     }
 }
 
+/// An `agent` tool call in an MCP request body: `(request id, arguments)` – the GUI
+/// answers some of them itself (#109: study questions on a worker thread, `play`
+/// as a hand over).
+pub fn agent_call(body: &str) -> Option<(Value, Value)> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    if v.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return None;
+    }
+    let params = v.get("params")?;
+    if params.get("name").and_then(Value::as_str) != Some("agent") {
+        return None;
+    }
+    let args = params.get("arguments").cloned().unwrap_or(json!({}));
+    Some((v.get("id").cloned().unwrap_or(Value::Null), args))
+}
+
+/// The response to a `tools/call` with this text result.
+pub fn tool_response(id: Value, r: Result<String, String>, session: &str) -> HttpResponse {
+    let result = match r {
+        Ok(t) => json!({"content":[{"type":"text","text":t}]}),
+        Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
+    };
+    json_response(&json!({"jsonrpc":"2.0","id":id,"result":result}), 200)
+        .with_header(header("Mcp-Session-Id", session))
+}
+
 fn json_response(v: &Value, status: u16) -> Response<std::io::Cursor<Vec<u8>>> {
     Response::from_string(v.to_string())
         .with_status_code(status)
@@ -2259,7 +2290,7 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"max_cycles":{"type":["string","integer"]}}}},
         {"name":"debug","description":"C64 debugger (#134). action: 'list' (default) shows the breakpoints; 'add' sets one: kind = exec | read | write | access | raster, address (or from/to for a range; raster: line numbers), cond = condition (A X Y S P PC, LINE, CYC, flags N V B D I Z C, [addr] = memory byte, $hex %bin decimal, == != < > <= >= & | + - * && || ! ( ) – e.g. 'A == $20 && [$D012] > 100'), ignore = matches to skip, once = remove after the first stop; 'remove'/'enable'/'disable' with id; 'clear' removes all; 'run' runs until one hits (watchpoints stop after the accessing instruction, raster at the next instruction boundary; also trap/JAM/max_cycles, default 10M); 'step_into' (count), 'step_over' (a JSR runs until it returns), 'step_out' (until the current subroutine/handler returns) – all stop at breakpoints too; 'history' shows the last `count` (default 40, max 1000) instructions the debugger executed with cycle, raster line/cycle and registers (history_len sets how many are kept, default 10000); 'profile_start'/'profile_stop' switch the profiler (executions and cycles per instruction address while the debugger runs), 'profile' lists the top `count` (default 20) addresses by cycles. Runs under the debugger decode accesses per instruction and are slower than `run`; the plain `breakpoints`/`run` tools are separate.",
          "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove","enable","disable","clear","run","step_into","step_over","step_out","history","profile_start","profile_stop","profile"]},"kind":{"type":"string","enum":["exec","read","write","access","raster"]},"address":addr,"from":addr,"to":addr,"cond":{"type":"string"},"ignore":{"type":"integer"},"once":{"type":"boolean"},"id":{"type":"integer"},"count":{"type":["string","integer"]},"max_cycles":{"type":["string","integer"]},"history_len":{"type":"integer"}}}},
-        {"name":"agent","description":"AI agent (#109): learns a game from a recorded play session and plays it with rules that run every frame (real time; the model only writes and revises them). action: 'status' (default); 'record' starts recording the session at the current state (inputs from joystick/keys/port_device/lightpen and play are noted per cycle; tools that change the machine otherwise – write_memory, load_file, machine_reset, state load … – restart the recording); 'record_stop' drops it. Questions about the recording (frame numbers count from its start, 50 per second): 'motion' (top, agent_too) = RAM bytes that move with a joystick axis (player position; lag = frames until the move); 'counters' (top, max_changes) = bytes that rarely fall (lives, energy, time) or only rise (score) with their history; 'timeline' (address, max) = a byte's changes; 'ram' (frame, address, length) = RAM at a frame; 'inputs_when' (cond over [addr] only, port) = what the player pressed in frames where cond held. Rules: 'rules' shows them, 'set_rules' (rules = text, one per line: `name: <condition> => joy2 left+fire key SPACE hold N rest N`; condition as in debug incl. * ; first rule to claim a joystick axis wins, fire/keys add up, hold = frames pressed after firing, rest = frames released afterwards (taps fire)); 'play' (frames, default 250) runs the game with the rules in control and returns the screen. 'practice' tries rule sets on machine copies in warp on worker threads: variants (array of rule texts, default the current rules), starts (omit = now, a count = evenly spread over the recording, or frame numbers), frames (default 1500), score (expression: value at the end minus at the start, e.g. '[$FE] * 1000 + [$FC]'), until (stop condition, e.g. game over), cores. Memory per game (when the program on the machine is known): 'memory' shows the notes, score expression and rules kept from earlier sessions (rules are restored when the game starts and saved on every set_rules); 'remember' (notes = full replacement text, at most 8 KiB: RAM map, how the game works, what worked; score = the score expression for practice) saves them.",
+        {"name":"agent","description":"AI agent (#109): learns a game from a recorded play session and plays it with rules that run every frame (real time; the model only writes and revises them). action: 'status' (default); 'record' starts recording the session at the current state (inputs from joystick/keys/port_device/lightpen and play are noted per cycle; tools that change the machine otherwise – write_memory, load_file, machine_reset, state load … – restart the recording); 'record_stop' drops it. Questions about the recording (frame numbers count from its start, 50 per second): 'motion' (top, agent_too) = RAM bytes that move with a joystick axis (player position; lag = frames until the move); 'counters' (top, max_changes) = bytes that rarely fall (lives, energy, time) or only rise (score) with their history; 'timeline' (address, max) = a byte's changes; 'ram' (frame, address, length) = RAM at a frame; 'inputs_when' (cond over [addr] only, port) = what the player pressed in frames where cond held. Rules: 'rules' shows them, 'set_rules' (rules = text, one per line: `name: <condition> => joy2 left+fire key SPACE hold N rest N`; condition as in debug incl. * ; first rule to claim a joystick axis wins, fire/keys add up, hold = frames pressed after firing, rest = frames released afterwards (taps fire)); 'play' (frames, default 250) runs the game with the rules in control and returns the screen (in the GUI's agent mode: hands control to the rules in real time instead). 'practice' tries rule sets on machine copies in warp on worker threads: variants (array of rule texts, default the current rules), starts (omit = now, a count = evenly spread over the recording, or frame numbers), frames (default 1500), score (expression: value at the end minus at the start, e.g. '[$FE] * 1000 + [$FC]'; default = the remembered score), until (stop condition, e.g. game over), cores. Memory per game (when the program on the machine is known): 'memory' shows the notes, score expression and rules kept from earlier sessions (rules are restored when the game starts and saved on every set_rules); 'remember' (notes = full replacement text, at most 8 KiB: RAM map, how the game works, what worked; score = the score expression for practice) saves them.",
          "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","record","record_stop","motion","counters","timeline","ram","inputs_when","rules","set_rules","play","practice","memory","remember"]},"notes":{"type":"string"},"top":{"type":"integer"},"agent_too":{"type":"boolean"},"max_changes":{"type":"integer"},"address":{"type":["string","integer"]},"max":{"type":"integer"},"frame":{"type":"integer"},"length":{"type":"integer"},"cond":{"type":"string"},"port":{"type":"integer","enum":[1,2]},"rules":{"type":"string"},"frames":{"type":"integer"},"variants":{"type":"array","items":{"type":"string"}},"starts":{"type":["integer","array"]},"score":{"type":"string"},"until":{"type":"string"},"cores":{"type":"integer"}}}},
         {"name":"breakpoints","description":"Add/remove/clear PC breakpoints; returns the list.",
          "inputSchema":{"type":"object","properties":{"add":{"type":"array","items":addr},"remove":{"type":"array","items":addr},"clear":{"type":"boolean"}}}},
