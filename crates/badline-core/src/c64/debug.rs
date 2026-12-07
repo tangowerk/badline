@@ -603,7 +603,7 @@ fn above(s: u8, base: u8) -> i8 {
 ///
 /// Values: `A X Y S P PC`, `LINE` (raster line), `CYC` (raster cycle), `[addr]`
 /// (byte through the CPU view, side-effect free), numbers (`$hex`, `%bin`, decimal),
-/// flags `N V B D I Z C` (0/1). Operators: `== != < > <= >=`, `&` (bit and),
+/// flags `N V B D I Z C` (0/1). Operators: `== != < > <= >=`, `&` (bit and), `| + - *`,
 /// `&& ||`, `!`, parentheses. Example: `A == $20 && [$D012] > 100`.
 #[derive(Clone, Debug)]
 pub struct Cond {
@@ -647,6 +647,7 @@ enum BinOp {
     BitOr,
     Add,
     Sub,
+    Mul,
 }
 
 impl Cond {
@@ -674,29 +675,57 @@ impl Cond {
     }
 
     pub fn eval(&self, c64: &C64) -> bool {
-        eval(&self.expr, c64) != 0
+        self.value(c64) != 0
+    }
+
+    /// The expression's value (conditions are 0/1; `[$FB] + [$FC] * 256` is a number).
+    pub fn value(&self, c64: &C64) -> i64 {
+        eval(&self.expr, &|a| c64.bus.peek(a), &|r| reg_value(r, c64))
+    }
+
+    /// Value over a plain 64 KiB RAM image (`[addr]` = RAM byte; registers, raster
+    /// position and flags read 0) – for recorded sessions that keep RAM only.
+    pub fn value_ram(&self, ram: &[u8]) -> i64 {
+        eval(&self.expr, &|a| ram[a as usize], &|_| 0)
+    }
+
+    /// Whether the expression reads only memory (no registers or raster position).
+    pub fn memory_only(&self) -> bool {
+        fn walk(e: &Expr) -> bool {
+            match e {
+                Expr::Num(_) => true,
+                Expr::Reg(_) => false,
+                Expr::Mem(a) | Expr::Not(a) => walk(a),
+                Expr::Bin(a, _, b) => walk(a) && walk(b),
+            }
+        }
+        walk(&self.expr)
     }
 }
 
-fn eval(e: &Expr, c64: &C64) -> i64 {
+fn reg_value(r: Reg, c64: &C64) -> i64 {
     let cpu = &c64.cpu;
+    match r {
+        Reg::A => cpu.a as i64,
+        Reg::X => cpu.x as i64,
+        Reg::Y => cpu.y as i64,
+        Reg::S => cpu.s as i64,
+        Reg::P => cpu.p as i64,
+        Reg::Pc => cpu.pc as i64,
+        Reg::Line => c64.bus.vic.line as i64,
+        Reg::Cyc => c64.bus.vic.cycle as i64,
+        Reg::Flag(bit) => ((cpu.p >> bit) & 1) as i64,
+    }
+}
+
+fn eval(e: &Expr, mem: &dyn Fn(u16) -> u8, reg: &dyn Fn(Reg) -> i64) -> i64 {
     match e {
         Expr::Num(n) => *n,
-        Expr::Reg(r) => match r {
-            Reg::A => cpu.a as i64,
-            Reg::X => cpu.x as i64,
-            Reg::Y => cpu.y as i64,
-            Reg::S => cpu.s as i64,
-            Reg::P => cpu.p as i64,
-            Reg::Pc => cpu.pc as i64,
-            Reg::Line => c64.bus.vic.line as i64,
-            Reg::Cyc => c64.bus.vic.cycle as i64,
-            Reg::Flag(bit) => ((cpu.p >> bit) & 1) as i64,
-        },
-        Expr::Mem(a) => c64.bus.peek(eval(a, c64) as u16) as i64,
-        Expr::Not(a) => (eval(a, c64) == 0) as i64,
+        Expr::Reg(r) => reg(*r),
+        Expr::Mem(a) => mem(eval(a, mem, reg) as u16) as i64,
+        Expr::Not(a) => (eval(a, mem, reg) == 0) as i64,
         Expr::Bin(a, op, b) => {
-            let (x, y) = (eval(a, c64), eval(b, c64));
+            let (x, y) = (eval(a, mem, reg), eval(b, mem, reg));
             match op {
                 BinOp::Or => (x != 0 || y != 0) as i64,
                 BinOp::And => (x != 0 && y != 0) as i64,
@@ -708,8 +737,9 @@ fn eval(e: &Expr, c64: &C64) -> i64 {
                 BinOp::Ge => (x >= y) as i64,
                 BinOp::BitAnd => x & y,
                 BinOp::BitOr => x | y,
-                BinOp::Add => x + y,
-                BinOp::Sub => x - y,
+                BinOp::Add => x.wrapping_add(y),
+                BinOp::Sub => x.wrapping_sub(y),
+                BinOp::Mul => x.wrapping_mul(y),
             }
         }
     }
@@ -729,7 +759,7 @@ fn tokenize(s: &str) -> Result<Vec<String>, String> {
         if ["==", "!=", "<=", ">=", "&&", "||"].contains(&two.as_str()) {
             out.push(two);
             i += 2;
-        } else if "<>()[]!&|+-=".contains(ch) {
+        } else if "<>()[]!&|+-*=".contains(ch) {
             out.push(if ch == '=' {
                 "==".into()
             } else {
@@ -815,7 +845,11 @@ impl Parser {
     }
 
     fn sum(&mut self) -> Result<Expr, String> {
-        self.binary(&[("+", BinOp::Add), ("-", BinOp::Sub)], Parser::unary)
+        self.binary(&[("+", BinOp::Add), ("-", BinOp::Sub)], Parser::product)
+    }
+
+    fn product(&mut self) -> Result<Expr, String> {
+        self.binary(&[("*", BinOp::Mul)], Parser::unary)
     }
 
     fn unary(&mut self) -> Result<Expr, String> {

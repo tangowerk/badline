@@ -3,6 +3,7 @@
 //! it), and a recorded session replays bit-identically to any cycle.
 
 use badline_core::c64::agent::{Recording, Reflexes, RuleSet};
+use badline_core::c64::debug::Cond;
 use badline_core::c64::input::{JOY_FIRE, JOY_LEFT, JOY_RIGHT};
 use badline_core::c64::{C64, Roms};
 use badline_core::machine::Machine;
@@ -146,4 +147,151 @@ fn recording_replays_to_any_cycle() {
     for &(_, joy, cycle) in seen.iter().step_by(37) {
         assert_eq!(rec.machine_at(cycle).bus.input.joy2, joy);
     }
+}
+
+/// Like [`game`], plus lives in $FE: reaching x = $20 costs a life and puts the player
+/// back at $80.
+fn game_with_lives() -> C64 {
+    let mut m = game();
+    let code = [
+        0x78, // SEI
+        0xAD, 0x12, 0xD0, 0xC9, 0xFA, 0xD0, 0xF9, // wait line $FA
+        0xAD, 0x00, 0xDC, 0x85, 0xFD, // LDA $DC00, STA $FD
+        0x29, 0x04, 0xD0, 0x02, 0xC6, 0xFB, // left: DEC $FB
+        0xA5, 0xFD, 0x29, 0x08, 0xD0, 0x02, 0xE6, 0xFB, // right: INC $FB
+        0xA5, 0xFD, 0x29, 0x10, 0xD0, 0x02, 0xE6, 0xFC, // fire: INC $FC
+        0xA5, 0xFB, 0xC9, 0x20, 0xD0, 0x06, // x == $20?
+        0xC6, 0xFE, 0xA9, 0x80, 0x85, 0xFB, // lose a life, x = $80
+        0xAD, 0x12, 0xD0, 0xC9, 0xFA, 0xF0, 0xF9, // leave line $FA
+        0x4C, 0x01, 0xC0,
+    ];
+    m.load(0xC000, &code);
+    m.poke(0xFB, 0x60);
+    m.poke(0xFE, 3);
+    m
+}
+
+/// The player: left 50, right 30, idle 20 frames, fire tapped every 25 frames;
+/// recorded with input changes at frame starts.
+fn played(frames: u64) -> (C64, Recording) {
+    let mut m = game_with_lives();
+    let mut rec = Recording::start(&m);
+    for f in 0..frames {
+        let mut joy = match f % 100 {
+            0..50 => JOY_LEFT,
+            50..80 => JOY_RIGHT,
+            _ => 0,
+        };
+        if f % 25 == 0 {
+            joy |= JOY_FIRE;
+        }
+        m.bus.input.joy2 = joy;
+        assert!(rec.observe(&m));
+        let fr = m.bus.vic.frame;
+        while m.bus.vic.frame == fr {
+            m.tick();
+        }
+    }
+    rec.observe(&m);
+    (m, rec)
+}
+
+#[test]
+fn study_finds_position_lives_and_score() {
+    use badline_core::c64::agent::study::{Axis, Study};
+    let (_, rec) = played(1200);
+    let mut st = Study::new(&rec);
+    assert!(st.update(&rec) >= 1199);
+
+    let motion = st.motion(5, false);
+    let best = &motion[0];
+    assert_eq!(
+        (best.addr, best.port, best.axis, best.lag),
+        (0xFB, 1, Axis::Horizontal, 1)
+    );
+    assert!(best.score > 0.9, "{best:?}");
+
+    let c = st.counters(10, 20);
+    let lives = c
+        .falling
+        .iter()
+        .find(|c| c.addr == 0xFE)
+        .expect("lives found");
+    assert_eq!(lives.first, 3);
+    assert!(lives.falls >= 2 && lives.rises == 0, "{lives:?}");
+    assert!(c.rising.iter().any(|c| c.addr == 0xFC), "{:?}", c.rising);
+
+    // The timeline shows each death.
+    let tl = st.timeline(0xFE, 100);
+    assert_eq!(tl[0], (0, 3));
+    assert_eq!(tl.len() as u32, 1 + lives.falls);
+
+    // RAM from the log equals RAM of the rebuilt machine.
+    for f in [0, 1, 255, 256, 257, 700, st.frames().len() - 1] {
+        let m = st.machine_at(&rec, f).unwrap();
+        assert_eq!(&st.ram_at(f)[..], &m.bus.ram[..], "frame {f}");
+    }
+
+    // Near the left edge the player pressed left (the script does not look).
+    let (hist, n) = st.inputs_when(&Cond::parse("[$FB] < $40").unwrap(), 1);
+    assert!(n > 0);
+    assert_eq!(hist[0].0 & JOY_LEFT, JOY_LEFT);
+}
+
+#[test]
+fn study_catches_up_incrementally() {
+    use badline_core::c64::agent::study::Study;
+    let (_, full) = played(600);
+    let mut a = Study::new(&full);
+    a.update(&full);
+
+    // Same session, studied while it grows.
+    let mut m = game_with_lives();
+    let mut rec = Recording::start(&m);
+    let mut b = Study::new(&rec);
+    for f in 0..600u64 {
+        let mut joy = match f % 100 {
+            0..50 => JOY_LEFT,
+            50..80 => JOY_RIGHT,
+            _ => 0,
+        };
+        if f % 25 == 0 {
+            joy |= JOY_FIRE;
+        }
+        m.bus.input.joy2 = joy;
+        rec.observe(&m);
+        let fr = m.bus.vic.frame;
+        while m.bus.vic.frame == fr {
+            m.tick();
+        }
+        if f % 97 == 0 {
+            b.update(&rec);
+        }
+    }
+    rec.observe(&m);
+    b.update(&rec);
+    assert_eq!(a.frames(), b.frames());
+    let last = a.frames().len() - 1;
+    assert_eq!(a.ram_at(last), b.ram_at(last));
+}
+
+#[test]
+fn practice_scores_rule_sets() {
+    use badline_core::c64::agent::practice::{Trial, play};
+    let (m, _) = played(300);
+    let trial = Trial {
+        frames: 400,
+        score: Cond::parse("[$FE] * 100 + [$FC]").unwrap(),
+        until: Some(Cond::parse("[$FE] == 0").unwrap()),
+    };
+    let careful =
+        RuleSet::parse("away: [$FB] < $40 => joy2 right\nshoot: 1 => joy2 fire rest 1").unwrap();
+    let reckless = RuleSet::parse("run: 1 => joy2 left").unwrap();
+    let good = play(&m, &careful, &trial);
+    let bad = play(&m, &reckless, &trial);
+    assert!(!good.ended && good.frames == 400);
+    assert_eq!(good.score, 200, "{good:?}");
+    assert!(bad.score < 0 && bad.score % 100 == 0, "{bad:?}");
+    // Deterministic.
+    assert_eq!(play(&m, &careful, &trial), good);
 }

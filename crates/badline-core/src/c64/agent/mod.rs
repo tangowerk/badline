@@ -19,6 +19,9 @@
 //! start plus every input change stamped with its CPU cycle (the core is
 //! deterministic, so that is all it takes), with periodic checkpoints for seeking.
 
+pub mod practice;
+pub mod study;
+
 use super::C64;
 use super::debug::Cond;
 use super::input::{
@@ -433,6 +436,18 @@ impl Reflexes {
         c64.sync_drives();
     }
 
+    /// Like [`run`](Self::run), noting every output change in `rec` (the agent plays
+    /// a recorded session).
+    pub fn run_recorded(&mut self, c64: &mut C64, n: u64, rec: &mut Recording) {
+        for _ in 0..n {
+            if self.on_cycle(c64) {
+                rec.observe(c64);
+            }
+            c64.tick();
+        }
+        c64.sync_drives();
+    }
+
     /// Run `frames` whole frames (up to the first cycle of the frame after them).
     pub fn run_frames(&mut self, c64: &mut C64, frames: u64) {
         let end = c64.bus.vic.frame + frames;
@@ -493,6 +508,8 @@ impl InputSnap {
 pub struct Recording {
     start: Box<C64>,
     events: Vec<(u64, InputSnap)>,
+    /// Changes of who is in control: `(cycle, agent)`.
+    control: Vec<(u64, bool)>,
     checkpoints: Vec<C64>,
     interval: u64,
     max_checkpoints: usize,
@@ -527,6 +544,7 @@ impl Recording {
         Recording {
             start,
             events: Vec::new(),
+            control: Vec::new(),
             checkpoints: Vec::new(),
             interval: interval.max(1),
             max_checkpoints: max_checkpoints.max(2),
@@ -538,12 +556,26 @@ impl Recording {
     /// Note the machine's input as it is now – call it after every outside input
     /// change and before the next tick (front ends: at the start of every run chunk,
     /// after applying their input). Also takes a checkpoint when one is due.
-    pub fn observe(&mut self, c64: &C64) {
+    ///
+    /// Returns `false` (and notes nothing) when the machine is behind the recording's
+    /// end – it was replaced (state load, rewind): the recording no longer describes
+    /// it and should be restarted. Changes the input cannot show (reset, memory
+    /// writes, media) also break the replay; front ends restart the recording then.
+    pub fn observe(&mut self, c64: &C64) -> bool {
         let now = c64.cpu.cycles;
-        self.end = self.end.max(now);
+        if now < self.end {
+            return false;
+        }
+        self.end = now;
         let snap = InputSnap::of(c64);
         if snap != self.last {
-            self.events.push((now, snap.clone()));
+            if now == self.start.cpu.cycles {
+                // Still at the start: the start copy takes the input itself (replays
+                // from it only apply events after its cycle).
+                snap.apply(&mut self.start);
+            } else {
+                self.events.push((now, snap.clone()));
+            }
             self.last = snap;
         }
         let last_ck = self
@@ -561,6 +593,20 @@ impl Recording {
                 self.interval *= 2;
             }
         }
+        true
+    }
+
+    /// Note who controls the input from now on (`true` = the agent's reflexes).
+    pub fn set_control(&mut self, c64: &C64, agent: bool) {
+        if self.agent_at(c64.cpu.cycles) != agent {
+            self.control.push((c64.cpu.cycles, agent));
+        }
+    }
+
+    /// Whether the agent was in control at `cycle` (default: the player).
+    pub fn agent_at(&self, cycle: u64) -> bool {
+        let i = self.control.partition_point(|(c, _)| *c <= cycle);
+        i > 0 && self.control[i - 1].1
     }
 
     /// First recorded cycle.
@@ -622,28 +668,61 @@ impl Recording {
     }
 
     /// Visit the session frame by frame: `f` sees the machine at the first cycle of
-    /// every frame that starts inside the recording (inputs of that cycle applied),
-    /// with the frame's input. Return `false` from `f` to stop early.
+    /// every frame that starts inside the recording (inputs of that cycle applied).
+    /// Return `false` from `f` to stop early.
     pub fn for_each_frame(&self, mut f: impl FnMut(&C64) -> bool) {
-        let mut m = (*self.start).clone();
-        let mut next = 0usize;
-        let mut frame = m.bus.vic.frame;
-        while m.cpu.cycles <= self.end {
-            while next < self.events.len() && self.events[next].0 <= m.cpu.cycles {
-                self.events[next].1.apply(&mut m);
-                next += 1;
+        let mut r = Replayer::new(self);
+        while r.next_frame(self) {
+            if !f(r.machine().expect("stepped")) {
+                return;
             }
-            if m.bus.vic.frame != frame {
-                frame = m.bus.vic.frame;
-                if !f(&m) {
-                    return;
-                }
+        }
+    }
+}
+
+/// Walks a recording frame by frame and can resume later when the recording has grown
+/// (the study of a running session catches up incrementally).
+#[derive(Clone, Default)]
+pub struct Replayer {
+    /// Copied from the recording's start at the first step (inputs noted at the very
+    /// start cycle go into the start copy until then).
+    m: Option<Box<C64>>,
+    next: usize,
+    frame: u64,
+}
+
+impl Replayer {
+    pub fn new(_rec: &Recording) -> Replayer {
+        Replayer::default()
+    }
+
+    /// Run to the first cycle of the next frame (its inputs applied). `false` when the
+    /// recording ends first (the machine then waits at the recording's end).
+    pub fn next_frame(&mut self, rec: &Recording) -> bool {
+        let m = self.m.get_or_insert_with(|| {
+            let m = rec.start.clone();
+            self.frame = m.bus.vic.frame;
+            m
+        });
+        loop {
+            while self.next < rec.events.len() && rec.events[self.next].0 <= m.cpu.cycles {
+                rec.events[self.next].1.apply(m);
+                self.next += 1;
             }
-            if m.cpu.cycles == self.end {
-                break;
+            if m.bus.vic.frame != self.frame {
+                self.frame = m.bus.vic.frame;
+                return true;
+            }
+            if m.cpu.cycles >= rec.end {
+                return false;
             }
             m.tick();
         }
+    }
+
+    /// The machine where the walk stands (`None` before the first step).
+    pub fn machine(&self) -> Option<&C64> {
+        self.m.as_deref()
     }
 }
 

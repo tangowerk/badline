@@ -4,6 +4,7 @@
 // The MCP tool list is one large `json!` literal.
 #![recursion_limit = "256"]
 
+pub mod agent;
 pub mod archive;
 pub mod audio;
 pub mod binmon;

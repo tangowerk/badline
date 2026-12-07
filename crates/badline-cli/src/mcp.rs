@@ -153,6 +153,8 @@ pub struct State {
     wic: crate::wic64_net::NetWic64,
     /// Debug API (#134): watchpoints, raster breakpoints, conditions, history.
     dbg: badline_core::c64::debug::Debugger,
+    /// AI agent (#109): recording, study, rules, practice.
+    pub agent: crate::agent::Session,
 }
 
 /// An in-memory savestate with the host directories its virtual drives write back to.
@@ -178,6 +180,7 @@ impl State {
             net: crate::modem_net::NetModem::new(Vec::new()),
             wic: crate::wic64_net::NetWic64::new(crate::wic64_net::Settings::generate()),
             dbg: Default::default(),
+            agent: Default::default(),
         }
     }
 
@@ -665,6 +668,23 @@ impl State {
     }
 
     fn call_tool(&mut self, name: &str, a: &Value) -> Result<String, String> {
+        let res = self.call_tool_inner(name, a);
+        if self.agent.recording()
+            && let Mach::C64(m) = &self.m
+        {
+            if changes_outside_input(name, a) {
+                self.agent.restart(
+                    m,
+                    &format!("tool '{name}' changed the machine outside its input"),
+                );
+            } else {
+                self.agent.observe(m);
+            }
+        }
+        res
+    }
+
+    fn call_tool_inner(&mut self, name: &str, a: &Value) -> Result<String, String> {
         let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
         // Machine-specific tools first.
         if name == "run"
@@ -1164,6 +1184,10 @@ impl State {
                 let m = self.m.c64()?;
                 return debug_tool(&mut self.dbg, m, a);
             }
+            "agent" => {
+                let m = self.m.c64()?;
+                return crate::agent::tool(&mut self.agent, m, a);
+            }
             "cart" => {
                 let m = self.m.c64()?;
                 if flag("eject") {
@@ -1384,10 +1408,12 @@ impl State {
                     for &k in &tap {
                         m.bus.input.set_key(k, true);
                     }
+                    self.agent.observe(m);
                     m.run_cycles(hold);
                     for &k in &tap {
                         m.bus.input.set_key(k, false);
                     }
+                    self.agent.observe(m);
                     m.run_cycles(hold);
                 }
                 let held: Vec<String> = m
@@ -1430,6 +1456,7 @@ impl State {
                     p => return Err(format!("joystick port must be 1 or 2, got {p}")),
                 }
                 if let Some(c) = a.get("cycles").map(num).transpose()? {
+                    self.agent.observe(m);
                     m.run_cycles(c.min(MAX_RUN_CYCLES));
                     if flag("release") {
                         if port == 1 {
@@ -1546,6 +1573,7 @@ impl State {
                 };
                 m.set_port_device(i, dev);
                 if let Some(c) = a.get("cycles").map(num).transpose()? {
+                    self.agent.observe(m);
                     m.run_cycles(c.min(MAX_RUN_CYCLES));
                 }
                 return Ok(format!(
@@ -1605,6 +1633,7 @@ impl State {
                     m.set_lightpen(Some(p));
                 }
                 if let Some(c) = a.get("cycles").map(num).transpose()? {
+                    self.agent.observe(m);
                     m.run_cycles(c.min(MAX_RUN_CYCLES));
                 }
                 let v = &m.bus.vic;
@@ -2054,6 +2083,19 @@ fn debug_tool(
     Ok(out)
 }
 
+/// Whether a tool call changes the machine in ways a session recording (inputs only)
+/// cannot replay – the agent's recording restarts after it.
+fn changes_outside_input(name: &str, a: &Value) -> bool {
+    match name {
+        "display" | "screenshot" | "screen_text" | "read_memory" | "vic_state" | "sid_state"
+        | "get_registers" | "disassemble" | "frame_hash" | "hashtest" | "rip" | "breakpoints"
+        | "run" | "step" | "debug" | "joystick" | "keys" | "port_device" | "lightpen" | "agent"
+        | "audio" => false,
+        "state" => a.get("action").and_then(Value::as_str) == Some("load"),
+        _ => true,
+    }
+}
+
 fn num(v: &Value) -> Result<u64, String> {
     match v {
         Value::Number(n) => n.as_u64().ok_or_else(|| format!("invalid number: {n}")),
@@ -2179,8 +2221,10 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"count":{"type":["string","integer"]},"cycles":{"type":"boolean"}}}},
         {"name":"run","description":"Run until breakpoint, trap (jump/branch to self), JAM, or max_cycles (default 10M).",
          "inputSchema":{"type":"object","properties":{"max_cycles":{"type":["string","integer"]}}}},
-        {"name":"debug","description":"C64 debugger (#134). action: 'list' (default) shows the breakpoints; 'add' sets one: kind = exec | read | write | access | raster, address (or from/to for a range; raster: line numbers), cond = condition (A X Y S P PC, LINE, CYC, flags N V B D I Z C, [addr] = memory byte, $hex %bin decimal, == != < > <= >= & | + - && || ! ( ) – e.g. 'A == $20 && [$D012] > 100'), ignore = matches to skip, once = remove after the first stop; 'remove'/'enable'/'disable' with id; 'clear' removes all; 'run' runs until one hits (watchpoints stop after the accessing instruction, raster at the next instruction boundary; also trap/JAM/max_cycles, default 10M); 'step_into' (count), 'step_over' (a JSR runs until it returns), 'step_out' (until the current subroutine/handler returns) – all stop at breakpoints too; 'history' shows the last `count` (default 40, max 1000) instructions the debugger executed with cycle, raster line/cycle and registers (history_len sets how many are kept, default 10000); 'profile_start'/'profile_stop' switch the profiler (executions and cycles per instruction address while the debugger runs), 'profile' lists the top `count` (default 20) addresses by cycles. Runs under the debugger decode accesses per instruction and are slower than `run`; the plain `breakpoints`/`run` tools are separate.",
+        {"name":"debug","description":"C64 debugger (#134). action: 'list' (default) shows the breakpoints; 'add' sets one: kind = exec | read | write | access | raster, address (or from/to for a range; raster: line numbers), cond = condition (A X Y S P PC, LINE, CYC, flags N V B D I Z C, [addr] = memory byte, $hex %bin decimal, == != < > <= >= & | + - * && || ! ( ) – e.g. 'A == $20 && [$D012] > 100'), ignore = matches to skip, once = remove after the first stop; 'remove'/'enable'/'disable' with id; 'clear' removes all; 'run' runs until one hits (watchpoints stop after the accessing instruction, raster at the next instruction boundary; also trap/JAM/max_cycles, default 10M); 'step_into' (count), 'step_over' (a JSR runs until it returns), 'step_out' (until the current subroutine/handler returns) – all stop at breakpoints too; 'history' shows the last `count` (default 40, max 1000) instructions the debugger executed with cycle, raster line/cycle and registers (history_len sets how many are kept, default 10000); 'profile_start'/'profile_stop' switch the profiler (executions and cycles per instruction address while the debugger runs), 'profile' lists the top `count` (default 20) addresses by cycles. Runs under the debugger decode accesses per instruction and are slower than `run`; the plain `breakpoints`/`run` tools are separate.",
          "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove","enable","disable","clear","run","step_into","step_over","step_out","history","profile_start","profile_stop","profile"]},"kind":{"type":"string","enum":["exec","read","write","access","raster"]},"address":addr,"from":addr,"to":addr,"cond":{"type":"string"},"ignore":{"type":"integer"},"once":{"type":"boolean"},"id":{"type":"integer"},"count":{"type":["string","integer"]},"max_cycles":{"type":["string","integer"]},"history_len":{"type":"integer"}}}},
+        {"name":"agent","description":"AI agent (#109): learns a game from a recorded play session and plays it with rules that run every frame (real time; the model only writes and revises them). action: 'status' (default); 'record' starts recording the session at the current state (inputs from joystick/keys/port_device/lightpen and play are noted per cycle; tools that change the machine otherwise – write_memory, load_file, machine_reset, state load … – restart the recording); 'record_stop' drops it. Questions about the recording (frame numbers count from its start, 50 per second): 'motion' (top, agent_too) = RAM bytes that move with a joystick axis (player position; lag = frames until the move); 'counters' (top, max_changes) = bytes that rarely fall (lives, energy, time) or only rise (score) with their history; 'timeline' (address, max) = a byte's changes; 'ram' (frame, address, length) = RAM at a frame; 'inputs_when' (cond over [addr] only, port) = what the player pressed in frames where cond held. Rules: 'rules' shows them, 'set_rules' (rules = text, one per line: `name: <condition> => joy2 left+fire key SPACE hold N rest N`; condition as in debug incl. * ; first rule to claim a joystick axis wins, fire/keys add up, hold = frames pressed after firing, rest = frames released afterwards (taps fire)); 'play' (frames, default 250) runs the game with the rules in control and returns the screen. 'practice' tries rule sets on machine copies in warp on worker threads: variants (array of rule texts, default the current rules), starts (omit = now, a count = evenly spread over the recording, or frame numbers), frames (default 1500), score (expression: value at the end minus at the start, e.g. '[$FE] * 1000 + [$FC]'), until (stop condition, e.g. game over), cores.",
+         "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","record","record_stop","motion","counters","timeline","ram","inputs_when","rules","set_rules","play","practice"]},"top":{"type":"integer"},"agent_too":{"type":"boolean"},"max_changes":{"type":"integer"},"address":{"type":["string","integer"]},"max":{"type":"integer"},"frame":{"type":"integer"},"length":{"type":"integer"},"cond":{"type":"string"},"port":{"type":"integer","enum":[1,2]},"rules":{"type":"string"},"frames":{"type":"integer"},"variants":{"type":"array","items":{"type":"string"}},"starts":{"type":["integer","array"]},"score":{"type":"string"},"until":{"type":"string"},"cores":{"type":"integer"}}}},
         {"name":"breakpoints","description":"Add/remove/clear PC breakpoints; returns the list.",
          "inputSchema":{"type":"object","properties":{"add":{"type":"array","items":addr},"remove":{"type":"array","items":addr},"clear":{"type":"boolean"}}}},
         {"name":"disassemble","description":"Disassemble `count` instructions from address (default PC).",
