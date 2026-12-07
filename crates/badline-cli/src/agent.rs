@@ -28,6 +28,7 @@ pub const OFFLINE_ACTIONS: &[&str] = &[
     "search",
     "deaths",
     "look",
+    "watch",
 ];
 
 /// Seconds → PAL frames (only for messages and defaults).
@@ -547,6 +548,7 @@ pub fn tool(s: &mut Session, m: &mut C64, a: &Value) -> Result<String, String> {
         "path" => path_tool(s, a),
         "search" => search_tool(s, m, a),
         "deaths" => deaths_tool(s, a),
+        "watch" => watch_tool(s, a),
         "look" => Err("look returns a picture – call it through the MCP tool".into()),
         "memory" => Ok(memory_text(s)),
         "remember" => {
@@ -765,6 +767,143 @@ fn look(s: &mut Session, a: &Value) -> Result<Value, String> {
         {"type":"image","data":base64::engine::general_purpose::STANDARD.encode(&png),"mimeType":"image/png"},
         {"type":"text","text":text}
     ]))
+}
+
+/// Action `watch`: replay a stretch of the recording (its inputs, on a copy) under
+/// the debugger and report which code reads, writes or runs at an address – the
+/// game's own logic behind a byte (what kills, what moves, what scores).
+fn watch_tool(s: &mut Session, a: &Value) -> Result<String, String> {
+    use badline_core::c64::debug::{Debugger, Kind, Stop};
+    use badline_core::machine::Machine;
+    let kind = match get_str(a, "kind") {
+        None => Kind::Write,
+        Some(k) => match Kind::from_name(k) {
+            Some(Kind::Raster) | None => {
+                return Err(format!("kind '{k}': write, read, access or exec"));
+            }
+            Some(k) => k,
+        },
+    };
+    let from = get_u64(a, "address")?
+        .or(get_u64(a, "from")?)
+        .ok_or("missing argument: address (or from/to)")? as u16;
+    let to = get_u64(a, "to")?.map_or(from, |t| t as u16);
+    let cond = get_str(a, "cond");
+    let frames = get_u64(a, "frames")?.unwrap_or(250).clamp(1, 3000) as usize;
+    let max = get_u64(a, "max")?.unwrap_or(6).clamp(1, 32) as usize;
+    let before = get_u64(a, "before")?.unwrap_or(6).min(40) as usize;
+    let (st, rec) = s.study()?;
+    let n = st.frames().len();
+    if n < 2 {
+        return Err("nothing recorded yet".into());
+    }
+    let f0 = match get_u64(a, "frame")? {
+        Some(f) => (f as usize).min(n - 2),
+        None => n.saturating_sub(frames + 1),
+    };
+    let f1 = (f0 + frames).min(n - 1);
+    let end = st.frames()[f1].cycle;
+    let mut m = st.machine_at(rec, f0).expect("in range");
+    let mut dbg = Debugger::new();
+    dbg.history_len = before.max(1);
+    dbg.stop_on_trap = false;
+    dbg.add(kind, from, to, cond)?;
+    let frame_of = |cycle: u64| {
+        st.frames()
+            .partition_point(|fr| fr.cycle <= cycle)
+            .saturating_sub(1)
+    };
+    let events = rec.events();
+    let mut next = events.partition_point(|(c, _)| *c <= m.cpu.cycles);
+    let range = if from == to {
+        format!("${from:04X}")
+    } else {
+        format!("${from:04X}-${to:04X}")
+    };
+    let mut out = format!(
+        "{} {range}{} in frames {f0}..{f1} (replayed from the recording on a copy):\n",
+        kind.name(),
+        cond.map(|c| format!(" if {c}")).unwrap_or_default()
+    );
+    let mut hits = 0;
+    let mut sites: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
+    while m.cpu.cycles < end {
+        // Run to the next input change of the recording (or the end), apply it.
+        // The debugger stops at instruction boundaries; it hands over a little early
+        // and plain ticks reach the event's exact cycle (as the study's replay does –
+        // a late input would make the copy play differently). The instruction that
+        // straddles an input change is not watched.
+        let until = events.get(next).map_or(end, |(c, _)| (*c).min(end));
+        if m.cpu.cycles + 16 < until {
+            let budget = until - 16 - m.cpu.cycles;
+            let stop = dbg.run(&mut m, budget);
+            match stop {
+                Stop::Limit => {}
+                Stop::Jammed => {
+                    out.push_str("the CPU jammed\n");
+                    break;
+                }
+                stop => {
+                    let pc = match stop {
+                        Stop::Exec { pc, .. } | Stop::Mem { pc, .. } => pc,
+                        _ => m.cpu.pc,
+                    };
+                    *sites.entry(pc).or_default() += 1;
+                    if hits < max {
+                        let f = frame_of(m.cpu.cycles);
+                        out.push_str(&format!(
+                            "hit {} – frame {f}, raster line {}: {}\n",
+                            hits + 1,
+                            m.bus.vic.line,
+                            stop.describe()
+                        ));
+                        let h: Vec<_> = dbg.history().rev().take(before).collect();
+                        for e in h.iter().rev() {
+                            let b = e.bytes;
+                            let (text, _) = badline_core::cpu::disasm::disassemble(e.pc, |x| {
+                                b[x.wrapping_sub(e.pc) as usize % 3]
+                            });
+                            out.push_str(&format!(
+                                "    ${:04X}  {text:<22} A={:02X} X={:02X} Y={:02X}\n",
+                                e.pc, e.a, e.x, e.y
+                            ));
+                        }
+                        let (text, _) =
+                            badline_core::cpu::disasm::disassemble(m.cpu.pc, |x| m.peek(x));
+                        out.push_str(&format!(
+                            "  next ${:04X}  {text}   A={:02X} X={:02X} Y={:02X}\n",
+                            m.cpu.pc, m.cpu.a, m.cpu.x, m.cpu.y
+                        ));
+                    }
+                    hits += 1;
+                    continue;
+                }
+            }
+        }
+        while m.cpu.cycles < until {
+            m.tick();
+        }
+        if let Some((c, snap)) = events.get(next)
+            && *c <= m.cpu.cycles
+        {
+            snap.apply(&mut m);
+            next += 1;
+        }
+    }
+    if hits == 0 {
+        out.push_str("no hits\n");
+    } else {
+        let v: Vec<String> = sites
+            .iter()
+            .map(|(pc, k)| format!("${pc:04X}×{k}"))
+            .collect();
+        out.push_str(&format!(
+            "{hits} hit(s) in all{}; by instruction: {}\n(disassemble around these addresses to read the logic)\n",
+            if hits > max { format!(", first {max} shown") } else { String::new() },
+            v.join(" ")
+        ));
+    }
+    Ok(out)
 }
 
 /// Action `deaths`: every fall of `lives` in the recording, where and how.
@@ -1473,6 +1612,26 @@ mod tests {
         assert!(out.starts_with("2 fall(s) of [$FE]"), "{out}");
         assert!(out.contains("place 63: 2 (player 2, agent 0)"), "{out}");
         assert!(out.contains("right 4"), "{out}");
+        // Which code takes the life: the replayed copy dies the same two times.
+        let out = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"watch","address":"$FE","frame":0,"frames":100}),
+        )
+        .unwrap();
+        assert!(
+            out.contains("2 hit(s) in all; by instruction: $C01F×2"),
+            "{out}"
+        );
+        assert!(out.contains("DEC $FE"), "{out}");
+        assert!(out.contains("CMP #$40"), "{out}");
+        let out = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"watch","kind":"exec","address":"$C020","frame":0,"frames":100}),
+        )
+        .unwrap();
+        assert!(out.contains("no hits"), "{out}");
         let pic = tool_content(
             &mut s,
             &mut m,

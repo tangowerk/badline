@@ -105,7 +105,9 @@ revise them.
 
 Tools (MCP server 'badline'): mainly `agent` – action status, motion, counters, timeline, ram, inputs_when (study \
 the recorded session: frame numbers count from the recording's start, 50 per second), rules / set_rules, \
-path (the player's way), deaths (where and how lives were lost), look (picture of a recorded frame), search \
+path (the player's way), deaths (where and how lives were lost), look (picture of a recorded frame), watch \
+(replay recorded frames on a copy under the debugger: which code writes/reads/runs at an address, with \
+registers and the instructions before – read the game's own logic), search \
 (try held moves on copies where the rules fail; the winner goes into the path), practice (try rule variants on \
 copies of the game in warp, scored by your expression), memory / remember, play (hands control to your rules: in \
 the emulator window the game then runs in real time and the player takes over with any input – check later \
@@ -133,7 +135,9 @@ expression for progress, e.g. stage * 65536 + scroll position, plus lives * a la
 with `path` (place = stage and scroll position, lives = the lives byte so the frames before a death are dropped, \
 during = in the game) and play it with `walk: <in game> => follow` below a few reflex rules for the dangers. That \
 beats rules written by hand. A game without a course (single screen): rules that copy what the player did.
-3. When the rules lose lives or get stuck: `deaths` shows where; `look` at the frames before one to see why; then \
+3. When the rules lose lives or get stuck: `deaths` shows where; `look` at the frames before one to see why, \
+`watch` the lives byte around that frame to find the game's death check (then `disassemble` it: the compare \
+values tell you exact danger distances or which enemy table to read – sharper rule conditions); then \
 `search` from a recorded frame shortly before that place (2 s before a death, where it stands when stuck; lives \
 and score set). Each candidate is checked the way the follow rule will really play it and only then appended to \
 the path; if none holds, try a start further back. Repeat for the next place that kills. Don't guess hold lengths yourself and never test untried rules live: `practice` variants (or \
