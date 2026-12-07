@@ -25,6 +25,7 @@ pub mod keymap;
 pub mod mouse;
 pub mod padmap;
 pub mod pads;
+pub mod pen;
 pub mod presented;
 pub mod report;
 pub mod rewind;
@@ -51,7 +52,7 @@ use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
+use winit::window::{CursorGrabMode, CursorIcon, Fullscreen, Window, WindowId};
 
 use crate::roms;
 use config::Config;
@@ -192,6 +193,10 @@ pub fn run(opts: Options) -> Result<(), String> {
         mouse_dev: None,
         mouse_buttons: [false; 2],
         mouse_dirty: false,
+        cursor: None,
+        pen_buttons: [false; 2],
+        pen_sent: None,
+        pen_icon: false,
         fps: 0.0,
         stat_t: Instant::now(),
         env: None,
@@ -386,6 +391,12 @@ struct App {
     mouse_buttons: [bool; 2],
     /// Buttons changed since the last `Cmd::HostMouse`.
     mouse_dirty: bool,
+    /// Pointer position in the window (physical pixels), `None` outside it.
+    cursor: Option<(f32, f32)>,
+    /// Light pen (#21): mouse buttons, the pen sent last, crosshair shown.
+    pen_buttons: [bool; 2],
+    pen_sent: Option<badline_core::c64::input::LightPen>,
+    pen_icon: bool,
 }
 
 impl App {
@@ -468,9 +479,59 @@ impl App {
         }
     }
 
+    /// The light pen kind when the pen follows the pointer now (#21): selected, the
+    /// mouse not captured, nothing open over the picture.
+    fn pen_kind(&self) -> Option<badline_core::c64::input::PenKind> {
+        let kind = pen::kind(&self.cfg.input.lightpen)?;
+        let free = self.tx.is_some()
+            && self.grab.is_none()
+            && !self.ui.open
+            && self.rom_dialog.is_none()
+            && !self.ui.prompting()
+            && self.setup.is_none();
+        free.then_some(kind)
+    }
+
+    /// Send the light pen under the pointer when it changed (once per event-loop
+    /// turn – also follows a picture that moves, e.g. the smart crop easing).
+    fn flush_pen(&mut self) {
+        let pen = match (self.pen_kind(), &self.renderer) {
+            (Some(kind), Some(r)) => {
+                let (place, t) = r.pen_placement();
+                pen::pen(kind, &place, t, self.cursor, self.pen_buttons)
+            }
+            _ => None,
+        };
+        if pen != self.pen_sent {
+            self.pen_sent = pen;
+            self.send(Cmd::LightPen(pen));
+        }
+        let icon = pen.is_some();
+        if icon != self.pen_icon
+            && let Some(r) = &self.renderer
+        {
+            self.pen_icon = icon;
+            r.window.set_cursor(if icon {
+                CursorIcon::Crosshair
+            } else {
+                CursorIcon::Default
+            });
+        }
+    }
+
     /// A click into the picture (overlay closed, nothing under the pointer) captures
-    /// the mouse when a port has a 1351 or paddles.
+    /// the mouse when a port has a 1351 or paddles – unless a light pen follows the
+    /// pointer: then the buttons are the pen's.
     fn mouse_button(&mut self, button: MouseButton, down: bool) {
+        if self.grab.is_none() && self.pen_kind().is_some() {
+            match button {
+                MouseButton::Left => self.pen_buttons[0] = down,
+                MouseButton::Right => self.pen_buttons[1] = down,
+                _ => {}
+            }
+            return;
+        }
+        self.pen_buttons = [false; 2];
         if self.grab.is_some() {
             match button {
                 MouseButton::Left => self.mouse_buttons[0] = down,
@@ -2899,7 +2960,12 @@ impl ApplicationHandler for App {
                 self.stop_rewind();
                 self.send_keys();
                 self.release_mouse();
+                self.pen_buttons = [false; 2];
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = Some((position.x as f32, position.y as f32));
+            }
+            WindowEvent::CursorLeft { .. } => self.cursor = None,
             WindowEvent::MouseInput { state, button, .. } if self.tx.is_some() => {
                 self.mouse_button(button, state == ElementState::Pressed);
             }
@@ -2930,6 +2996,7 @@ impl ApplicationHandler for App {
             return;
         }
         self.flush_mouse();
+        self.flush_pen();
         // Render continuously; presentation blocks on VSync. While paused the picture
         // stands still: redraw only after window events (input for the overlay,
         // resize, expose), so a paused emulator costs next to no CPU.

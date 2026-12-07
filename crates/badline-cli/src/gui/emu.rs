@@ -420,6 +420,9 @@ pub enum Cmd {
     /// Captured host mouse (#20): motion in device units and buttons [left, right]
     /// for the device in a port (see `gui::mouse`).
     HostMouse(usize, (i32, i32), [bool; 2]),
+    /// Light pen / gun in port 1 on the host mouse (#21, `gui::pen`); `None` = the
+    /// pointer is off the picture or no pen is selected.
+    LightPen(Option<badline_core::c64::input::LightPen>),
     /// Re-read the directory of a drive.
     List(u8),
     /// `LOAD"<name>",<dev>,1` + RUN at the BASIC prompt.
@@ -612,6 +615,9 @@ pub struct Emu {
     /// Disk set of drive 8 (#74): its images in order (empty = no set).
     disk_set: Vec<PathBuf>,
     set_watch: crate::diskset::Watcher,
+    /// Light pen from the host mouse (#21): kept on whatever machine runs (power
+    /// cycles, states and rewind replace it).
+    pen: Option<badline_core::c64::input::LightPen>,
     /// CRT file of the plugged cartridge.
     cart_path: Option<PathBuf>,
     /// TAP file of the tape in the datasette.
@@ -739,6 +745,7 @@ impl Emu {
             media: [None, None],
             disk_set: Vec::new(),
             set_watch: Default::default(),
+            pen: None,
             cart_path: None,
             tape_path: None,
             led_mark: [(0, 0); 2],
@@ -1072,6 +1079,9 @@ impl Emu {
 
     /// Run up to `max` cycles, stopping early at the end of a frame.
     fn run_chunk(&mut self, max: u64) {
+        if self.c64.lightpen() != self.pen {
+            self.c64.set_lightpen(self.pen);
+        }
         let frame = self.c64.bus.vic.frame;
         let mut n = 0;
         if let Some((s, out)) = &mut self.binmon {
@@ -1835,6 +1845,7 @@ impl Emu {
                 Cmd::Keys(..)
                     | Cmd::Joy(_)
                     | Cmd::PotButtons(..)
+                    | Cmd::LightPen(_)
                     | Cmd::Pause(_)
                     | Cmd::SetDos(_)
                     | Cmd::Volume(_)
@@ -2073,6 +2084,11 @@ impl Emu {
                     };
                     self.c64.set_port_device(port, dev);
                 }
+                Ok(())
+            }
+            Cmd::LightPen(pen) => {
+                self.pen = pen;
+                self.c64.set_lightpen(pen);
                 Ok(())
             }
             Cmd::HostMouse(port, motion, buttons) => {

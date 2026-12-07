@@ -234,6 +234,9 @@ pub struct InputConfig {
     /// Host mouse speed for the 1351/paddles in percent (100 = one 1351 step per
     /// host pixel).
     pub mouse_speed: u16,
+    /// Light pen / gun in control port 1 on the host mouse (#21): "off" or a pen
+    /// kind (`gui::pen::NAMES`).
+    pub lightpen: String,
 }
 
 impl Default for InputConfig {
@@ -244,6 +247,7 @@ impl Default for InputConfig {
             swap_ports: false,
             port_devices: Default::default(),
             mouse_speed: 100,
+            lightpen: "off".into(),
         }
     }
 }

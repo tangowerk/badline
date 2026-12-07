@@ -194,6 +194,11 @@ All hotkeys can be rebound in INPUT → Hotkeys, to other keys or to gamepad but
 - **Mouse and paddles**: with a 1351 mouse or paddles in a control port (INPUT
   tab), a click into the picture captures the host mouse; middle click or Alt+G
   releases it.
+- **Light pen and light gun**: INPUT tab → "Light pen / gun" puts a light pen
+  (button on Up or Left, Datel, Inkwell) or a light gun (Magnum Light Phaser, Stack
+  Light Rifle) into port 1, aimed with the mouse pointer – it hits the C64 pixel
+  under the pointer, also on a curved CRT look, without calibration. Left button =
+  button or trigger, right = the Inkwell's second button.
 - **Drives #8/#9**: true 1541, virtual drive (image or host folder) or off; insert,
   eject, write protect, directory listing with LOAD+RUN by RETURN or a click. Changes to
   a disk are never written behind your back – on eject or quit badline asks

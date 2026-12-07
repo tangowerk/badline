@@ -829,6 +829,25 @@ impl Ui {
                 self.config();
             }
         }
+        {
+            use crate::gui::pen;
+            let cur = pen::NAMES
+                .iter()
+                .position(|&n| n == cfg.input.lightpen)
+                .unwrap_or(0);
+            if let Some(i) = r.choice(
+                "Light pen / gun",
+                "In port 1, aimed with the mouse pointer – it hits exactly the C64 pixel \
+                 under the pointer, no calibration. Left button = pen button or trigger \
+                 (right = the Inkwell's second button). Like the real thing it only sees \
+                 pixels brighter than black.",
+                &pen::LABELS,
+                cur,
+            ) {
+                cfg.input.lightpen = pen::NAMES[i].to_string();
+                self.config();
+            }
+        }
         if (0..2).any(|p| crate::gui::mouse::drives(&cfg.input.port_device(p))) {
             let s = cfg.input.mouse_speed as f32;
             let key = self.chord(cfg, Hot::MouseCapture);

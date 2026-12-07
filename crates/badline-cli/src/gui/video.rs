@@ -384,6 +384,21 @@ impl Renderer {
         )
     }
 
+    /// Picture placement for the light pen (#21) and the timing of the shown model.
+    pub fn pen_placement(
+        &self,
+    ) -> (
+        super::pen::Placement,
+        &'static badline_core::c64::vic::Timing,
+    ) {
+        let place = super::pen::Placement {
+            rect: self.picture_rect(),
+            crop: self.crop_f32(),
+            curve: self.crt.map(|l| l.curve),
+        };
+        (place, self.model.timing())
+    }
+
     /// Pixel aspect for a crop of `w × h` pixels: the model's, or the one that makes
     /// the crop 4:3.
     pub fn aspect_for(&self, w: f64, h: f64) -> f64 {
