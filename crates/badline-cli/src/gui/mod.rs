@@ -2966,6 +2966,14 @@ impl ApplicationHandler for App {
                 self.cursor = Some((position.x as f32, position.y as f32));
             }
             WindowEvent::CursorLeft { .. } => self.cursor = None,
+            // Touch (#21): a finger on the picture aims the light pen and holds its
+            // button; lifting it takes the pen away (a pen held to the glass).
+            WindowEvent::Touch(t) if self.pen_kind().is_some() => {
+                use winit::event::TouchPhase;
+                let down = matches!(t.phase, TouchPhase::Started | TouchPhase::Moved);
+                self.cursor = down.then_some((t.location.x as f32, t.location.y as f32));
+                self.pen_buttons[0] = down;
+            }
             WindowEvent::MouseInput { state, button, .. } if self.tx.is_some() => {
                 self.mouse_button(button, state == ElementState::Pressed);
             }

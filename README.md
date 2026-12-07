@@ -198,7 +198,8 @@ All hotkeys can be rebound in INPUT → Hotkeys, to other keys or to gamepad but
   (button on Up or Left, Datel, Inkwell) or a light gun (Magnum Light Phaser, Stack
   Light Rifle) into port 1, aimed with the mouse pointer – it hits the C64 pixel
   under the pointer, also on a curved CRT look, without calibration. Left button =
-  button or trigger, right = the Inkwell's second button.
+  button or trigger, right = the Inkwell's second button; on a touch screen a
+  finger on the picture aims and presses.
 - **Drives #8/#9**: true 1541, virtual drive (image or host folder) or off; insert,
   eject, write protect, directory listing with LOAD+RUN by RETURN or a click. Changes to
   a disk are never written behind your back – on eject or quit badline asks
