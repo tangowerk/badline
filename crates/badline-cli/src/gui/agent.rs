@@ -432,6 +432,26 @@ pub struct Panel {
     chat: String,
     /// The chat line asked for keyboard focus (opening with the hotkey).
     pub focus_chat: bool,
+    /// How the rules are listed: names (default), in full, hidden.
+    rules_view: RulesView,
+}
+
+/// How the panel lists the rules (click the RULES heading to switch).
+#[derive(Clone, Copy, Default, PartialEq)]
+enum RulesView {
+    /// Names and fire counts, flowing (long rule sets take a few lines).
+    #[default]
+    Names,
+    Full,
+    Hidden,
+}
+
+/// A rule's name (`name: …`), else its start.
+fn rule_name(text: &str) -> String {
+    match text.split_once(':') {
+        Some((n, _)) if !n.is_empty() && n.len() <= 24 && !n.contains(['[', ' ']) => n.to_string(),
+        _ => text.chars().take(16).collect::<String>() + "…",
+    }
 }
 
 fn mono(t: &str) -> egui::RichText {
@@ -538,12 +558,39 @@ impl Panel {
                     s.recorded
                 )));
                 ui.separator();
-                ui.label(mono("RULES").strong().color(th::section()));
+                let (mark, next) = match self.rules_view {
+                    RulesView::Names => ("names – click: in full", RulesView::Full),
+                    RulesView::Full => ("in full – click: hide", RulesView::Hidden),
+                    RulesView::Hidden => ("hidden – click: names", RulesView::Names),
+                };
+                let head = mono(&format!("RULES ({})  {mark}", s.rules.len()))
+                    .strong()
+                    .color(th::section());
+                if ui
+                    .add(egui::Label::new(head).sense(egui::Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.rules_view = next;
+                }
                 if s.rules.is_empty() {
                     ui.label(mono("none yet"));
                 }
-                for (r, fired) in &s.rules {
-                    ui.label(mono(&format!("{r}  ·{fired}")).small());
+                match self.rules_view {
+                    RulesView::Full => {
+                        for (r, fired) in &s.rules {
+                            ui.label(mono(&format!("{r}  ·{fired}")).small());
+                        }
+                    }
+                    RulesView::Names if !s.rules.is_empty() => {
+                        let line: Vec<String> = s
+                            .rules
+                            .iter()
+                            .map(|(r, fired)| format!("{} ·{fired}", rule_name(r)))
+                            .collect();
+                        ui.label(mono(&line.join("  ")).small());
+                    }
+                    _ => {}
                 }
                 if let Some((n, at)) = s.path {
                     ui.label(
@@ -603,6 +650,13 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_names_for_the_compact_list() {
+        assert_eq!(rule_name("a0R: [$48]>$20 => joy2 right"), "a0R");
+        assert_eq!(rule_name("[$48] > 2 => joy2 fire"), "[$48] > 2 => joy…");
+        assert_eq!(rule_name("x"), "x…");
+    }
     use badline_core::c64::Roms;
     use badline_core::state::Blank;
 
