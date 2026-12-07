@@ -119,9 +119,13 @@ session itself (record/record_stop are not yours).
 Rules: one per line, `name: <condition> => joy2 left+fire key SPACE hold N rest N` (joy1/joy2 directions \
 up down left right fire, keys by name; condition = debugger expression over memory `[$addr]` (the address may be \
 an expression: `[$C800 + ([$05F5] - 50) / 8 * 40 + ([$05F4] - 24) / 8 + 2]` reads the screen character two columns \
-right of a sprite), `[addr]@n` = that byte n frames ago (1-50, fixed address – `[$34] - [$34]@4` is how far \
-it moved in 4 frames), numbers, == != < > <= >= && || ! + - * / >> << & |). Earlier rules win an axis; hold/rest in \
-frames. The action `follow` (`walk: [$43D] > 0 => follow`) presses what the player pressed at the current place \
+right of a sprite), `[addr]@n` = that byte n frames ago (1-50; address from numbers and loop variables – \
+`[$34] - [$34]@4` is how far it moved in 4 frames), numbers, == != < > <= >= && || ! + - * / >> << & |, \
+abs(x) min(a, b) max(a, b), and loops over object tables: any(i, 0, 11, cond) / all(…) / count(…), \
+best(i, 0, 11, cond, key) = the i with the smallest key where cond holds (-1 if none), let(t, value, expr) \
+names a value – also for `@`: `let(t, best(…), [$34+t] - [$34+t]@4)`). Write ONE rule over a \
+table with a loop instead of one rule per slot – e.g. dodge: `any(i, 12, 17, [$48+i] > $A8 && abs([$34+i] - \
+[$46]) < 10)`. Earlier rules win an axis; hold/rest in frames. The action `follow` (`walk: [$43D] > 0 => follow`) presses what the player pressed at the current place \
 of the path – by place, not by time; rules above it override it (dodges). At a place the player never was it \
 plays on in time to the end of that stretch of the path, then leaves the joystick to the rules below it – put \
 simple fallback rules there (run right, hop every second); its condition should keep it off title and menu screens.
@@ -132,8 +136,11 @@ enemy's X or Y when no danger is close, fire when one is in line), collect what 
 quickly. Shots take time to arrive: measure your shot's speed (`motion`/`timeline` of its Y), then aim where the \
 target will be – its X plus its movement per frame (from `@n`) times the frames your shot needs to reach its Y \
 (aim X = `[EX] + ([EX] - [EX]@4) * ([SY] - [EY]) / (4 * S)` with EX/EY the target's X/Y bytes, SY your \
-shot's start Y, S its pixels per frame); slow targets (a formation) are the \
-easy points. Find where the enemies are (`motion` with agent_too, `watch` on the sprite registers to reach the game's \
+shot's start Y, S its pixels per frame); slow targets (a formation) are the easy points. A template for slots \
+0-11 with X at $34+i, Y at $48+i, your X at $46, shots 8 px/frame from Y $F0 (put in your own addresses and \
+measured numbers): `aimR: let(t, best(i, 0, 11, [$48+i] > $20 && [$48+i] < $A0, abs([$34+i] - [$46])), t >= 0 && \
+[$34+t] + ([$34+t] - [$34+t]@4) * ($F0 - [$48+t]) / 32 > [$46] + 2) => joy2 right` and its mirror aimL (`< [$46] \
+- 2 => joy2 left`); keep the dodge rules above them. Find where the enemies are (`motion` with agent_too, `watch` on the sprite registers to reach the game's \
 object tables) and use them in conditions. Compare variants with `practice` scored by the game's score plus lives \
 × a large number, and keep the one that scores more.
 
@@ -155,7 +162,9 @@ values tell you exact danger distances or which enemy table to read – sharper 
 and score set). Each candidate is checked the way the follow rule will really play it and only then appended to \
 the path; if none holds, try a start further back. Repeat for the next place that kills. Don't guess hold lengths yourself and never test untried rules live: `practice` variants (or \
 `search`) on copies first, from several starts.
-4. Later turns: badline tells you what happened since your last turn. Fix the place where the rules died last; \
+4. Later turns: badline tells you what happened since your last turn (also when the score stood still while \
+your rules played – then the game may refuse shots or wait for something: find out with `watch` before \
+changing rules). Fix the place where the rules died last; \
 keep notes current (the path and rules are saved by themselves). If you learned nothing new, say so in one line \
 and end the turn.
 
@@ -994,6 +1003,22 @@ fn print_event(e: &Event) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rule_examples_in_the_prompt_parse() {
+        let p = system_prompt();
+        for start in ["`aimR: ", "`any(i, 12, 17"] {
+            let i = p.find(start).expect(start) + 1;
+            let end = i + p[i..].find('`').unwrap();
+            let text = &p[i..end];
+            if text.starts_with("aimR") {
+                let set = badline_core::c64::agent::RuleSet::parse(text).unwrap();
+                assert_eq!(set.rules[0].when.past_reads().len(), 12, "{text}");
+            } else {
+                badline_core::c64::debug::Cond::parse(text).unwrap();
+            }
+        }
+    }
 
     #[test]
     fn parses_claude_stream() {

@@ -605,9 +605,15 @@ fn above(s: u8, base: u8) -> i8 {
 /// (byte through the CPU view, side-effect free), numbers (`$hex`, `%bin`, decimal),
 /// flags `N V B D I Z C` (0/1). Operators: `== != < > <= >=`, `&` (bit and), `| + - *`,
 /// `/` (integer division, by 0 gives 0), `>> <<` (shifts), `&& ||`, `!`, parentheses. Example: `A == $20 && [$D012] > 100`.
-/// `[addr]@n` = the byte n frames ago (fixed address, n = 1..=[`MAX_PAST`]): only
-/// agent rules keep that history ([`value_past`](Cond::value_past)); everywhere else
-/// it reads the byte as it is now.
+/// `[addr]@n` = the byte n frames ago (n = 1..=[`MAX_PAST`]; the address from
+/// numbers and loop variables only): only agent rules keep that history
+/// ([`value_past`](Cond::value_past)); everywhere else it reads the byte as it is now.
+/// Functions: `abs(x)`, `min(a, b)`, `max(a, b)`; loops over a variable with constant
+/// bounds (at most 256 values): `any(i, 0, 11, cond)`, `all(…)`, `count(…)` (how many),
+/// `best(i, 0, 11, cond, key)` = the `i` with the smallest `key` among those where
+/// `cond` holds (-1 if none) – e.g. the nearest enemy slot, read with `[$34 + best(…)]`;
+/// `let(t, value, body)` names a value for `body`
+/// (`let(t, best(…), t >= 0 && [$34 + t] > [$46])`).
 #[derive(Clone, Debug)]
 pub struct Cond {
     pub text: String,
@@ -624,8 +630,50 @@ enum Expr {
     Mem(Box<Expr>),
     /// `[addr]@n`: the byte `n` frames ago.
     Past(u16, u8),
+    /// `[addr]@n` with an address from loop variables.
+    PastAt(Box<Expr>, u8),
+    /// Loop variable (index into the variables in scope).
+    Var(u8),
+    Call(Func, Vec<Expr>),
+    /// `let(t, value, body)`: `body` with variable `var` = `value`; the values it can
+    /// take when `value` is a `best(…)` (for `@` addresses).
+    Let(u8, Box<Expr>, Box<Expr>, Option<(i64, i64)>),
+    Loop {
+        kind: LoopKind,
+        var: u8,
+        from: i64,
+        to: i64,
+        cond: Box<Expr>,
+        key: Option<Box<Expr>>,
+    },
     Not(Box<Expr>),
     Bin(Box<Expr>, BinOp, Box<Expr>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Func {
+    Abs,
+    Min,
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LoopKind {
+    Any,
+    All,
+    Count,
+    Best,
+}
+
+/// Nested loops at most.
+const MAX_VARS: usize = 4;
+type Vars = [i64; MAX_VARS];
+
+/// What an evaluation reads.
+struct Ctx<'a> {
+    mem: &'a dyn Fn(u16) -> u8,
+    reg: &'a dyn Fn(Reg) -> i64,
+    past: &'a dyn Fn(u16, u8) -> u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -674,7 +722,13 @@ impl Cond {
 
     fn parse_radix(text: &str, hex: bool) -> Result<Cond, String> {
         let toks = tokenize(text)?;
-        let mut p = Parser { toks, at: 0, hex };
+        let mut p = Parser {
+            toks,
+            at: 0,
+            vars: Vec::new(),
+            lets: Vec::new(),
+            hex,
+        };
         let expr = p.or()?;
         if p.at != p.toks.len() {
             return Err(format!("unexpected '{}' in condition", p.toks[p.at]));
@@ -692,43 +746,89 @@ impl Cond {
     /// The expression's value (conditions are 0/1; `[$FB] + [$FC] * 256` is a number).
     pub fn value(&self, c64: &C64) -> i64 {
         let mem = |a| c64.bus.peek(a);
-        eval(&self.expr, &mem, &|r| reg_value(r, c64), &|a, _| mem(a))
+        let ctx = Ctx {
+            mem: &mem,
+            reg: &|r| reg_value(r, c64),
+            past: &|a, _| mem(a),
+        };
+        eval(&self.expr, &ctx, [0; MAX_VARS])
     }
 
     /// Value with `[addr]@n` read through `past(addr, n)` (the caller keeps the
     /// history, see [`past_reads`](Self::past_reads)).
     pub fn value_past(&self, c64: &C64, past: &dyn Fn(u16, u8) -> u8) -> i64 {
-        eval(
-            &self.expr,
-            &|a| c64.bus.peek(a),
-            &|r| reg_value(r, c64),
+        let ctx = Ctx {
+            mem: &|a| c64.bus.peek(a),
+            reg: &|r| reg_value(r, c64),
             past,
-        )
+        };
+        eval(&self.expr, &ctx, [0; MAX_VARS])
     }
 
     /// Value over a plain 64 KiB RAM image (`[addr]` = RAM byte; registers, raster
     /// position and flags read 0) – for recorded sessions that keep RAM only.
     pub fn value_ram(&self, ram: &[u8]) -> i64 {
-        eval(&self.expr, &|a| ram[a as usize], &|_| 0, &|a, _| {
-            ram[a as usize]
-        })
+        let ctx = Ctx {
+            mem: &|a| ram[a as usize],
+            reg: &|_| 0,
+            past: &|a, _| ram[a as usize],
+        };
+        eval(&self.expr, &ctx, [0; MAX_VARS])
     }
 
-    /// Every `[addr]@n` in the expression: `(addr, n)`.
+    /// Every `[addr]@n` in the expression: `(addr, n)` (loops expanded).
     pub fn past_reads(&self) -> Vec<(u16, u8)> {
-        fn walk(e: &Expr, out: &mut Vec<(u16, u8)>) {
+        fn walk(e: &Expr, vars: Vars, out: &mut Vec<(u16, u8)>) {
             match e {
                 Expr::Past(a, n) => out.push((*a, *n)),
-                Expr::Mem(a) | Expr::Not(a) => walk(a, out),
-                Expr::Bin(a, _, b) => {
-                    walk(a, out);
-                    walk(b, out);
+                Expr::PastAt(a, n) => {
+                    if let Some(a) = pure_value(a, vars) {
+                        out.push((a as u16, *n));
+                    }
                 }
-                Expr::Num(_) | Expr::Reg(_) => {}
+                Expr::Mem(a) | Expr::Not(a) => walk(a, vars, out),
+                Expr::Bin(a, _, b) => {
+                    walk(a, vars, out);
+                    walk(b, vars, out);
+                }
+                Expr::Call(_, args) => args.iter().for_each(|a| walk(a, vars, out)),
+                Expr::Let(var, v, b, range) => {
+                    walk(v, vars, out);
+                    match range {
+                        Some((from, to)) => {
+                            for x in *from..=*to {
+                                let mut vs = vars;
+                                vs[*var as usize] = x;
+                                walk(b, vs, out);
+                            }
+                        }
+                        None => walk(b, vars, out),
+                    }
+                }
+                Expr::Loop {
+                    var,
+                    from,
+                    to,
+                    cond,
+                    key,
+                    ..
+                } => {
+                    for v in *from..=*to {
+                        let mut vs = vars;
+                        vs[*var as usize] = v;
+                        walk(cond, vs, out);
+                        if let Some(k) = key {
+                            walk(k, vs, out);
+                        }
+                    }
+                }
+                Expr::Num(_) | Expr::Reg(_) | Expr::Var(_) => {}
             }
         }
         let mut out = Vec::new();
-        walk(&self.expr, &mut out);
+        walk(&self.expr, [0; MAX_VARS], &mut out);
+        out.sort_unstable();
+        out.dedup();
         out
     }
 
@@ -736,10 +836,13 @@ impl Cond {
     pub fn memory_only(&self) -> bool {
         fn walk(e: &Expr) -> bool {
             match e {
-                Expr::Num(_) | Expr::Past(..) => true,
+                Expr::Num(_) | Expr::Past(..) | Expr::Var(_) => true,
                 Expr::Reg(_) => false,
-                Expr::Mem(a) | Expr::Not(a) => walk(a),
+                Expr::Mem(a) | Expr::Not(a) | Expr::PastAt(a, _) => walk(a),
                 Expr::Bin(a, _, b) => walk(a) && walk(b),
+                Expr::Call(_, args) => args.iter().all(walk),
+                Expr::Let(_, v, b, _) => walk(v) && walk(b),
+                Expr::Loop { cond, key, .. } => walk(cond) && key.as_deref().is_none_or(walk),
             }
         }
         walk(&self.expr)
@@ -761,20 +864,64 @@ fn reg_value(r: Reg, c64: &C64) -> i64 {
     }
 }
 
-fn eval(
-    e: &Expr,
-    mem: &dyn Fn(u16) -> u8,
-    reg: &dyn Fn(Reg) -> i64,
-    past: &dyn Fn(u16, u8) -> u8,
-) -> i64 {
+fn eval(e: &Expr, ctx: &Ctx, vars: Vars) -> i64 {
     match e {
         Expr::Num(n) => *n,
-        Expr::Reg(r) => reg(*r),
-        Expr::Mem(a) => mem(eval(a, mem, reg, past) as u16) as i64,
-        Expr::Past(a, n) => past(*a, *n) as i64,
-        Expr::Not(a) => (eval(a, mem, reg, past) == 0) as i64,
+        Expr::Reg(r) => (ctx.reg)(*r),
+        Expr::Var(v) => vars[*v as usize],
+        Expr::Let(v, val, body, _) => {
+            let mut vs = vars;
+            vs[*v as usize] = eval(val, ctx, vars);
+            eval(body, ctx, vs)
+        }
+        Expr::Mem(a) => (ctx.mem)(eval(a, ctx, vars) as u16) as i64,
+        Expr::Past(a, n) => (ctx.past)(*a, *n) as i64,
+        Expr::PastAt(a, n) => (ctx.past)(eval(a, ctx, vars) as u16, *n) as i64,
+        Expr::Not(a) => (eval(a, ctx, vars) == 0) as i64,
+        Expr::Call(f, args) => {
+            let x = eval(&args[0], ctx, vars);
+            match f {
+                Func::Abs => x.wrapping_abs(),
+                Func::Min => x.min(eval(&args[1], ctx, vars)),
+                Func::Max => x.max(eval(&args[1], ctx, vars)),
+            }
+        }
+        Expr::Loop {
+            kind,
+            var,
+            from,
+            to,
+            cond,
+            key,
+        } => {
+            let mut count = 0;
+            let mut best: Option<(i64, i64)> = None;
+            for v in *from..=*to {
+                let mut vs = vars;
+                vs[*var as usize] = v;
+                let hit = eval(cond, ctx, vs) != 0;
+                match kind {
+                    LoopKind::Any if hit => return 1,
+                    LoopKind::All if !hit => return 0,
+                    LoopKind::Count if hit => count += 1,
+                    LoopKind::Best if hit => {
+                        let k = key.as_ref().map_or(0, |k| eval(k, ctx, vs));
+                        if best.is_none_or(|(_, bk)| k < bk) {
+                            best = Some((v, k));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match kind {
+                LoopKind::Any => 0,
+                LoopKind::All => 1,
+                LoopKind::Count => count,
+                LoopKind::Best => best.map_or(-1, |b| b.0),
+            }
+        }
         Expr::Bin(a, op, b) => {
-            let (x, y) = (eval(a, mem, reg, past), eval(b, mem, reg, past));
+            let (x, y) = (eval(a, ctx, vars), eval(b, ctx, vars));
             match op {
                 BinOp::Or => (x != 0 || y != 0) as i64,
                 BinOp::And => (x != 0 && y != 0) as i64,
@@ -797,6 +944,26 @@ fn eval(
     }
 }
 
+/// The value of an expression of numbers, loop variables and functions only
+/// (`None` when it reads memory, registers or loops).
+fn pure_value(e: &Expr, vars: Vars) -> Option<i64> {
+    fn pure(e: &Expr) -> bool {
+        match e {
+            Expr::Num(_) | Expr::Var(_) => true,
+            Expr::Not(a) => pure(a),
+            Expr::Bin(a, _, b) => pure(a) && pure(b),
+            Expr::Call(_, args) => args.iter().all(pure),
+            _ => false,
+        }
+    }
+    let ctx = Ctx {
+        mem: &|_| 0,
+        reg: &|_| 0,
+        past: &|_, _| 0,
+    };
+    pure(e).then(|| eval(e, &ctx, vars))
+}
+
 fn tokenize(s: &str) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     let c: Vec<char> = s.chars().collect();
@@ -811,7 +978,7 @@ fn tokenize(s: &str) -> Result<Vec<String>, String> {
         if ["==", "!=", "<=", ">=", "&&", "||", ">>", "<<"].contains(&two.as_str()) {
             out.push(two);
             i += 2;
-        } else if "<>()[]!&|+-*/=@".contains(ch) {
+        } else if "<>()[]!&|+-*/=@,".contains(ch) {
             out.push(if ch == '=' {
                 "==".into()
             } else {
@@ -835,6 +1002,10 @@ fn tokenize(s: &str) -> Result<Vec<String>, String> {
 struct Parser {
     toks: Vec<String>,
     at: usize,
+    /// Variables in scope (innermost last); `lets[i]` = bound by `let` (its value is
+    /// not known before the run, so `@` addresses may not use it).
+    vars: Vec<String>,
+    lets: Vec<bool>,
     /// Plain numbers are hex.
     hex: bool,
 }
@@ -932,8 +1103,17 @@ impl Parser {
                     .filter(|n| (1..=MAX_PAST).contains(n))
                     .ok_or(format!("'@' needs a frame count 1-{MAX_PAST}"))?;
                 self.at += 1;
-                let addr = constant(&e).ok_or("[addr]@n needs a fixed address")?;
-                return Ok(Expr::Past(addr as u16, n));
+                if let Some(a) = pure_value(&e, [0; MAX_VARS])
+                    && !uses_vars(&e)
+                {
+                    return Ok(Expr::Past(a as u16, n));
+                }
+                if pure_value(&e, [0; MAX_VARS]).is_none() || self.uses_lets(&e) {
+                    return Err(
+                        "[addr]@n: the address may use numbers and loop variables only".into(),
+                    );
+                }
+                return Ok(Expr::PastAt(Box::new(e), n));
             }
             return Ok(Expr::Mem(Box::new(e)));
         }
@@ -941,6 +1121,15 @@ impl Parser {
             return Err("condition ends too early".into());
         };
         self.at += 1;
+        if let Some(v) = self.vars.iter().rposition(|n| n.eq_ignore_ascii_case(&t)) {
+            return Ok(Expr::Var(v as u8));
+        }
+        if self.peek() == Some("(") {
+            let name = t.to_ascii_lowercase();
+            if let Some(e) = self.call(&name)? {
+                return Ok(e);
+            }
+        }
         let reg = match t.to_ascii_uppercase().as_str() {
             "A" => Some(Reg::A),
             "X" => Some(Reg::X),
@@ -976,23 +1165,171 @@ impl Parser {
     }
 }
 
-/// The value of an expression without memory or registers.
-fn constant(e: &Expr) -> Option<i64> {
-    match e {
-        Expr::Num(n) => Some(*n),
-        Expr::Bin(..) | Expr::Not(_) => {
-            let none = |_| 0;
-            fn pure(e: &Expr) -> bool {
-                match e {
-                    Expr::Num(_) => true,
-                    Expr::Not(a) => pure(a),
-                    Expr::Bin(a, _, b) => pure(a) && pure(b),
-                    _ => false,
-                }
+impl Parser {
+    /// `name(` … `)`: a function or a loop; `None` if `name` is neither.
+    fn call(&mut self, name: &str) -> Result<Option<Expr>, String> {
+        let func = match name {
+            "abs" => Some((Func::Abs, 1)),
+            "min" => Some((Func::Min, 2)),
+            "max" => Some((Func::Max, 2)),
+            _ => None,
+        };
+        if name == "let" {
+            self.at += 1; // (
+            let var = self
+                .toks
+                .get(self.at)
+                .filter(|t| t.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
+                .cloned()
+                .ok_or("let(name, value, expression): a name first")?;
+            self.at += 1;
+            if !self.eat(",") {
+                return Err("let(name, value, expression)".into());
             }
-            pure(e).then(|| eval(e, &none, &|_| 0, &|_, _| 0))
+            let val = self.or()?;
+            if !self.eat(",") {
+                return Err("let(name, value, expression)".into());
+            }
+            if self.vars.len() >= MAX_VARS {
+                return Err(format!("variables nest {MAX_VARS} deep at most"));
+            }
+            // A best(…) can only give its loop's values (or -1): @ may use it.
+            let range = match &val {
+                Expr::Loop {
+                    kind: LoopKind::Best,
+                    from,
+                    to,
+                    ..
+                } => Some((*from, *to)),
+                _ => None,
+            };
+            self.vars.push(var);
+            self.lets.push(range.is_none());
+            let body = self.or();
+            let v = (self.vars.len() - 1) as u8;
+            self.vars.pop();
+            self.lets.pop();
+            let body = body?;
+            if !self.eat(")") {
+                return Err("missing ')' after let(".into());
+            }
+            return Ok(Some(Expr::Let(v, Box::new(val), Box::new(body), range)));
         }
-        _ => None,
+        let kind = match name {
+            "any" => Some(LoopKind::Any),
+            "all" => Some(LoopKind::All),
+            "count" => Some(LoopKind::Count),
+            "best" => Some(LoopKind::Best),
+            _ => None,
+        };
+        if func.is_none() && kind.is_none() {
+            return Ok(None);
+        }
+        self.at += 1; // (
+        if let Some((f, n)) = func {
+            let mut args = vec![self.or()?];
+            while args.len() < n {
+                if !self.eat(",") {
+                    return Err(format!("{name}() takes {n} values"));
+                }
+                args.push(self.or()?);
+            }
+            if !self.eat(")") {
+                return Err(format!("missing ')' after {name}("));
+            }
+            return Ok(Some(Expr::Call(f, args)));
+        }
+        let kind = kind.expect("checked");
+        let usage = if kind == LoopKind::Best {
+            "best(var, from, to, cond, key)"
+        } else {
+            "any|all|count(var, from, to, cond)"
+        };
+        let var = self
+            .toks
+            .get(self.at)
+            .filter(|t| t.chars().next().is_some_and(|c| c.is_ascii_alphabetic()))
+            .cloned()
+            .ok_or(format!("{usage}: a variable name first"))?;
+        self.at += 1;
+        let bound = |p: &mut Parser| -> Result<i64, String> {
+            if !p.eat(",") {
+                return Err(usage.to_string());
+            }
+            let e = p.sum()?;
+            pure_value(&e, [0; MAX_VARS])
+                .filter(|_| !uses_vars(&e))
+                .ok_or(format!("{usage}: from and to must be numbers"))
+        };
+        let from = bound(self)?;
+        let to = bound(self)?;
+        if to < from || to - from > 255 {
+            return Err(format!("{usage}: at most 256 values, from <= to"));
+        }
+        if self.vars.len() >= MAX_VARS {
+            return Err(format!("loops nest {MAX_VARS} deep at most"));
+        }
+        if !self.eat(",") {
+            return Err(usage.to_string());
+        }
+        self.vars.push(var);
+        self.lets.push(false);
+        let cond = self.or();
+        let key = if kind == LoopKind::Best {
+            if cond.is_ok() && !self.eat(",") {
+                self.vars.pop();
+                self.lets.pop();
+                return Err(usage.to_string());
+            }
+            Some(self.or())
+        } else {
+            None
+        };
+        let v = (self.vars.len() - 1) as u8;
+        self.vars.pop();
+        self.lets.pop();
+        let cond = cond?;
+        let key = key.transpose()?;
+        if !self.eat(")") {
+            return Err(format!("missing ')' after {name}("));
+        }
+        Ok(Some(Expr::Loop {
+            kind,
+            var: v,
+            from,
+            to,
+            cond: Box::new(cond),
+            key: key.map(Box::new),
+        }))
+    }
+}
+
+impl Parser {
+    /// Whether `e` reads a `let` variable.
+    fn uses_lets(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Var(v) => self.lets.get(*v as usize).copied().unwrap_or(false),
+            Expr::Num(_) | Expr::Reg(_) | Expr::Past(..) => false,
+            Expr::Mem(a) | Expr::Not(a) | Expr::PastAt(a, _) => self.uses_lets(a),
+            Expr::Bin(a, _, b) | Expr::Let(_, a, b, _) => self.uses_lets(a) || self.uses_lets(b),
+            Expr::Call(_, args) => args.iter().any(|a| self.uses_lets(a)),
+            Expr::Loop { cond, key, .. } => {
+                self.uses_lets(cond) || key.as_deref().is_some_and(|k| self.uses_lets(k))
+            }
+        }
+    }
+}
+
+/// Whether an expression reads a loop variable.
+fn uses_vars(e: &Expr) -> bool {
+    match e {
+        Expr::Var(_) => true,
+        Expr::Num(_) | Expr::Reg(_) | Expr::Past(..) => false,
+        Expr::Mem(a) | Expr::Not(a) | Expr::PastAt(a, _) => uses_vars(a),
+        Expr::Bin(a, _, b) => uses_vars(a) || uses_vars(b),
+        Expr::Call(_, args) => args.iter().any(uses_vars),
+        Expr::Let(_, v, b, _) => uses_vars(v) || uses_vars(b),
+        Expr::Loop { cond, key, .. } => uses_vars(cond) || key.as_deref().is_some_and(uses_vars),
     }
 }
 
@@ -1177,6 +1514,47 @@ mod tests {
         assert!(Cond::parse("A ==").is_err());
         assert!(Cond::parse("Q == 1").is_err());
         assert!(Cond::parse("([1)").is_err());
+        // Functions and loops; bytes at $1000..: A2 00 8E 20 D0 20 10 10 E8 4C 02 10.
+        assert_eq!(n("abs(3 - 10) + min(4, 9) + max(4, 9)"), 7 + 4 + 9);
+        assert_eq!(n("count(i, 0, 11, [$1000 + i] == $10)"), 3);
+        assert_eq!(n("any(i, 0, 11, [$1000 + i] == $E8)"), 1);
+        assert_eq!(n("all(i, 0, 1, [$1000 + i] > 0)"), 0);
+        // Nearest byte to $30 among the non-zero ones: $20 at index 3.
+        assert_eq!(
+            n("best(i, 0, 11, [$1000 + i] != 0, abs([$1000 + i] - $30))"),
+            3
+        );
+        assert_eq!(n("best(i, 0, 11, 0, i)"), -1);
+        assert_eq!(n("[$1000 + best(i, 0, 11, [$1000 + i] == $4C, 0)]"), 0x4C);
+        // Nested loops see both variables; I is the variable here, not the flag.
+        assert_eq!(n("count(i, 0, 3, count(j, 0, 3, i + j == 3))"), 4);
+        assert_eq!(n("count(I, 0, 2, I == 2)"), 1);
+        assert_eq!(
+            Cond::parse("any(i, 0, 2, [$34 + i]@4 > [$34 + i])")
+                .unwrap()
+                .past_reads(),
+            [(0x34, 4), (0x35, 4), (0x36, 4)]
+        );
+        assert!(Cond::parse("any(i, 0, 300, 1)").is_err());
+        assert!(Cond::parse("any(i, 0, [$10], 1)").is_err());
+        assert!(Cond::parse("[[$10]]@2").is_err());
+        assert!(Cond::parse("best(i, 0, 3, 1)").is_err());
+        assert!(Cond::parse("min(1)").is_err());
+        assert_eq!(n("let(t, 3, t * t + 1)"), 10);
+        assert_eq!(
+            n("let(t, best(i, 0, 11, [$1000 + i] == $4C, 0), t * 100 + [$1000 + t])"),
+            9 * 100 + 0x4C
+        );
+        assert!(
+            Cond::parse("let(t, [$10], [$34 + t]@2)").is_err(),
+            "@ needs an address known before the run"
+        );
+        assert_eq!(
+            Cond::parse("let(t, best(i, 0, 2, 1, i), [$34 + t]@2)")
+                .unwrap()
+                .past_reads(),
+            [(0x34, 2), (0x35, 2), (0x36, 2)]
+        );
         let v = |s: &str| Cond::parse_vice(s).unwrap().eval(&m);
         assert!(v("pc == 1000 && .A < 100 && ff == #255"));
         assert!(v("[1000] == a2 && #16 == 10"));

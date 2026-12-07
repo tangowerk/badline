@@ -55,12 +55,13 @@ struct GuiArgs {
     #[arg(long)]
     integer_scale: bool,
     /// Serve MCP on the running machine (all machine tools plus `display`
-    /// telemetry); default address 127.0.0.1:6464.
-    #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = "127.0.0.1:6464")]
+    /// telemetry); default address 127.0.0.1:6464, another one as --mcp=ADDR (a
+    /// separate word after --mcp is the file to start).
+    #[arg(long, value_name = "ADDR", num_args = 0..=1, require_equals = true, default_missing_value = "127.0.0.1:6464")]
     mcp: Option<String>,
     /// Remote monitor for IDEs (VICE binary monitor protocol) on the running
-    /// machine; default address 127.0.0.1:6502.
-    #[arg(long, value_name = "ADDR", num_args = 0..=1, default_missing_value = badline_cli::binmon::DEFAULT_LISTEN)]
+    /// machine; default address 127.0.0.1:6502, another one as --binmon=ADDR.
+    #[arg(long, value_name = "ADDR", num_args = 0..=1, require_equals = true, default_missing_value = badline_cli::binmon::DEFAULT_LISTEN)]
     binmon: Option<String>,
     /// Start the AI agent at once (panel open, coach started) and give it control:
     /// it plays from the start without a recording of your play.
@@ -2200,4 +2201,19 @@ fn run_update(check: bool, dry_run: bool, pretend: Option<&str>) -> Result<(), S
         None => println!("dry run: nothing replaced"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_without_value_leaves_the_file_alone() {
+        let c = Cli::try_parse_from(["badline", "--agent", "--mcp", "game.crt"]).unwrap();
+        assert_eq!(c.file.as_deref(), Some(std::path::Path::new("game.crt")));
+        assert_eq!(c.gui.mcp.as_deref(), Some("127.0.0.1:6464"));
+        let c = Cli::try_parse_from(["badline", "--mcp=127.0.0.1:7000", "game.crt"]).unwrap();
+        assert_eq!(c.gui.mcp.as_deref(), Some("127.0.0.1:7000"));
+        assert_eq!(c.file.as_deref(), Some(std::path::Path::new("game.crt")));
+    }
 }

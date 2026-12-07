@@ -11,6 +11,7 @@ use crate::agent::Session;
 use crate::coach::{Backend, Coach, Endpoint, Event, Planner};
 use crate::gui::theme as th;
 use badline_core::c64::C64;
+use badline_core::c64::debug::Cond;
 use serde::{Deserialize, Serialize};
 
 /// Panel width in points.
@@ -102,7 +103,8 @@ pub struct AgentStatus {
     /// Game name and whether the agent remembers it.
     pub game: Option<(String, bool)>,
     /// Rules with fire counts.
-    pub rules: Vec<(String, u64)>,
+    /// Rule text, times fired, holding output this frame.
+    pub rules: Vec<(String, u64, bool)>,
     /// The player's way for `follow` rules: steps, where the follower is.
     pub path: Option<(usize, usize)>,
     pub recorded: f64,
@@ -147,7 +149,14 @@ pub struct Host {
     t0: Instant,
     last_input: Instant,
     error: Option<String>,
+    /// Score watch while the rules play: (expression text, parsed, value, cycle it
+    /// last changed, reported).
+    stall: Option<(String, Cond, i64, u64, bool)>,
 }
+
+/// Emulated seconds without a score change (rules playing) before the panel and the
+/// coach hear about it.
+const STALL_SECS: u64 = 20;
 
 impl Default for Host {
     fn default() -> Self {
@@ -167,6 +176,7 @@ impl Default for Host {
             t0: Instant::now(),
             last_input: Instant::now(),
             error: None,
+            stall: None,
         }
     }
 }
@@ -351,6 +361,7 @@ impl Host {
             self.planner
                 .note("handed back after the player stopped playing");
         }
+        self.watch_score(s, m);
         if let Some(c) = &mut self.coach
             && !c.busy()
             && s.rec.is_some()
@@ -363,6 +374,45 @@ impl Host {
                     Err(e) => self.line(Kind::Error, e),
                 }
             }
+        }
+    }
+
+    /// While the rules play: a score that stands still for [`STALL_SECS`] (the game
+    /// may refuse to shoot, wait for something, or hang) goes to the panel and the
+    /// coach once.
+    fn watch_score(&mut self, s: &Session, m: &C64) {
+        let expr = s.game.as_ref().map(|g| g.memory.score.trim()).unwrap_or("");
+        if !self.control || expr.is_empty() {
+            self.stall = None;
+            return;
+        }
+        let now = m.cpu.cycles;
+        if self.stall.as_ref().is_none_or(|st| st.0 != expr) {
+            self.stall = Cond::parse(expr)
+                .ok()
+                .map(|c| (expr.to_string(), c.clone(), c.value(m), now, false));
+            return;
+        }
+        let st = self.stall.as_mut().expect("set");
+        let v = st.1.value(m);
+        if v != st.2 {
+            (st.2, st.3, st.4) = (v, now, false);
+            return;
+        }
+        if !st.4 && now - st.3 >= STALL_SECS * m.clock_hz() as u64 {
+            st.4 = true;
+            let fire = s.reflexes.rules().rules.iter().any(|r| {
+                r.joy
+                    .is_some_and(|(_, b)| b & badline_core::c64::input::JOY_FIRE != 0)
+            });
+            let text = format!(
+                "the score has not changed for {STALL_SECS} s while the rules play{} – the game may refuse input here, wait for something or hang",
+                if fire { " and fire" } else { "" }
+            );
+            self.line(Kind::Info, text.clone());
+            self.planner.note(&format!(
+                "{text}; find out with `watch` (read of the joystick port $DC00 or $DC01, then the code that uses it, write of the score)"
+            ));
         }
     }
 
@@ -382,13 +432,15 @@ impl Host {
             (None, Some(_)) => "not running (see the log)".into(),
             (None, None) => "not running".into(),
         };
+        let active = s.reflexes.active();
         let rules = s
             .reflexes
             .rules()
             .rules
             .iter()
             .zip(s.reflexes.state())
-            .map(|(r, st)| (r.to_string(), st.fired))
+            .enumerate()
+            .map(|(i, (r, st))| (r.to_string(), st.fired, self.control && active.contains(&i)))
             .collect();
         let recorded = s.rec.as_ref().map_or(0.0, |r| {
             m.cpu.cycles.saturating_sub(r.start_cycle()) as f64 / m.clock_hz() as f64
@@ -577,18 +629,25 @@ impl Panel {
                     ui.label(mono("none yet"));
                 }
                 match self.rules_view {
+                    // Rules holding the output right now are bright, the rest dim.
                     RulesView::Full => {
-                        for (r, fired) in &s.rules {
-                            ui.label(mono(&format!("{r}  ·{fired}")).small());
+                        for (r, fired, on) in &s.rules {
+                            let t = mono(&format!("{r}  ·{fired}")).small();
+                            ui.label(if *on { t.color(th::section()) } else { t });
                         }
                     }
                     RulesView::Names if !s.rules.is_empty() => {
-                        let line: Vec<String> = s
-                            .rules
-                            .iter()
-                            .map(|(r, fired)| format!("{} ·{fired}", rule_name(r)))
-                            .collect();
-                        ui.label(mono(&line.join("  ")).small());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            for (r, fired, on) in &s.rules {
+                                let t = mono(&format!("{} ·{fired}", rule_name(r))).small();
+                                ui.label(if *on {
+                                    t.color(th::section()).strong()
+                                } else {
+                                    t.color(th::label())
+                                });
+                            }
+                        });
                     }
                     _ => {}
                 }
@@ -682,6 +741,49 @@ mod tests {
         h.stop(&mut s, &m);
         assert!(s.rec.is_none() && !s.host_records);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_standing_score_is_reported_once() {
+        use badline_core::machine::Machine;
+        let mut m = C64::new(Roms::blank());
+        let mut s = Session::default();
+        s.game = Some(crate::agent::Game {
+            fingerprint: "x".into(),
+            name: "x".into(),
+            path: std::env::temp_dir().join("badline-stall-test.json"),
+            memory: crate::agent::Memory {
+                score: "[$02]".into(),
+                ..Default::default()
+            },
+        });
+        let mut h = Host {
+            on: true,
+            control: true,
+            ..Host::default()
+        };
+        let sec = m.clock_hz() as u64;
+        let infos = |h: &Host| {
+            h.log
+                .iter()
+                .filter(|l| l.text.contains("score has not changed"))
+                .count()
+        };
+        h.watch_score(&s, &m);
+        m.run_cycles(15 * sec);
+        m.poke(0x02, 1); // progress: the clock starts again
+        h.watch_score(&s, &m);
+        m.run_cycles(15 * sec);
+        h.watch_score(&s, &m);
+        assert_eq!(infos(&h), 0);
+        m.run_cycles(6 * sec);
+        h.watch_score(&s, &m);
+        h.watch_score(&s, &m);
+        assert_eq!(infos(&h), 1);
+        // The player has control: no watch.
+        h.control = false;
+        h.watch_score(&s, &m);
+        assert!(h.stall.is_none());
     }
 
     #[test]
