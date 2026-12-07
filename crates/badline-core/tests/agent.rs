@@ -310,3 +310,106 @@ fn agent_time_is_counted() {
     assert_eq!(rec.agent_cycles(m.cpu.cycles), 800);
     assert!(rec.agent_at(m.cpu.cycles));
 }
+
+/// Walk right with joystick 2 ($FB = place, one step per frame); the pits at $40 and
+/// $80 cost a life ($FE) and send the player back to $10 unless up is held there.
+fn pit_game() -> C64 {
+    let mut m = game();
+    let code = [
+        0x78, // SEI
+        0xAD, 0x12, 0xD0, 0xC9, 0xFA, 0xD0, 0xF9, // wait line $FA
+        0xAD, 0x00, 0xDC, 0x85, 0xFD, // LDA $DC00, STA $FD
+        0x29, 0x08, 0xD0, 0x02, 0xE6, 0xFB, // right: INC $FB
+        0xA5, 0xFB, 0xC9, 0x40, 0xF0, 0x06, 0xC9, 0x80, 0xF0, 0x02, 0xD0, 0x0C, // pit?
+        0xA5, 0xFD, 0x29, 0x01, 0xF0, 0x06, // up held: safe
+        0xC6, 0xFE, 0xA9, 0x10, 0x85, 0xFB, // lose a life, back to $10
+        0xAD, 0x12, 0xD0, 0xC9, 0xFA, 0xF0, 0xF9, // leave line $FA
+        0x4C, 0x01, 0xC0,
+    ];
+    m.load(0xC000, &code);
+    m.poke(0xFB, 0x10);
+    m.poke(0xFE, 3);
+    m
+}
+
+/// The player walks right, forgets to jump at the first pit once, then holds up
+/// around each pit.
+fn pit_played(frames: u64) -> (C64, Recording) {
+    use badline_core::c64::input::JOY_UP;
+    let mut m = pit_game();
+    let start = m.clone();
+    let mut rec = Recording::start(&m);
+    let mut died = false;
+    for _ in 0..frames {
+        let x = m.peek(0xFB);
+        died |= m.peek(0xFE) < 3;
+        let near_pit = (0x3D..=0x40).contains(&x) || (0x7D..=0x80).contains(&x);
+        m.bus.input.joy2 = JOY_RIGHT | if near_pit && died { JOY_UP } else { 0 };
+        rec.observe(&m);
+        let fr = m.bus.vic.frame;
+        while m.bus.vic.frame == fr {
+            m.tick();
+        }
+    }
+    rec.observe(&m);
+    assert_eq!(m.peek(0xFE), 2, "the player died once");
+    (start, rec)
+}
+
+#[test]
+fn follow_plays_the_players_way_by_place() {
+    use badline_core::c64::agent::path::{Path, PathSpec};
+    use badline_core::c64::agent::study::Study;
+    use std::sync::Arc;
+    let (start, rec) = pit_played(260);
+    let mut st = Study::new(&rec);
+    st.update(&rec);
+    let place = Cond::parse("[$FB]").unwrap();
+    let run = |path: Path, poke_x: Option<u8>| {
+        let mut set = RuleSet::parse("go: 1 => follow").unwrap();
+        set.path = Some(Arc::new(path));
+        let mut m = start.clone();
+        if let Some(x) = poke_x {
+            m.poke(0xFB, x);
+        }
+        let mut r = Reflexes::new(set);
+        r.run_frames(&mut m, 200);
+        (m.peek(0xFE), m.peek(0xFB))
+    };
+
+    // Cutting the frames before the lost life: the agent never dies.
+    let spec = PathSpec {
+        lives: Some(Cond::parse("[$FE]").unwrap()),
+        cut: 8,
+        ..PathSpec::default()
+    };
+    let cut = Path::from_study(&st, place.clone(), 1, &spec);
+    let (lives, x) = run(cut.clone(), None);
+    assert_eq!(lives, 3);
+    assert!(x > 0xC0, "x = ${x:02X}");
+
+    // The whole session, nothing cut: at every place the player's last visit wins,
+    // so the try that died is skipped too.
+    let all = Path::from_study(&st, place, 1, &PathSpec::default());
+    let (lives, x) = run(all.clone(), Some(0x30));
+    assert_eq!(lives, 3);
+    assert!(x > 0xC0, "x = ${x:02X}");
+    // A stretch appended later wins at its places: here one that never jumps.
+    let mut bad = all.clone();
+    let walk: Vec<(i64, u8)> = (0x38..0x48).map(|p| (p, JOY_RIGHT)).collect();
+    bad.append(&walk);
+    let (lives, _) = run(bad, None);
+    assert_ne!(lives, 3, "the appended stretch was played");
+
+    // Starting somewhere else: the follower finds its place.
+    let (lives, x) = run(cut.clone(), Some(0x30));
+    assert_eq!(lives, 3);
+    assert!(x > 0x90, "x = ${x:02X}");
+
+    // Text form round trip.
+    let back = Path::parse(&cut.to_text()).unwrap();
+    assert_eq!(back.steps(), cut.steps());
+    assert_eq!(back.port, 1);
+    // A follow rule takes no input of its own.
+    assert!(RuleSet::parse("x: 1 => joy2 up follow").is_err());
+}

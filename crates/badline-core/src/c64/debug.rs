@@ -604,7 +604,7 @@ fn above(s: u8, base: u8) -> i8 {
 /// Values: `A X Y S P PC`, `LINE` (raster line), `CYC` (raster cycle), `[addr]`
 /// (byte through the CPU view, side-effect free), numbers (`$hex`, `%bin`, decimal),
 /// flags `N V B D I Z C` (0/1). Operators: `== != < > <= >=`, `&` (bit and), `| + - *`,
-/// `&& ||`, `!`, parentheses. Example: `A == $20 && [$D012] > 100`.
+/// `/` (integer division, by 0 gives 0), `>> <<` (shifts), `&& ||`, `!`, parentheses. Example: `A == $20 && [$D012] > 100`.
 #[derive(Clone, Debug)]
 pub struct Cond {
     pub text: String,
@@ -648,6 +648,9 @@ enum BinOp {
     Add,
     Sub,
     Mul,
+    Div,
+    Shr,
+    Shl,
 }
 
 impl Cond {
@@ -740,6 +743,9 @@ fn eval(e: &Expr, mem: &dyn Fn(u16) -> u8, reg: &dyn Fn(Reg) -> i64) -> i64 {
                 BinOp::Add => x.wrapping_add(y),
                 BinOp::Sub => x.wrapping_sub(y),
                 BinOp::Mul => x.wrapping_mul(y),
+                BinOp::Div => x.checked_div(y).unwrap_or(0),
+                BinOp::Shr => x.wrapping_shr(y.clamp(0, 63) as u32),
+                BinOp::Shl => x.wrapping_shl(y.clamp(0, 63) as u32),
             }
         }
     }
@@ -756,10 +762,10 @@ fn tokenize(s: &str) -> Result<Vec<String>, String> {
             continue;
         }
         let two: String = c[i..(i + 2).min(c.len())].iter().collect();
-        if ["==", "!=", "<=", ">=", "&&", "||"].contains(&two.as_str()) {
+        if ["==", "!=", "<=", ">=", "&&", "||", ">>", "<<"].contains(&two.as_str()) {
             out.push(two);
             i += 2;
-        } else if "<>()[]!&|+-*=".contains(ch) {
+        } else if "<>()[]!&|+-*/=".contains(ch) {
             out.push(if ch == '=' {
                 "==".into()
             } else {
@@ -841,7 +847,11 @@ impl Parser {
     }
 
     fn bits(&mut self) -> Result<Expr, String> {
-        self.binary(&[("&", BinOp::BitAnd), ("|", BinOp::BitOr)], Parser::sum)
+        self.binary(&[("&", BinOp::BitAnd), ("|", BinOp::BitOr)], Parser::shift)
+    }
+
+    fn shift(&mut self) -> Result<Expr, String> {
+        self.binary(&[(">>", BinOp::Shr), ("<<", BinOp::Shl)], Parser::sum)
     }
 
     fn sum(&mut self) -> Result<Expr, String> {
@@ -849,7 +859,7 @@ impl Parser {
     }
 
     fn product(&mut self) -> Result<Expr, String> {
-        self.binary(&[("*", BinOp::Mul)], Parser::unary)
+        self.binary(&[("*", BinOp::Mul), ("/", BinOp::Div)], Parser::unary)
     }
 
     fn unary(&mut self) -> Result<Expr, String> {
@@ -1080,6 +1090,13 @@ mod tests {
         assert!(t("(A | 1) & 1"));
         assert!(t("%101 == 5 || 0"));
         assert!(t("PC + 2 > $1001"));
+        let n = |s: &str| Cond::parse(s).unwrap().value(&m);
+        assert_eq!(n("100 / 8"), 12);
+        assert_eq!(n("7 / 0"), 0);
+        assert_eq!(n("$A3 >> 3"), 20);
+        assert_eq!(n("1 << 4 + 1"), 32, "shift binds looser than +");
+        assert_eq!(n("[$1000 + 16 / 16 - 1]"), 0xA2);
+        assert!(t("$1000 >> 8 == $10"));
         assert!(Cond::parse("A ==").is_err());
         assert!(Cond::parse("Q == 1").is_err());
         assert!(Cond::parse("([1)").is_err());

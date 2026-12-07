@@ -78,7 +78,9 @@ connection. The *AI agent* (Alt+E opens its panel, settings on the INPUT tab) le
 a game from your play and plays on: after Start badline records your session, and a
 coach – Claude Code with your own login (`claude` installed and logged in; badline
 stores no keys), or any other CLI agent as a command – studies it over badline's
-MCP tools: which bytes follow the joystick, which count lives and score. It writes
+MCP tools: which bytes follow the joystick, which count lives and score. In games with a
+course it replays *your way* by place (a `follow` rule) and repairs the spots where
+it dies with a search over held moves on copies of the game. It writes
 *rules* (`fire: 1 => joy2 fire hold 2 rest 4`, conditions over RAM) that badline
 runs every frame, tries variants on copies of your game in the background and
 revises them every 30 s or when you chat with it. Alt+K hands control to the rules;

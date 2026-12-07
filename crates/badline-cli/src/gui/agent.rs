@@ -103,6 +103,8 @@ pub struct AgentStatus {
     pub game: Option<(String, bool)>,
     /// Rules with fire counts.
     pub rules: Vec<(String, u64)>,
+    /// The player's way for `follow` rules: steps, where the follower is.
+    pub path: Option<(usize, usize)>,
     pub recorded: f64,
     pub turns: u32,
     pub cost: f64,
@@ -400,6 +402,9 @@ impl Host {
                 .as_ref()
                 .map(|g| (g.name.clone(), !g.memory.is_empty())),
             rules,
+            path: s
+                .path()
+                .map(|p| (p.len(), s.reflexes.follow_cursor().min(p.len()))),
             recorded,
             turns: self.planner.turns(),
             cost: self.cost,
@@ -539,6 +544,16 @@ impl Panel {
                 }
                 for (r, fired) in &s.rules {
                     ui.label(mono(&format!("{r}  ·{fired}")).small());
+                }
+                if let Some((n, at)) = s.path {
+                    ui.label(
+                        mono(&format!(
+                            "your way: {n} steps ({:.0} s), at step {at}",
+                            n as f64 / 50.0
+                        ))
+                        .small()
+                        .color(th::label()),
+                    );
                 }
             }
         }

@@ -2041,7 +2041,7 @@ impl Emu {
                 std::thread::Builder::new()
                     .name("agent-study".into())
                     .spawn(move || {
-                        let r = crate::agent::tool(&mut off, &mut m, &args);
+                        let r = crate::agent::tool_content(&mut off, &mut m, &args);
                         let _ = reply.send(crate::mcp::tool_response(id, r, &session_id));
                         let _ = back.send(off);
                     })
@@ -2055,6 +2055,7 @@ impl Emu {
                          don't wait for the game here"
                         .to_string()
                 });
+                let r = r.map(|t| serde_json::json!([{"type":"text","text":t}]));
                 let _ = reply.send(crate::mcp::tool_response(id, r, &session_id));
                 return;
             }

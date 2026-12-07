@@ -18,9 +18,17 @@
 //! [`Recording`] keeps a player's session replayable: a copy of the machine at the
 //! start plus every input change stamped with its CPU cycle (the core is
 //! deterministic, so that is all it takes), with periodic checkpoints for seeking.
+//!
+//! A rule with the action `follow` plays the player's recorded way ([`path::Path`])
+//! by place instead of fixed inputs.
 
+pub mod path;
 pub mod practice;
+pub mod search;
 pub mod study;
+
+use path::{Follower, Path};
+use std::sync::Arc;
 
 use super::C64;
 use super::debug::Cond;
@@ -63,6 +71,11 @@ pub struct Rule {
     pub keys: Vec<Key>,
     pub hold: u32,
     pub rest: u32,
+    /// Plays the rule set's [`Path`] (action `follow`): every frame the input the
+    /// player used at the current place, on the path's port; `hold`/`rest` do not
+    /// apply. It claims both axes of that port while it fires (standing still was the
+    /// player's choice too); off the path it plays the nearest place.
+    pub follow: bool,
 }
 
 const DIRS: [(&str, u8); 5] = [
@@ -95,6 +108,7 @@ impl Rule {
             keys: Vec::new(),
             hold: 1,
             rest: 0,
+            follow: false,
         };
         let mut toks = action.split_whitespace();
         let mut any = false;
@@ -142,11 +156,21 @@ impl Rule {
                     }
                 }
                 "none" => any = true,
+                "follow" => {
+                    rule.follow = true;
+                    any = true;
+                }
                 _ => return Err(format!("unknown action '{t}' in rule '{}'", line.trim())),
             }
         }
         if !any {
             return Err(format!("rule '{}' has no action", line.trim()));
+        }
+        if rule.follow && (rule.joy.is_some() || !rule.keys.is_empty()) {
+            return Err(format!(
+                "'follow' takes no joystick or keys of its own in rule '{}'",
+                line.trim()
+            ));
         }
         Ok(rule)
     }
@@ -176,7 +200,9 @@ impl fmt::Display for Rule {
             let names: Vec<String> = self.keys.iter().map(|k| key_name(*k)).collect();
             write!(f, " key {}", names.join("+"))?;
         }
-        if self.joy.is_none() && self.keys.is_empty() {
+        if self.follow {
+            write!(f, " follow")?;
+        } else if self.joy.is_none() && self.keys.is_empty() {
             write!(f, " none")?;
         }
         if self.hold != 1 {
@@ -268,6 +294,8 @@ pub fn key_name(key: Key) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct RuleSet {
     pub rules: Vec<Rule>,
+    /// The way `follow` rules play (shared, never changed in place).
+    pub path: Option<Arc<Path>>,
 }
 
 impl RuleSet {
@@ -282,7 +310,7 @@ impl RuleSet {
             }
             rules.push(Rule::parse(t).map_err(|e| format!("line {}: {e}", i + 1))?);
         }
-        Ok(RuleSet { rules })
+        Ok(RuleSet { rules, path: None })
     }
 }
 
@@ -316,12 +344,18 @@ pub struct Reflexes {
     output: Output,
     /// Rules whose output is active in the current frame (indices).
     active: Vec<usize>,
+    /// Where `follow` rules are in the path.
+    follower: Follower,
+    /// Replaces the rules' joystick on one port (a search tries its own inputs
+    /// while the rules keep running).
+    pub force_joy: Option<(usize, u8)>,
 }
 
 impl Reflexes {
     pub fn new(rules: RuleSet) -> Reflexes {
         let state = vec![RuleState::default(); rules.rules.len()];
         Reflexes {
+            follower: Follower::new(rules.path.clone()),
             rules,
             state,
             ..Reflexes::default()
@@ -349,8 +383,20 @@ impl Reflexes {
                     .unwrap_or_default()
             })
             .collect();
+        let same_path = match (&self.rules.path, &rules.path) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if !same_path {
+            self.follower = Follower::new(rules.path.clone());
+        }
         self.rules = rules;
         self.state = state;
+    }
+
+    /// Where `follow` rules are in the path (step index).
+    pub fn follow_cursor(&self) -> usize {
+        self.follower.cursor()
     }
 
     pub fn state(&self) -> &[RuleState] {
@@ -380,6 +426,20 @@ impl Reflexes {
         self.active.clear();
         for (i, rule) in self.rules.rules.iter().enumerate() {
             let st = &mut self.state[i];
+            if rule.follow {
+                if !rule.when.eval(c64) {
+                    continue;
+                }
+                let Some((port, bits)) = self.follower.next(c64) else {
+                    continue;
+                };
+                st.fired += 1;
+                self.active.push(i);
+                let free = !claimed[port];
+                out.joy[port] |= bits & (free | JOY_FIRE);
+                claimed[port] = 0xFF;
+                continue;
+            }
             if st.on == 0 && st.off > 0 {
                 st.off -= 1;
                 continue;
@@ -422,7 +482,11 @@ impl Reflexes {
             return false;
         }
         self.frame = Some(f);
-        let out = self.evaluate(c64);
+        let mut out = self.evaluate(c64);
+        if let Some((port, joy)) = self.force_joy {
+            out.joy[port] = joy;
+        }
+        self.output = out;
         out.apply(c64);
         true
     }

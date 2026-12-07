@@ -37,6 +37,10 @@ const RAM: usize = 0x10000;
 pub struct Frame {
     pub cycle: u64,
     pub joy: [u8; 2],
+    /// Joystick input held longest during the frame (a player changes it anywhere in
+    /// a frame; the game reads it at its own time). Equals `joy` for the last frame
+    /// until the next one is studied.
+    pub held: [u8; 2],
     pub matrix: [u8; 8],
     pub agent: bool,
     /// First entry of this frame's changes in the log (changes since the previous
@@ -152,9 +156,14 @@ impl Study {
                 }
             }
             let i = m.bus.input.clone();
+            let cycle = m.cpu.cycles;
+            if let Some(prev) = self.frames.last_mut() {
+                prev.held = held_longest(rec, prev.cycle, cycle, prev.joy);
+            }
             self.frames.push(Frame {
-                cycle: m.cpu.cycles,
+                cycle,
                 joy: [i.joy1, i.joy2],
+                held: [i.joy1, i.joy2],
                 matrix: i.matrix,
                 agent: rec.agent_at(m.cpu.cycles),
                 first_change,
@@ -206,6 +215,11 @@ impl Study {
             }
         }
         ram
+    }
+
+    /// Walk the frames with the RAM at each frame's start: `f(index, ram, frame)`.
+    pub fn walk_ram(&self, mut f: impl FnMut(usize, &[u8], &Frame)) {
+        self.walk(|i, ram, fr, _| f(i, ram, fr));
     }
 
     /// Walk the frames with the RAM at each frame's start: `f(index, ram, frame)`.
@@ -423,6 +437,29 @@ impl Study {
     pub fn machine_at(&self, rec: &Recording, f: usize) -> Option<C64> {
         self.frames.get(f).map(|fr| rec.machine_at(fr.cycle))
     }
+}
+
+/// Per port, the joystick input held for most cycles in `from..to` (starting with
+/// `joy`, changed by the recording's events).
+fn held_longest(rec: &Recording, from: u64, to: u64, joy: [u8; 2]) -> [u8; 2] {
+    let ev = rec.events();
+    let first = ev.partition_point(|(c, _)| *c <= from);
+    let mut out = joy;
+    for port in 0..2 {
+        let mut time = [0u64; 32];
+        let (mut cur, mut at) = (joy[port] & 0x1F, from);
+        for (c, snap) in ev[first..].iter().take_while(|(c, _)| *c < to) {
+            time[cur as usize] += c - at;
+            (cur, at) = (snap.joy[port] & 0x1F, *c);
+        }
+        time[cur as usize] += to - at;
+        // Most cycles; ties go to the input the frame started with.
+        let best = (0..32u8)
+            .max_by_key(|&b| (time[b as usize], b == joy[port] & 0x1F))
+            .unwrap_or(0);
+        out[port] = best | (joy[port] & !0x1F);
+    }
+    out
 }
 
 /// Joystick bits as text: `left+fire`, `-` for none.

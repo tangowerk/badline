@@ -5,7 +5,11 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use badline_core::c64::C64;
+use std::sync::Arc;
+
+use badline_core::c64::agent::path::{Path, PathSpec};
 use badline_core::c64::agent::practice::{Outcome, Trial, play};
+use badline_core::c64::agent::search::{RULES, Search, Seg, Verdict, default_moves};
 use badline_core::c64::agent::study::{Study, joy_text};
 use badline_core::c64::agent::{Recording, Reflexes, RuleSet};
 use badline_core::c64::debug::{Cond, parse_number};
@@ -20,6 +24,10 @@ pub const OFFLINE_ACTIONS: &[&str] = &[
     "ram",
     "inputs_when",
     "practice",
+    "path",
+    "search",
+    "deaths",
+    "look",
 ];
 
 /// Seconds → PAL frames (only for messages and defaults).
@@ -42,6 +50,8 @@ pub struct Session {
     /// The host records the session (GUI, coach): `record`/`record_stop` are refused,
     /// so the coach cannot throw the player's recording away.
     pub host_records: bool,
+    /// A path built on a detached copy, to be taken over by [`attach_study`].
+    built_path: Option<Arc<Path>>,
 }
 
 /// The program on the machine (host-side identity, #132 fingerprint) and the
@@ -64,11 +74,16 @@ pub struct Memory {
     pub rules: String,
     /// The coach's score expression for practice runs.
     pub score: String,
+    /// The player's way through the game ([`Path::to_text`]) for `follow` rules.
+    pub path: String,
 }
 
 impl Memory {
     pub fn is_empty(&self) -> bool {
-        self.notes.is_empty() && self.rules.is_empty() && self.score.is_empty()
+        self.notes.is_empty()
+            && self.rules.is_empty()
+            && self.score.is_empty()
+            && self.path.is_empty()
     }
 
     fn to_json(&self, g: &Game) -> String {
@@ -78,6 +93,7 @@ impl Memory {
             "notes": self.notes,
             "rules": self.rules,
             "score": self.score,
+            "path": self.path,
         });
         serde_json::to_string_pretty(&v).expect("json") + "\n"
     }
@@ -89,6 +105,7 @@ impl Memory {
             notes: f("notes"),
             rules: f("rules"),
             score: f("score"),
+            path: f("path"),
         }
     }
 }
@@ -133,6 +150,7 @@ impl Default for Session {
             cores: default_cores(),
             game: None,
             host_records: false,
+            built_path: None,
         }
     }
 }
@@ -185,13 +203,34 @@ impl Session {
     /// rules replace the current ones. Returns whether there was a memory.
     pub fn set_game(&mut self, game: Option<Game>) -> bool {
         let known = game.as_ref().is_some_and(|g| !g.memory.is_empty());
-        let rules = game
+        let mut rules = game
             .as_ref()
             .and_then(|g| RuleSet::parse(&g.memory.rules).ok())
             .unwrap_or_default();
+        rules.path = game
+            .as_ref()
+            .filter(|g| !g.memory.path.is_empty())
+            .and_then(|g| Path::parse(&g.memory.path).ok())
+            .map(Arc::new);
         self.reflexes.set_rules(rules);
         self.game = game;
         known
+    }
+
+    /// Play `path` with the `follow` rules from now on and remember it.
+    fn use_path(&mut self, path: Arc<Path>) {
+        let mut set = self.reflexes.rules().clone();
+        set.path = Some(path.clone());
+        self.reflexes.set_rules(set);
+        if let Some(g) = &mut self.game {
+            g.memory.path = path.to_text();
+        }
+        self.save_memory();
+    }
+
+    /// The way `follow` rules play.
+    pub fn path(&self) -> Option<Arc<Path>> {
+        self.reflexes.rules().path.clone()
     }
 
     /// Save the memory (if a game is known); errors go into the status note.
@@ -215,12 +254,17 @@ impl Session {
             cores: self.cores,
             game: self.game.clone(),
             host_records: true,
+            built_path: None,
         }
     }
 
     /// Take a study back from a detached copy (kept only if it belongs to the
-    /// current recording and no newer one was made meanwhile).
+    /// current recording and no newer one was made meanwhile), and a path built
+    /// there.
     pub fn attach_study(&mut self, from: Session) {
+        if let Some(p) = from.built_path.clone() {
+            self.use_path(p);
+        }
         if let (Some(st), Some(rec), Some(old)) = (from.study, &self.rec, &from.rec)
             && self.study.is_none()
             && rec.start_cycle() == old.start_cycle()
@@ -264,6 +308,37 @@ impl Session {
     }
 }
 
+/// `f` over `items` on up to `cores` threads; results in item order.
+pub fn par_map<T: Sync, R: Send>(items: &[T], cores: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    let chunks: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..cores.clamp(1, items.len().max(1)))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let j = next.fetch_add(1, Ordering::Relaxed);
+                        if j >= items.len() {
+                            break;
+                        }
+                        done.push((j, f(&items[j])));
+                    }
+                    done
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .map(|w| w.join().expect("agent worker"))
+            .collect()
+    });
+    for (j, r) in chunks.into_iter().flatten() {
+        out[j] = Some(r);
+    }
+    out.into_iter().map(|r| r.expect("every job ran")).collect()
+}
+
 /// Run every variant from every start under `trial` on up to `cores` threads.
 /// `result[v][s]` = variant v from start s; independent of the thread count.
 pub fn practice(
@@ -272,37 +347,14 @@ pub fn practice(
     trial: &Trial,
     cores: usize,
 ) -> Vec<Vec<Outcome>> {
-    let jobs = starts.len() * variants.len();
-    let next = AtomicUsize::new(0);
-    let mut results: Vec<Option<Outcome>> = vec![None; jobs];
-    let chunks: Vec<Vec<(usize, Outcome)>> = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..cores.clamp(1, jobs.max(1)))
-            .map(|_| {
-                s.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let j = next.fetch_add(1, Ordering::Relaxed);
-                        if j >= jobs {
-                            break;
-                        }
-                        let (v, st) = (j / starts.len(), j % starts.len());
-                        done.push((j, play(&starts[st], &variants[v], trial)));
-                    }
-                    done
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .map(|w| w.join().expect("practice worker"))
-            .collect()
+    let jobs: Vec<(usize, usize)> = (0..variants.len())
+        .flat_map(|v| (0..starts.len()).map(move |st| (v, st)))
+        .collect();
+    let res = par_map(&jobs, cores, |&(v, st)| {
+        play(&starts[st], &variants[v], trial)
     });
-    for (j, o) in chunks.into_iter().flatten() {
-        results[j] = Some(o);
-    }
-    results
-        .chunks(starts.len().max(1))
-        .map(|c| c.iter().map(|o| o.expect("every job ran")).collect())
+    res.chunks(starts.len().max(1))
+        .map(<[Outcome]>::to_vec)
         .collect()
 }
 
@@ -468,7 +520,11 @@ pub fn tool(s: &mut Session, m: &mut C64, a: &Value) -> Result<String, String> {
         "rules" => Ok(rules_text(&s.reflexes)),
         "set_rules" => {
             let text = get_str(a, "rules").ok_or("missing argument: rules (one rule per line)")?;
-            let set = RuleSet::parse(text)?;
+            let mut set = RuleSet::parse(text)?;
+            set.path = s.path();
+            if set.path.is_none() && set.rules.iter().any(|r| r.follow) {
+                return Err("no path yet for 'follow' – build one with action path".into());
+            }
             s.reflexes.set_rules(set);
             if let Some(g) = &mut s.game {
                 g.memory.rules = s.reflexes.rules().to_string();
@@ -488,6 +544,10 @@ pub fn tool(s: &mut Session, m: &mut C64, a: &Value) -> Result<String, String> {
             Ok(out)
         }
         "practice" => practice_tool(s, m, a),
+        "path" => path_tool(s, a),
+        "search" => search_tool(s, m, a),
+        "deaths" => deaths_tool(s, a),
+        "look" => Err("look returns a picture – call it through the MCP tool".into()),
         "memory" => Ok(memory_text(s)),
         "remember" => {
             let g = s
@@ -516,7 +576,7 @@ pub fn tool(s: &mut Session, m: &mut C64, a: &Value) -> Result<String, String> {
             Ok(memory_text(s))
         }
         _ => Err(format!(
-            "unknown action '{action}' (status, record, record_stop, motion, counters, timeline, ram, inputs_when, rules, set_rules, play, practice, memory, remember)"
+            "unknown action '{action}' (status, record, record_stop, motion, counters, timeline, ram, inputs_when, rules, set_rules, play, practice, path, search, deaths, look, memory, remember)"
         )),
     }
 }
@@ -548,6 +608,13 @@ fn memory_text(s: &Session) -> String {
             if !m.rules.is_empty() {
                 out.push_str(&format!("rules:\n{}\n", m.rules.trim_end()));
             }
+            if let Ok(p) = Path::parse(&m.path) {
+                out.push_str(&format!(
+                    "path: {} steps, place {} (action path shows it)\n",
+                    p.len(),
+                    p.place.text
+                ));
+            }
             out
         }
     }
@@ -560,6 +627,14 @@ pub fn rules_text(r: &Reflexes) -> String {
     let mut out = String::from("rules (fired = times started):\n");
     for (i, rule) in r.rules().rules.iter().enumerate() {
         out.push_str(&format!("  {rule}   # fired {}\n", r.state()[i].fired));
+    }
+    if let Some(p) = &r.rules().path {
+        out.push_str(&format!(
+            "path for follow: {} steps, place {}, at step {}\n",
+            p.len(),
+            p.place.text,
+            r.follow_cursor()
+        ));
     }
     out
 }
@@ -609,14 +684,472 @@ fn status(s: &mut Session, m: &C64) -> String {
     out
 }
 
+/// Action `path`: build the player's way from the recording (with `place`), or
+/// describe the current one.
+fn path_tool(s: &mut Session, a: &Value) -> Result<String, String> {
+    let Some(place) = get_str(a, "place") else {
+        return Ok(match s.path() {
+            None => "path: none – build one with place (and during/lives/cut)\n".into(),
+            Some(p) => path_text(&p, s.reflexes.follow_cursor(), 40),
+        });
+    };
+    let place = Cond::parse(place).map_err(|e| format!("place: {e}"))?;
+    let mem = |k: &str| -> Result<Option<Cond>, String> {
+        get_str(a, k)
+            .map(|t| {
+                let c = Cond::parse(t).map_err(|e| format!("{k}: {e}"))?;
+                if c.memory_only() {
+                    Ok(c)
+                } else {
+                    Err(format!("{k}: only memory ([addr]) and numbers here"))
+                }
+            })
+            .transpose()
+    };
+    if !place.memory_only() {
+        return Err("place: only memory ([addr]) and numbers here".into());
+    }
+    let spec = PathSpec {
+        during: mem("during")?,
+        lives: mem("lives")?,
+        cut: get_u64(a, "cut")?.unwrap_or(100) as usize,
+        from: get_u64(a, "from")?.unwrap_or(0) as usize,
+        to: get_u64(a, "to")?.map(|t| t as usize),
+    };
+    let port = port_arg(a)?;
+    let (st, _) = s.study()?;
+    let path = Path::from_study(st, place, port, &spec);
+    if path.is_empty() {
+        return Err("no player frames left for the path (check during/from/to)".into());
+    }
+    let path = Arc::new(path);
+    s.use_path(path.clone());
+    s.built_path = Some(path.clone());
+    let mut out = path_text(&path, 0, 40);
+    if !s.reflexes.rules().rules.iter().any(|r| r.follow) {
+        out.push_str("no rule follows it yet – add one, e.g. 'walk: 1 => follow' (rules above it override it)\n");
+    }
+    Ok(out)
+}
+
+/// The MCP tool `agent` as MCP content: `look` gives a picture, everything else
+/// the text of [`tool`].
+pub fn tool_content(s: &mut Session, m: &mut C64, a: &Value) -> Result<Value, String> {
+    if get_str(a, "action") == Some("look") {
+        return look(s, a);
+    }
+    tool(s, m, a).map(|t| serde_json::json!([{"type":"text","text":t}]))
+}
+
+/// Action `look`: the picture of a recorded frame.
+fn look(s: &mut Session, a: &Value) -> Result<Value, String> {
+    use base64::Engine;
+    let (st, rec) = s.study()?;
+    let n = st.frames().len();
+    let f = (get_u64(a, "frame")?.ok_or("missing argument: frame")? as usize).min(n - 1);
+    // The frame is complete at the start of the next one.
+    let m = st
+        .machine_at(rec, (f + 1).min(n - 1))
+        .expect("frame in range");
+    let t = m.bus.vic.timing();
+    let crop = crate::screenshot::Crop::for_timing("visible", t)?;
+    let png = crate::screenshot::png_of(&m.bus.vic.last_frame, t, crop, 1)?;
+    let fr = &st.frames()[f];
+    let text = format!(
+        "frame {f} of {n} ({}), {} played, joystick 2 {}",
+        secs(f),
+        if fr.agent { "the agent" } else { "the player" },
+        joy_text(fr.held[1])
+    );
+    Ok(serde_json::json!([
+        {"type":"image","data":base64::engine::general_purpose::STANDARD.encode(&png),"mimeType":"image/png"},
+        {"type":"text","text":text}
+    ]))
+}
+
+/// Action `deaths`: every fall of `lives` in the recording, where and how.
+fn deaths_tool(s: &mut Session, a: &Value) -> Result<String, String> {
+    let lives = Cond::parse(get_str(a, "lives").ok_or("missing argument: lives (expression)")?)?;
+    let place = match get_str(a, "place") {
+        Some(p) => Some(Cond::parse(p).map_err(|e| format!("place: {e}"))?),
+        None => s.path().map(|p| p.place.clone()),
+    };
+    let before = get_u64(a, "before")?.unwrap_or(100).clamp(10, 1000) as usize;
+    let max = get_u64(a, "max")?.unwrap_or(6) as usize;
+    let port = port_arg(a)?;
+    for c in [Some(&lives), place.as_ref()].into_iter().flatten() {
+        if !c.memory_only() {
+            return Err(format!("{}: only memory ([addr]) and numbers here", c.text));
+        }
+    }
+    let (st, _) = s.study()?;
+    let frames = st.frames();
+    // Per frame: lives, place.
+    let mut vals: Vec<(i64, i64)> = Vec::with_capacity(frames.len());
+    st.walk_ram(|_, ram, _| {
+        vals.push((
+            lives.value_ram(ram),
+            place.as_ref().map_or(0, |p| p.value_ram(ram)),
+        ))
+    });
+    let deaths: Vec<usize> = (1..vals.len())
+        .filter(|&i| vals[i].0 < vals[i - 1].0)
+        .collect();
+    let mut out = format!(
+        "{} fall(s) of {} in {} frames ({}){}\n",
+        deaths.len(),
+        lives.text,
+        frames.len(),
+        secs(frames.len()),
+        place
+            .as_ref()
+            .map(|p| format!("; place = {}", p.text))
+            .unwrap_or_default()
+    );
+    if let Some(p) = &place {
+        // Where it happens (place in the frame before the fall: respawns move it).
+        let mut by: std::collections::BTreeMap<i64, (usize, usize)> = Default::default();
+        for &d in &deaths {
+            let e = by.entry(vals[d - 1].1).or_default();
+            if frames[d].agent {
+                e.1 += 1;
+            } else {
+                e.0 += 1;
+            }
+        }
+        let mut v: Vec<_> = by.into_iter().collect();
+        v.sort_by_key(|(pl, (h, ag))| (std::cmp::Reverse(h + ag), *pl));
+        out.push_str(&format!("by place ({}, before the fall):\n", p.text));
+        for (pl, (h, ag)) in v.iter().take(10) {
+            out.push_str(&format!(
+                "  place {pl}: {} (player {h}, agent {ag})\n",
+                h + ag
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "last {} in detail (inputs on port {} before the fall):\n",
+        max.min(deaths.len()),
+        port + 1
+    ));
+    for &d in deaths.iter().rev().take(max).rev() {
+        let from = d.saturating_sub(before);
+        let mut runs: Vec<String> = Vec::new();
+        let mut i = from;
+        while i < d {
+            let j0 = frames[i].held[port] & 0x1F;
+            let mut n = 1;
+            while i + n < d && frames[i + n].held[port] & 0x1F == j0 {
+                n += 1;
+            }
+            runs.push(format!("{} {n}", joy_text(j0)));
+            i += n;
+        }
+        out.push_str(&format!(
+            "  frame {d} ({}) {}: lives {} → {}{}\n    inputs from frame {from}: {}\n    look: frames {} and {}\n",
+            secs(d),
+            if frames[d.saturating_sub(1)].agent { "agent" } else { "player" },
+            vals[d - 1].0,
+            vals[d].0,
+            place
+                .as_ref()
+                .map(|_| format!(", place {} at frame {from} → {} just before", vals[from].1, vals[d - 1].1))
+                .unwrap_or_default(),
+            runs.join(", "),
+            d.saturating_sub(25),
+            d.saturating_sub(5)
+        ));
+    }
+    Ok(out)
+}
+
+/// Joystick directions as text (`up+right`, `none`/`-` for nothing).
+fn parse_joy(t: &str) -> Result<u8, String> {
+    use badline_core::c64::input::{JOY_DOWN, JOY_FIRE, JOY_LEFT, JOY_RIGHT, JOY_UP};
+    let mut bits = 0;
+    for d in t.split('+') {
+        bits |= match d.trim().to_ascii_lowercase().as_str() {
+            "up" => JOY_UP,
+            "down" => JOY_DOWN,
+            "left" => JOY_LEFT,
+            "right" => JOY_RIGHT,
+            "fire" => JOY_FIRE,
+            "none" | "-" | "" => 0,
+            "rules" => return Ok(RULES),
+            d => return Err(format!("unknown direction '{d}'")),
+        };
+    }
+    Ok(bits)
+}
+
+fn seq_text(segs: &[Seg]) -> String {
+    let v: Vec<String> = segs
+        .iter()
+        .map(|&(j, n)| {
+            if j == RULES {
+                format!("rules {n}")
+            } else {
+                format!("{} {n}", joy_text(j))
+            }
+        })
+        .collect();
+    v.join(", ")
+}
+
+/// Action `search`: beam search over held moves from a start, the rules playing on
+/// afterwards; the best sequence that keeps all lives is appended to the path.
+fn search_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> {
+    let list = |k: &str| -> Option<Vec<String>> {
+        a.get(k).and_then(Value::as_array).map(|v| {
+            v.iter()
+                .map(|x| match x {
+                    Value::String(t) => t.clone(),
+                    other => other.to_string(),
+                })
+                .collect()
+        })
+    };
+    let moves = match list("moves") {
+        Some(v) => v.iter().map(|t| parse_joy(t)).collect::<Result<_, _>>()?,
+        None => default_moves(),
+    };
+    let lengths = match list("lengths") {
+        Some(v) => v
+            .iter()
+            .map(|t| {
+                t.parse::<u32>()
+                    .map_err(|_| format!("lengths: bad frame count '{t}'"))
+            })
+            .collect::<Result<_, _>>()?,
+        None => vec![4, 8, 14, 20, 30, 40],
+    };
+    let score = get_str(a, "score")
+        .or(s
+            .game
+            .as_ref()
+            .map(|g| g.memory.score.as_str())
+            .filter(|t| !t.is_empty()))
+        .ok_or(
+            "missing argument: score (progress expression; the remembered one is the default)",
+        )?;
+    let search = Search {
+        port: port_arg(a)?,
+        moves,
+        lengths,
+        depth: get_u64(a, "depth")?.unwrap_or(3).clamp(1, 6) as usize,
+        beam: get_u64(a, "beam")?.unwrap_or(6).clamp(1, 32) as usize,
+        after: get_u64(a, "after")?.unwrap_or(150).min(3000),
+        score: Cond::parse(score).map_err(|e| format!("score: {e}"))?,
+        lives: get_str(a, "lives")
+            .map(Cond::parse)
+            .transpose()
+            .map_err(|e| format!("lives: {e}"))?,
+    };
+    if search.moves.is_empty() || search.lengths.is_empty() {
+        return Err("moves and lengths must not be empty".into());
+    }
+    let cores = get_u64(a, "cores")?.map_or(s.cores, |c| c as usize).max(1);
+    let rules = s.reflexes.rules().clone();
+    // Now: the running rules as they are (a follow rule keeps its place); a recorded
+    // frame: the rules start fresh there.
+    let (root, label) = match get_u64(a, "start")? {
+        None => (search.root_with(m, s.reflexes.clone()), "now".to_string()),
+        Some(f) => {
+            let (st, rec) = s.study()?;
+            let f = (f as usize).min(st.frames().len() - 1);
+            let start = st.machine_at(rec, f).expect("in range");
+            (search.root(&start, &rules), format!("frame {f}"))
+        }
+    };
+    let t0 = std::time::Instant::now();
+    let opts = search.options();
+    let mut beam = vec![root.clone()];
+    let mut best: Vec<(Vec<Seg>, Verdict)> = Vec::new();
+    let mut tried = 0;
+    for _ in 0..search.depth {
+        let jobs: Vec<(usize, Seg)> = (0..beam.len())
+            .flat_map(|b| opts.iter().map(move |&o| (b, o)))
+            .collect();
+        tried += jobs.len();
+        // (sequence, whether it is still alive at its own end, verdict)
+        let mut judged: Vec<((usize, Seg), bool, Verdict)> = jobs
+            .iter()
+            .copied()
+            .zip(par_map(&jobs, cores, |&(b, o)| {
+                let n = search.extend(&beam[b], o);
+                (n.alive, search.judge(&n))
+            }))
+            .map(|(j, (alive, v))| (j, alive, v))
+            .collect();
+        judged.sort_by_key(|(_, _, v)| std::cmp::Reverse(v.explore_key()));
+        for ((b, o), _, v) in &judged {
+            let mut segs = beam[*b].segs.clone();
+            segs.push(*o);
+            best.push((segs, *v));
+        }
+        // Go on from the best sequences that are alive at their end (even if the
+        // rules die afterwards: a longer sequence may fix that); machines are rebuilt
+        // for them only.
+        let keep: Vec<(usize, Seg)> = judged
+            .iter()
+            .filter(|(_, alive, _)| *alive)
+            .take(search.beam)
+            .map(|(j, _, _)| *j)
+            .collect();
+        if keep.is_empty() {
+            break;
+        }
+        beam = keep
+            .iter()
+            .map(|&(b, o)| search.extend(&beam[b], o))
+            .filter(|n| n.alive)
+            .collect();
+        if beam.is_empty() {
+            break;
+        }
+    }
+    best.sort_by_key(|(_, v)| std::cmp::Reverse(v.key()));
+    // The rules alone, for comparison.
+    let plain = search.judge(&root);
+    let mut out = format!(
+        "searched {tried} sequences from {label} ({:.1} s on {cores} thread(s)); judged after {} frames of your rules by {}{}\n  your rules alone: {}, score {}\n",
+        t0.elapsed().as_secs_f64(),
+        search.after,
+        search.score.text,
+        search
+            .lives
+            .as_ref()
+            .map(|l| format!(", a fall of {} = dead", l.text))
+            .unwrap_or_default(),
+        if plain.alive { "alive" } else { "DEAD" },
+        plain.score
+    );
+    for (segs, v) in best.iter().take(5) {
+        out.push_str(&format!(
+            "  {}: score {} – {}\n",
+            if v.alive { "alive" } else { "DEAD" },
+            v.score,
+            seq_text(segs)
+        ));
+    }
+    let apply = a.get("apply").and_then(Value::as_bool).unwrap_or(true);
+    let better = |v: &Verdict| v.alive && (v.alive, v.score) > (plain.alive, plain.score);
+    let Some(path) = s.path() else {
+        if apply && best.first().is_some_and(|(_, v)| better(v)) {
+            out.push_str("no path to append to – build one with action path, then search again\n");
+        }
+        return Ok(out);
+    };
+    if !apply {
+        return Ok(out);
+    }
+    // Check the best candidates the way they will play: appended to the path, the
+    // follow rule playing them (it may leave a stretch differently than the forced
+    // moves did). The first that still beats the rules alone wins.
+    type Cand = (Vec<Seg>, Vec<(i64, u8)>);
+    let cands: Vec<Cand> = best
+        .iter()
+        .filter(|(_, v)| better(v))
+        .take(8)
+        .map(|(segs, _)| (segs.clone(), search.steps(&root, segs, &path.place)))
+        .collect();
+    let checked = par_map(&cands, cores, |(segs, steps)| {
+        let mut p = (*path).clone();
+        p.append(steps);
+        let mut set = rules.clone();
+        set.path = Some(Arc::new(p));
+        search.verify(&root, &set, segs.iter().map(|s| s.1 as u64).sum())
+    });
+    // It must live through its own stretch and get further than the rules alone; a
+    // death after the stretch is the next place to fix.
+    let held = |(through, v): &(bool, Verdict)| *through && v.score > plain.score;
+    match cands.iter().zip(&checked).find(|(_, c)| held(c)) {
+        Some(((segs, steps), (_, v))) => {
+            let mut p = (*path).clone();
+            p.append(steps);
+            let p = Arc::new(p);
+            s.use_path(p.clone());
+            s.built_path = Some(p);
+            let (lo, hi) = (
+                steps.iter().map(|x| x.0).min().unwrap_or(0),
+                steps.iter().map(|x| x.0).max().unwrap_or(0),
+            );
+            out.push_str(&format!(
+                "appended {} ({} frames, places {lo}..{hi}) to the path – checked as the follow rule plays it: score {}{}\n",
+                seq_text(segs),
+                steps.len(),
+                v.score,
+                if v.alive {
+                    ", alive".to_string()
+                } else {
+                    format!(
+                        ", but DEAD within {} frames after it with the rules below follow (the next place to fix)",
+                        search.after
+                    )
+                }
+            ));
+        }
+        None if cands.is_empty() => {
+            out.push_str("nothing better than your rules alone – path unchanged\n")
+        }
+        None => {
+            let v: Vec<String> = checked
+                .iter()
+                .map(|(through, v)| {
+                    format!(
+                        "{} {}",
+                        if !through {
+                            "dead in its stretch"
+                        } else if v.alive {
+                            "alive"
+                        } else {
+                            "dead after it"
+                        },
+                        v.score
+                    )
+                })
+                .collect();
+            out.push_str(&format!(
+                "{} candidate(s) beat your rules with forced moves, but none held when played from the path ({}) – path unchanged (try another start, or rules below follow that carry on after it)\n",
+                cands.len(),
+                v.join(", ")
+            ))
+        }
+    }
+    Ok(out)
+}
+
+fn path_text(p: &Path, cursor: usize, max: usize) -> String {
+    let (n, lo, hi) = p.places();
+    let mut out = format!(
+        "path: {} steps ({}), port {}, place {} = {lo}..{hi} ({n} distinct), follow cursor at step {cursor}\n",
+        p.len(),
+        secs(p.len()),
+        p.port + 1,
+        p.place.text
+    );
+    let lines = p.summary(max);
+    let more = lines.len() == max;
+    for l in lines {
+        out.push_str(&l);
+        out.push('\n');
+    }
+    if more {
+        out.push_str("  …\n");
+    }
+    out
+}
+
 fn practice_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> {
     let variants: Vec<RuleSet> = match a.get("variants") {
         Some(Value::Array(v)) => v
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                RuleSet::parse(t.as_str().ok_or("variants: strings with rules")?)
-                    .map_err(|e| format!("variant {}: {e}", i + 1))
+                let mut v = RuleSet::parse(t.as_str().ok_or("variants: strings with rules")?)
+                    .map_err(|e| format!("variant {}: {e}", i + 1))?;
+                v.path = s.path();
+                Ok::<_, String>(v)
             })
             .collect::<Result<_, _>>()?,
         None => vec![s.reflexes.rules().clone()],
@@ -817,6 +1350,157 @@ mod tests {
         // The agent's play went into the recording as agent frames.
         let out = call(&mut s, &mut m, serde_json::json!({"action":"status"})).unwrap();
         assert!(out.contains("recording:"), "{out}");
+    }
+
+    #[test]
+    fn path_is_built_followed_and_remembered() {
+        use badline_core::c64::input::JOY_RIGHT;
+        let dir = std::env::temp_dir().join(format!("badline-agent-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut m = game();
+        m.poke(0xFB, 0x10);
+        let start = m.clone();
+        let mut s = Session::default();
+        s.set_game(Some(Game::load(&dir, "0123456789abcdef", "Walker")));
+        let call = |s: &mut Session, m: &mut C64, v: Value| tool(s, m, &v);
+        assert!(
+            call(
+                &mut s,
+                &mut m,
+                serde_json::json!({"action":"set_rules","rules":"w: 1 => follow"})
+            )
+            .is_err(),
+            "follow needs a path"
+        );
+        call(&mut s, &mut m, serde_json::json!({"action":"record"})).unwrap();
+        // The player walks right 100 frames, rests 20, walks on.
+        for f in 0..200 {
+            m.bus.input.joy2 = if (100..120).contains(&f) {
+                0
+            } else {
+                JOY_RIGHT
+            };
+            s.observe(&m);
+            m.run_cycles(19_656);
+        }
+        s.observe(&m);
+        let out = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"path","place":"[$FB]","port":2}),
+        )
+        .unwrap();
+        assert!(out.contains("no rule follows it yet"), "{out}");
+        call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"set_rules","rules":"w: 1 => follow"}),
+        )
+        .unwrap();
+        // From the start the rules walk the same way, resting where the player rested.
+        let mut a = start.clone();
+        s.reflexes.run_frames(&mut a, 110);
+        let x = a.peek(0xFB);
+        assert!(
+            (0x70..=0x76).contains(&x),
+            "rested at the player's place: ${x:02X}"
+        );
+        // A new session on the same game gets the path back.
+        let mut t = Session::default();
+        assert!(t.set_game(Some(Game::load(&dir, "0123456789abcdef", "Walker"))));
+        assert_eq!(t.path().unwrap().len(), s.path().unwrap().len());
+        let out = call(&mut t, &mut m, serde_json::json!({"action":"path"})).unwrap();
+        assert!(out.contains("path: ") && out.contains("right"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Walk right on port 2 ($FB = place); the pit at $40 costs a life ($FE) and
+    /// sends the player back to $10 unless up is held there.
+    fn pit_game() -> C64 {
+        let mut m = game();
+        let code = [
+            0x78, 0xAD, 0x12, 0xD0, 0xC9, 0xFA, 0xD0, 0xF9, // wait line $FA
+            0xAD, 0x00, 0xDC, 0x85, 0xFD, 0x29, 0x08, 0xD0, 0x02, 0xE6, 0xFB, // right
+            0xA5, 0xFB, 0xC9, 0x40, 0xD0, 0x0C, // pit?
+            0xA5, 0xFD, 0x29, 0x01, 0xF0, 0x06, // up held: safe
+            0xC6, 0xFE, 0xA9, 0x10, 0x85, 0xFB, // lose a life, back to $10
+            0xAD, 0x12, 0xD0, 0xC9, 0xFA, 0xF0, 0xF9, 0x4C, 0x01, 0xC0,
+        ];
+        m.load(0xC000, &code);
+        m.poke(0xFB, 0x10);
+        m.poke(0xFE, 3);
+        m
+    }
+
+    #[test]
+    fn search_finds_the_jump_and_the_path_keeps_it() {
+        use badline_core::c64::input::JOY_RIGHT;
+        let mut m = pit_game();
+        let start = m.clone();
+        let mut s = Session::default();
+        let call = |s: &mut Session, m: &mut C64, v: Value| tool(s, m, &v);
+        call(&mut s, &mut m, serde_json::json!({"action":"record"})).unwrap();
+        // The player only ever walks right and dies at the pit.
+        for _ in 0..100 {
+            m.bus.input.joy2 = JOY_RIGHT;
+            s.observe(&m);
+            let f = m.bus.vic.frame;
+            while m.bus.vic.frame == f {
+                m.tick();
+            }
+        }
+        s.observe(&m);
+        assert!(m.peek(0xFE) < 3);
+        call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"path","place":"[$FB]"}),
+        )
+        .unwrap();
+        call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"set_rules","rules":"w: 1 => follow"}),
+        )
+        .unwrap();
+        // Where and how the player died.
+        let out = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"deaths","lives":"[$FE]"}),
+        )
+        .unwrap();
+        assert!(out.starts_with("2 fall(s) of [$FE]"), "{out}");
+        assert!(out.contains("place 63: 2 (player 2, agent 0)"), "{out}");
+        assert!(out.contains("right 4"), "{out}");
+        let pic = tool_content(
+            &mut s,
+            &mut m,
+            &serde_json::json!({"action":"look","frame":40}),
+        )
+        .unwrap();
+        assert_eq!(pic[0]["type"], "image");
+        assert!(
+            pic[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("the player played")
+        );
+        let out = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"search","start":0,"score":"[$FB]","lives":"[$FE]",
+                "moves":["right","up+right"],"lengths":[10,20,40],"depth":2,"after":60}),
+        )
+        .unwrap();
+        assert!(out.contains("your rules alone: DEAD"), "{out}");
+        assert!(out.contains("appended right 40, up+right 40"), "{out}");
+        // From the start, the rules now jump the pit.
+        let mut a = start.clone();
+        let mut r = s.reflexes.clone();
+        r.run_frames(&mut a, 90);
+        assert_eq!(a.peek(0xFE), 3, "{out}");
+        assert!(a.peek(0xFB) > 0x48, "${:02X}", a.peek(0xFB));
     }
 
     #[test]
