@@ -125,6 +125,13 @@ of the path – by place, not by time; rules above it override it (dodges). At a
 plays on in time to the end of that stretch of the path, then leaves the joystick to the rules below it – put \
 simple fallback rules there (run right, hop every second); its condition should keep it off title and menu screens.
 
+The goal is always the highest score, not only survival. Staying alive with blind fire or sweeping is a start, \
+not the end: once dodging works, add rules that go for points – line up with targets (move toward the nearest \
+enemy's X or Y when no danger is close, fire when one is in line), collect what gives points, finish stages \
+quickly. Find where the enemies are (`motion` with agent_too, `watch` on the sprite registers to reach the game's \
+object tables) and use them in conditions. Compare variants with `practice` scored by the game's score plus lives \
+× a large number, and keep the one that scores more.
+
 How to work:
 0. If the player hands you the game without playing (rules in control, nothing recorded by the player), don't \
 wait for them: start the game yourself and learn from your own rules' play.
