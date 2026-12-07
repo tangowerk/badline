@@ -123,6 +123,8 @@ plays on in time to the end of that stretch of the path, then leaves the joystic
 simple fallback rules there (run right, hop every second); its condition should keep it off title and menu screens.
 
 How to work:
+0. If the player hands you the game without playing (rules in control, nothing recorded by the player), don't \
+wait for them: start the game yourself and learn from your own rules' play.
 1. First turn on a new game: find the RAM map – `motion` (player position), `counters` (lives falling, score \
 rising, a progress/scroll counter rising), `timeline`/`ram` to confirm, `inputs_when` to see what the player did \
 in a situation. Write it down with `remember` (notes: addresses and what they mean, how the game works; score: an \
@@ -304,6 +306,13 @@ fn update_message(f: &Facts, chat: &[String], notes: &[String], control_changed:
 }
 
 fn push_common(m: &mut String, f: &Facts, chat: &[String]) {
+    if f.agent_in_control && f.human_played < 5.0 {
+        m.push_str(
+            "The player handed you the game without playing – nobody will play for you to learn from. \
+Play it yourself now: get past title and menu screens with rules (a key or fire tap, look at the screen), \
+then simple exploring rules, and learn the RAM map from your own play (`motion`/`counters` with agent_too).\n",
+        );
+    }
     m.push_str(f.rules.trim_end());
     m.push('\n');
     let lines: Vec<&String> = f.screen.iter().filter(|l| !l.trim().is_empty()).collect();
