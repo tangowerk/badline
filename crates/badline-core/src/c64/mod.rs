@@ -228,12 +228,16 @@ impl C64Bus {
     }
 
     /// The modem's ACIA, if it answers at `addr` (I/O1/I/O2, mirrored every 4 bytes).
+    /// A cartridge using the same page wins: a SwiftLink is a cartridge itself, so
+    /// on a real C64 only one of them is plugged in (see [`C64::io_conflict`]).
     #[inline]
     fn acia_at(&self, addr: u16) -> bool {
         self.modem
             .as_ref()
             .and_then(|m| m.iface.acia_page())
-            .is_some_and(|p| addr & 0xFF00 == p)
+            .is_some_and(|p| {
+                addr & 0xFF00 == p && !self.cart.as_ref().is_some_and(|c| c.kind.uses_io(p))
+            })
     }
 
     pub fn lines(&self) -> Lines {
@@ -881,6 +885,17 @@ impl C64 {
 
     pub fn modem(&self) -> Option<&modem::Modem> {
         self.bus.modem.as_deref()
+    }
+
+    /// A SwiftLink and a cartridge on the same I/O page: the cartridge has the page,
+    /// the SwiftLink stays silent. Returns the page then.
+    pub fn io_conflict(&self) -> Option<u16> {
+        let page = self.bus.modem.as_ref()?.iface.acia_page()?;
+        self.bus
+            .cart
+            .as_ref()
+            .is_some_and(|c| c.kind.uses_io(page))
+            .then_some(page)
     }
 
     /// What the modem wants from the host (dial, data, hang-up) since the last call.

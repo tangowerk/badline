@@ -63,6 +63,27 @@ impl CartKind {
         })
     }
 
+    /// Whether the cartridge answers on the I/O page at `page` ($DE00 = I/O1,
+    /// $DF00 = I/O2): bank registers, I/O ROM or RAM.
+    pub fn uses_io(self, page: u16) -> bool {
+        let io1 = page == 0xDE00;
+        match self {
+            CartKind::Normal => false,
+            CartKind::SimonsBasic
+            | CartKind::Ocean
+            | CartKind::FunPlay
+            | CartKind::C64gs
+            | CartKind::Dinamic
+            | CartKind::MagicDesk => io1,
+            CartKind::SuperGames => !io1,
+            CartKind::EpyxFastload
+            | CartKind::EasyFlash
+            | CartKind::RetroReplay
+            | CartKind::ActionReplay
+            | CartKind::FinalCartridge3 => true,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             CartKind::Normal => "Normal",

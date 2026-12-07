@@ -407,6 +407,43 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// Look for a bare program name on `PATH`, then where installers put Claude Code
+/// (`~/.local/bin`, `~/.claude/local`, npm's global bin): a desktop session's
+/// `PATH` often lacks the user's own folders. Paths and unknown names stay as given.
+fn find_program(name: &str) -> PathBuf {
+    let given = PathBuf::from(name);
+    if given.components().count() != 1 {
+        return given;
+    }
+    let exe = if cfg!(windows) {
+        vec![format!("{name}.exe"), format!("{name}.cmd")]
+    } else {
+        vec![name.to_string()]
+    };
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(h) = home.map(PathBuf::from) {
+        dirs.extend([
+            h.join(".local/bin"),
+            h.join(".claude/local"),
+            h.join(".npm-global/bin"),
+            h.join("AppData/Roaming/npm"),
+        ]);
+    }
+    if cfg!(target_os = "macos") {
+        dirs.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ]);
+    }
+    dirs.iter()
+        .flat_map(|d| exe.iter().map(move |e| d.join(e)))
+        .find(|p| p.is_file())
+        .unwrap_or(given)
+}
+
 impl Coach {
     /// Start the coach. `dir` = working folder for the process and its files (the
     /// agent memory folder).
@@ -415,7 +452,8 @@ impl Coach {
         let (tx, rx) = channel();
         let proc = match &backend {
             Backend::Claude { program, model } => {
-                let mut c = Command::new(program);
+                let exe = find_program(program);
+                let mut c = Command::new(&exe);
                 c.args([
                     "-p",
                     "--input-format",
@@ -444,9 +482,13 @@ impl Coach {
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped());
-                let mut child = c
-                    .spawn()
-                    .map_err(|e| format!("cannot start {program}: {e}"))?;
+                let mut child = c.spawn().map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => format!(
+                        "cannot find {program}: install Claude Code or set INPUT → AI \
+                             AGENT → Agent command"
+                    ),
+                    _ => format!("cannot start {program}: {e}"),
+                })?;
                 let stdin = child.stdin.take().expect("piped");
                 spawn_readers(&mut child, tx.clone(), true);
                 Proc::Stream { child, stdin }
@@ -997,6 +1039,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn program_found_in_home_bin() {
+        // Paths and names that exist nowhere stay as given.
+        assert_eq!(find_program("/x/y/claude"), PathBuf::from("/x/y/claude"));
+        assert_eq!(
+            find_program("no-such-program-badline"),
+            PathBuf::from("no-such-program-badline")
+        );
+        // `sh` is on every Unix PATH.
+        #[cfg(unix)]
+        assert!(find_program("sh").is_absolute());
+    }
+
+    #[test]
     fn stream_costs_become_per_turn() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("badline-coach-s-{}", std::process::id()));
@@ -1018,7 +1073,18 @@ mod tests {
             program: prog.to_string_lossy().into_owned(),
             model: None,
         };
-        let mut c = Coach::start(backend, &ep, &dir).unwrap();
+        // A test thread forking while the script was still open for writing makes
+        // exec fail with "Text file busy" for a moment: retry.
+        let mut tries = 0;
+        let mut c = loop {
+            match Coach::start(backend.clone(), &ep, &dir) {
+                Err(e) if e.contains("busy") && tries < 50 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                r => break r.unwrap(),
+            }
+        };
         let mut costs = Vec::new();
         for msg in ["one", "two"] {
             c.send(msg).unwrap();

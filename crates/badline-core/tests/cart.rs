@@ -107,6 +107,26 @@ fn ocean_banks_through_the_bus() {
 }
 
 #[test]
+fn cartridge_wins_its_io_page_over_a_swiftlink() {
+    use badline_core::c64::modem::Interface;
+    let Some(roms) = load_roms() else { return };
+    let mut m = C64::new(roms);
+    let chips = (0..4u16)
+        .map(|b| (b, 0x8000, rom8k(&MARK, 0xB0 + b as u8)))
+        .collect();
+    plug(&mut m, &crt(5, false, true, chips));
+    m.set_modem(Some(Interface::SwiftLinkDe));
+    assert_eq!(m.io_conflict(), Some(0xDE00));
+    m.run_cycles(200_000);
+    use badline_core::cpu::Bus;
+    m.bus.write(0xDE00, 2);
+    assert_eq!(m.bus.peek(0x8100), 0xB2, "the bank register still answers");
+    // A SwiftLink on $DF00 does not collide with an Ocean cartridge.
+    m.set_modem(Some(Interface::SwiftLinkDf));
+    assert_eq!(m.io_conflict(), None);
+}
+
+#[test]
 fn magic_desk_switches_itself_off() {
     let Some(roms) = load_roms() else { return };
     let mut m = C64::new(roms);

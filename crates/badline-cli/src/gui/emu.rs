@@ -1955,6 +1955,24 @@ impl Emu {
     /// Answer an MCP request on the running machine: lend it to the MCP state,
     /// take it back (a tool may have replaced it), re-apply the GUI's audio setup
     /// and restart the pacing (the call took real time).
+    /// A SwiftLink on the cartridge's I/O page is silent (the cartridge wins, like
+    /// on a real C64 with one expansion port): say so.
+    fn note_io_conflict(&self) {
+        if let Some(page) = self.c64.io_conflict() {
+            let cart = self
+                .c64
+                .bus
+                .cart
+                .as_ref()
+                .map_or("the cartridge", |c| c.kind.name());
+            self.shared.notice(format!(
+                "SwiftLink ${page:04X} silent: {cart} uses that I/O page (MACHINE → Modem: \
+                 off or SwiftLink ${:04X})",
+                page ^ 0x0100
+            ));
+        }
+    }
+
     /// The embedded MCP state (made on first use).
     fn ensure_mcp(&mut self) {
         if self.mcp.is_none() {
@@ -2477,6 +2495,7 @@ impl Emu {
                     self.c64.set_modem(iface);
                     self.net.reset();
                     self.modem_sfx.clear();
+                    self.note_io_conflict();
                 }
                 Ok(())
             }
@@ -2923,6 +2942,7 @@ impl Emu {
         if let Some(mut c) = cart {
             c.reset(0);
             self.c64.bus.set_cartridge(Some(*c));
+            self.note_io_conflict();
         }
         self.c64.set_sid_model(self.setup.sid);
         self.c64.set_vic_model(self.wanted_model());
