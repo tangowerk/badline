@@ -334,9 +334,65 @@ pub struct RuleState {
     pub fired: u64,
 }
 
+/// The bytes rules read as `[addr]@n`: their values at the last frames' evaluations
+/// (oldest first, at most the deepest `n` per address).
+#[derive(Clone, Debug, Default)]
+struct Past {
+    bytes: Vec<(u16, u8, std::collections::VecDeque<u8>)>,
+}
+
+impl Past {
+    /// For `rules`, keeping what is already known of the same addresses.
+    fn for_rules(rules: &RuleSet, old: &Past) -> Past {
+        let mut want: std::collections::BTreeMap<u16, u8> = std::collections::BTreeMap::new();
+        for r in &rules.rules {
+            for (a, n) in r.when.past_reads() {
+                let d = want.entry(a).or_default();
+                *d = (*d).max(n);
+            }
+        }
+        Past {
+            bytes: want
+                .into_iter()
+                .map(|(a, n)| {
+                    let mut h = old
+                        .bytes
+                        .iter()
+                        .find(|b| b.0 == a)
+                        .map(|b| b.2.clone())
+                        .unwrap_or_default();
+                    while h.len() > n as usize {
+                        h.pop_front();
+                    }
+                    (a, n, h)
+                })
+                .collect(),
+        }
+    }
+
+    /// The byte `n` frames ago (as far back as known; now when nothing is known).
+    fn get(&self, c64: &C64, addr: u16, n: u8) -> u8 {
+        match self.bytes.iter().find(|b| b.0 == addr) {
+            Some((_, _, h)) if !h.is_empty() => h[h.len().saturating_sub(n as usize)],
+            _ => c64.bus.peek(addr),
+        }
+    }
+
+    fn push(&mut self, c64: &C64) {
+        for (a, n, h) in &mut self.bytes {
+            if h.len() == *n as usize {
+                h.pop_front();
+            }
+            h.push_back(c64.bus.peek(*a));
+        }
+    }
+}
+
 /// A rule set running on a machine, evaluated once per frame.
 #[derive(Clone, Debug, Default)]
 pub struct Reflexes {
+    /// History for `[addr]@n` in the rules.
+    past: Past,
     rules: RuleSet,
     state: Vec<RuleState>,
     /// VIC frame number the current output was evaluated for.
@@ -356,6 +412,7 @@ impl Reflexes {
         let state = vec![RuleState::default(); rules.rules.len()];
         Reflexes {
             follower: Follower::new(rules.path.clone()),
+            past: Past::for_rules(&rules, &Past::default()),
             rules,
             state,
             ..Reflexes::default()
@@ -390,6 +447,7 @@ impl Reflexes {
         if !same_path {
             self.follower = Follower::new(rules.path.clone());
         }
+        self.past = Past::for_rules(&rules, &self.past);
         self.rules = rules;
         self.state = state;
     }
@@ -424,10 +482,12 @@ impl Reflexes {
         let mut out = Output::default();
         let mut claimed = [0u8; 2];
         self.active.clear();
+        let past = &self.past;
+        let fires = |c: &Cond| c.value_past(c64, &|a, n| past.get(c64, a, n)) != 0;
         for (i, rule) in self.rules.rules.iter().enumerate() {
             let st = &mut self.state[i];
             if rule.follow {
-                if !rule.when.eval(c64) {
+                if !fires(&rule.when) {
                     continue;
                 }
                 let Some((port, bits)) = self.follower.next(c64) else {
@@ -445,7 +505,7 @@ impl Reflexes {
                 continue;
             }
             if st.on == 0 {
-                if !rule.when.eval(c64) {
+                if !fires(&rule.when) {
                     continue;
                 }
                 st.on = rule.hold;
@@ -469,6 +529,7 @@ impl Reflexes {
                 out.matrix[k.col as usize] |= 1 << k.row;
             }
         }
+        self.past.push(c64);
         self.output = out;
         out
     }
@@ -816,6 +877,35 @@ mod tests {
 
     fn machine() -> C64 {
         C64::new(Roms::blank())
+    }
+
+    #[test]
+    fn rules_see_bytes_of_earlier_frames() {
+        use crate::machine::Machine;
+        let mut m = machine();
+        // Fires while $02 rose by 6 or more over the last 3 frames.
+        let set = RuleSet::parse("up: [$02] - [$02]@3 >= 6 => joy2 right").unwrap();
+        let mut r = Reflexes::new(set.clone());
+        let mut fired = Vec::new();
+        for (f, v) in [0u8, 1, 2, 3, 6, 9, 12, 12, 12, 12].into_iter().enumerate() {
+            m.poke(0x02, v);
+            fired.push((f, r.evaluate(&m).joy[1] != 0));
+        }
+        // Frame 4: 6 - 1 = 5; frame 5: 9 - 2 = 7; … frame 8: 12 - 9 = 3.
+        let on: Vec<usize> = fired.iter().filter(|x| x.1).map(|x| x.0).collect();
+        assert_eq!(on, [5, 6, 7]);
+        // The history follows the machine copy and survives a rule change.
+        let mut c = r.clone();
+        c.set_rules(RuleSet::parse("up: [$02]@1 == 12 => joy2 right").unwrap());
+        m.poke(0x02, 0);
+        assert_ne!(c.evaluate(&m).joy[1], 0);
+        // Outside the agent's rules @n reads the byte now.
+        let cond = Cond::parse("[$02]@3").unwrap();
+        assert_eq!(cond.value(&m), 0);
+        assert!(Cond::parse("[$02 + A]@3").is_err());
+        assert!(Cond::parse("[$02]@0").is_err());
+        assert!(Cond::parse("[$02]@51").is_err());
+        assert_eq!(Cond::parse("[$02 + 1]@2").unwrap().past_reads(), [(3, 2)]);
     }
 
     #[test]

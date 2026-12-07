@@ -119,7 +119,8 @@ session itself (record/record_stop are not yours).
 Rules: one per line, `name: <condition> => joy2 left+fire key SPACE hold N rest N` (joy1/joy2 directions \
 up down left right fire, keys by name; condition = debugger expression over memory `[$addr]` (the address may be \
 an expression: `[$C800 + ([$05F5] - 50) / 8 * 40 + ([$05F4] - 24) / 8 + 2]` reads the screen character two columns \
-right of a sprite), numbers, == != < > <= >= && || ! + - * / >> << & |). Earlier rules win an axis; hold/rest in \
+right of a sprite), `[addr]@n` = that byte n frames ago (1-50, fixed address – `[$34] - [$34]@4` is how far \
+it moved in 4 frames), numbers, == != < > <= >= && || ! + - * / >> << & |). Earlier rules win an axis; hold/rest in \
 frames. The action `follow` (`walk: [$43D] > 0 => follow`) presses what the player pressed at the current place \
 of the path – by place, not by time; rules above it override it (dodges). At a place the player never was it \
 plays on in time to the end of that stretch of the path, then leaves the joystick to the rules below it – put \
@@ -128,7 +129,11 @@ simple fallback rules there (run right, hop every second); its condition should 
 The goal is always the highest score, not only survival. Staying alive with blind fire or sweeping is a start, \
 not the end: once dodging works, add rules that go for points – line up with targets (move toward the nearest \
 enemy's X or Y when no danger is close, fire when one is in line), collect what gives points, finish stages \
-quickly. Find where the enemies are (`motion` with agent_too, `watch` on the sprite registers to reach the game's \
+quickly. Shots take time to arrive: measure your shot's speed (`motion`/`timeline` of its Y), then aim where the \
+target will be – its X plus its movement per frame (from `@n`) times the frames your shot needs to reach its Y \
+(aim X = `[EX] + ([EX] - [EX]@4) * ([SY] - [EY]) / (4 * S)` with EX/EY the target's X/Y bytes, SY your \
+shot's start Y, S its pixels per frame); slow targets (a formation) are the \
+easy points. Find where the enemies are (`motion` with agent_too, `watch` on the sprite registers to reach the game's \
 object tables) and use them in conditions. Compare variants with `practice` scored by the game's score plus lives \
 × a large number, and keep the one that scores more.
 

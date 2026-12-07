@@ -605,17 +605,25 @@ fn above(s: u8, base: u8) -> i8 {
 /// (byte through the CPU view, side-effect free), numbers (`$hex`, `%bin`, decimal),
 /// flags `N V B D I Z C` (0/1). Operators: `== != < > <= >=`, `&` (bit and), `| + - *`,
 /// `/` (integer division, by 0 gives 0), `>> <<` (shifts), `&& ||`, `!`, parentheses. Example: `A == $20 && [$D012] > 100`.
+/// `[addr]@n` = the byte n frames ago (fixed address, n = 1..=[`MAX_PAST`]): only
+/// agent rules keep that history ([`value_past`](Cond::value_past)); everywhere else
+/// it reads the byte as it is now.
 #[derive(Clone, Debug)]
 pub struct Cond {
     pub text: String,
     expr: Expr,
 }
 
+/// Deepest `[addr]@n` in frames.
+pub const MAX_PAST: u8 = 50;
+
 #[derive(Clone, Debug)]
 enum Expr {
     Num(i64),
     Reg(Reg),
     Mem(Box<Expr>),
+    /// `[addr]@n`: the byte `n` frames ago.
+    Past(u16, u8),
     Not(Box<Expr>),
     Bin(Box<Expr>, BinOp, Box<Expr>),
 }
@@ -683,20 +691,52 @@ impl Cond {
 
     /// The expression's value (conditions are 0/1; `[$FB] + [$FC] * 256` is a number).
     pub fn value(&self, c64: &C64) -> i64 {
-        eval(&self.expr, &|a| c64.bus.peek(a), &|r| reg_value(r, c64))
+        let mem = |a| c64.bus.peek(a);
+        eval(&self.expr, &mem, &|r| reg_value(r, c64), &|a, _| mem(a))
+    }
+
+    /// Value with `[addr]@n` read through `past(addr, n)` (the caller keeps the
+    /// history, see [`past_reads`](Self::past_reads)).
+    pub fn value_past(&self, c64: &C64, past: &dyn Fn(u16, u8) -> u8) -> i64 {
+        eval(
+            &self.expr,
+            &|a| c64.bus.peek(a),
+            &|r| reg_value(r, c64),
+            past,
+        )
     }
 
     /// Value over a plain 64 KiB RAM image (`[addr]` = RAM byte; registers, raster
     /// position and flags read 0) – for recorded sessions that keep RAM only.
     pub fn value_ram(&self, ram: &[u8]) -> i64 {
-        eval(&self.expr, &|a| ram[a as usize], &|_| 0)
+        eval(&self.expr, &|a| ram[a as usize], &|_| 0, &|a, _| {
+            ram[a as usize]
+        })
+    }
+
+    /// Every `[addr]@n` in the expression: `(addr, n)`.
+    pub fn past_reads(&self) -> Vec<(u16, u8)> {
+        fn walk(e: &Expr, out: &mut Vec<(u16, u8)>) {
+            match e {
+                Expr::Past(a, n) => out.push((*a, *n)),
+                Expr::Mem(a) | Expr::Not(a) => walk(a, out),
+                Expr::Bin(a, _, b) => {
+                    walk(a, out);
+                    walk(b, out);
+                }
+                Expr::Num(_) | Expr::Reg(_) => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.expr, &mut out);
+        out
     }
 
     /// Whether the expression reads only memory (no registers or raster position).
     pub fn memory_only(&self) -> bool {
         fn walk(e: &Expr) -> bool {
             match e {
-                Expr::Num(_) => true,
+                Expr::Num(_) | Expr::Past(..) => true,
                 Expr::Reg(_) => false,
                 Expr::Mem(a) | Expr::Not(a) => walk(a),
                 Expr::Bin(a, _, b) => walk(a) && walk(b),
@@ -721,14 +761,20 @@ fn reg_value(r: Reg, c64: &C64) -> i64 {
     }
 }
 
-fn eval(e: &Expr, mem: &dyn Fn(u16) -> u8, reg: &dyn Fn(Reg) -> i64) -> i64 {
+fn eval(
+    e: &Expr,
+    mem: &dyn Fn(u16) -> u8,
+    reg: &dyn Fn(Reg) -> i64,
+    past: &dyn Fn(u16, u8) -> u8,
+) -> i64 {
     match e {
         Expr::Num(n) => *n,
         Expr::Reg(r) => reg(*r),
-        Expr::Mem(a) => mem(eval(a, mem, reg) as u16) as i64,
-        Expr::Not(a) => (eval(a, mem, reg) == 0) as i64,
+        Expr::Mem(a) => mem(eval(a, mem, reg, past) as u16) as i64,
+        Expr::Past(a, n) => past(*a, *n) as i64,
+        Expr::Not(a) => (eval(a, mem, reg, past) == 0) as i64,
         Expr::Bin(a, op, b) => {
-            let (x, y) = (eval(a, mem, reg), eval(b, mem, reg));
+            let (x, y) = (eval(a, mem, reg, past), eval(b, mem, reg, past));
             match op {
                 BinOp::Or => (x != 0 || y != 0) as i64,
                 BinOp::And => (x != 0 && y != 0) as i64,
@@ -765,7 +811,7 @@ fn tokenize(s: &str) -> Result<Vec<String>, String> {
         if ["==", "!=", "<=", ">=", "&&", "||", ">>", "<<"].contains(&two.as_str()) {
             out.push(two);
             i += 2;
-        } else if "<>()[]!&|+-*/=".contains(ch) {
+        } else if "<>()[]!&|+-*/=@".contains(ch) {
             out.push(if ch == '=' {
                 "==".into()
             } else {
@@ -878,6 +924,17 @@ impl Parser {
             if !self.eat("]") {
                 return Err("missing ']' in condition".into());
             }
+            if self.eat("@") {
+                let n = self
+                    .toks
+                    .get(self.at)
+                    .and_then(|t| t.parse::<u8>().ok())
+                    .filter(|n| (1..=MAX_PAST).contains(n))
+                    .ok_or(format!("'@' needs a frame count 1-{MAX_PAST}"))?;
+                self.at += 1;
+                let addr = constant(&e).ok_or("[addr]@n needs a fixed address")?;
+                return Ok(Expr::Past(addr as u16, n));
+            }
             return Ok(Expr::Mem(Box::new(e)));
         }
         let Some(t) = self.toks.get(self.at).cloned() else {
@@ -916,6 +973,26 @@ impl Parser {
         };
         num.map(Expr::Num)
             .ok_or_else(|| format!("unknown value '{t}' in condition"))
+    }
+}
+
+/// The value of an expression without memory or registers.
+fn constant(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Num(n) => Some(*n),
+        Expr::Bin(..) | Expr::Not(_) => {
+            let none = |_| 0;
+            fn pure(e: &Expr) -> bool {
+                match e {
+                    Expr::Num(_) => true,
+                    Expr::Not(a) => pure(a),
+                    Expr::Bin(a, _, b) => pure(a) && pure(b),
+                    _ => false,
+                }
+            }
+            pure(e).then(|| eval(e, &none, &|_| 0, &|_, _| 0))
+        }
+        _ => None,
     }
 }
 
