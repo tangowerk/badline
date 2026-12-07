@@ -1012,6 +1012,11 @@ impl Sid {
         }
     }
 
+    /// Output sample rate (0 = not collecting).
+    pub fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+
     /// Start (rate > 0) or stop (0) collecting output samples at `rate` Hz.
     pub fn set_sample_rate(&mut self, rate: u32) {
         self.rate = rate;

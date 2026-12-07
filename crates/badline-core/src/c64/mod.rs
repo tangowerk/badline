@@ -2,6 +2,7 @@
 //!
 //! SID: digital part in [`sid`] (M6a/M6b), 6581 filter in [`sid_filter`] (M6c).
 
+pub mod agent;
 pub mod cart;
 pub mod cia;
 pub mod datasette;
@@ -1235,6 +1236,11 @@ impl C64 {
                 self.typer = None;
             }
         }
+    }
+
+    /// SID output sample rate (0 = no audio collected).
+    pub fn audio_rate(&self) -> u32 {
+        self.bus.sid.sample_rate()
     }
 
     /// Start (rate > 0) or stop (0) collecting SID output samples at `rate` Hz.
