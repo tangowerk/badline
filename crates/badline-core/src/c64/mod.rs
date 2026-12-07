@@ -23,6 +23,7 @@ pub mod sid_filter;
 pub mod sid_output;
 mod traps;
 pub mod vic;
+pub mod wic64;
 
 use crate::cpu::{Bus, Cpu};
 use crate::drive::{self, DosRom, Drive, Iec};
@@ -91,6 +92,8 @@ pub struct C64Bus {
     pub modem: Option<Box<modem::Modem>>,
     /// The modem's ACIA or the cartridge (freeze button, FC3 register) pulls NMI.
     modem_nmi: bool,
+    /// WiC64 on the user port (#61).
+    pub wic64: Option<Box<wic64::Wic64>>,
     /// One C64 cycle in drive time base units (PAL/NTSC, follows the VIC model; not
     /// saved, see [`C64::apply_clock`]).
     cycle_units: u64,
@@ -150,6 +153,7 @@ impl C64Bus {
             tape_next: u64::MAX,
             modem: None,
             modem_nmi: false,
+            wic64: None,
             cycle_units: drive::C64_CYCLE_UNITS,
             iec_toggles: 0,
         };
@@ -163,6 +167,7 @@ impl C64Bus {
     /// of its own.
     pub(crate) fn tape_sync(&mut self) {
         let modem = self.modem.as_ref().map_or(u64::MAX, |m| m.next);
+        let modem = self.wic64.as_ref().map_or(modem, |w| modem.min(w.next()));
         let armed = self.cart.as_ref().is_some_and(|c| c.freeze_armed);
         self.tape_next = if armed {
             0
@@ -201,7 +206,24 @@ impl C64Bus {
             self.cia2.sync(now);
             self.cia2.flag();
         }
+        if let Some(w) = &mut self.wic64
+            && w.service(now)
+        {
+            self.cia2.sync(now);
+            self.cia2.flag();
+        }
         self.tape_sync();
+    }
+
+    /// PC2 pulse after a $DD01 access with `pins` on port B: the WiC64's strobe.
+    #[cold]
+    #[inline(never)]
+    fn wic64_strobe(&mut self, pins: u8) {
+        let pa2 = self.cia2.pa_out() & 0x04 != 0;
+        if let Some(w) = &mut self.wic64 {
+            w.strobe(self.now, pins, pa2);
+            self.tape_sync();
+        }
     }
 
     /// The modem's ACIA, if it answers at `addr` (I/O1/I/O2, mirrored every 4 bytes).
@@ -408,11 +430,20 @@ impl C64Bus {
             (1, 0) => Some(self.cia1_pins().0),
             (1, 1) => Some(self.cia1_pins().1),
             (2, 0) => Some(self.cia2_pa_pins()),
-            (2, 1) => self
-                .modem
-                .as_ref()
-                .filter(|m| m.iface == modem::Interface::Userport)
-                .map(|m| self.cia2.peek_at(1, self.now) & m.pb_pins()),
+            (2, 1) => {
+                let modem = self
+                    .modem
+                    .as_ref()
+                    .filter(|m| m.iface == modem::Interface::Userport)
+                    .map(|m| m.pb_pins());
+                let wic = self.wic64.as_ref().map(|w| w.pb_pins());
+                match (modem, wic) {
+                    (None, None) => None,
+                    (a, b) => {
+                        Some(self.cia2.peek_at(1, self.now) & a.unwrap_or(0xFF) & b.unwrap_or(0xFF))
+                    }
+                }
+            }
             _ => None,
         }
     }
@@ -491,7 +522,11 @@ impl C64Bus {
                         self.tape_sync();
                     }
                 } else {
-                    self.cia2.write(reg, value)
+                    self.cia2.write(reg, value);
+                    if reg & 0x0F == 1 && self.wic64.is_some() {
+                        let pins = self.cia_port(2, 1).unwrap_or(0xFF);
+                        self.wic64_strobe(pins);
+                    }
                 }
             }
             _ if self.acia_at(addr) => {
@@ -614,6 +649,9 @@ impl C64Bus {
                 self.sync_drives_read();
             }
             if let Some(v) = self.cia_port(cia, reg) {
+                if cia == 2 && reg & 0x0F == 1 {
+                    self.wic64_strobe(v);
+                }
                 return v;
             }
             return if cia == 1 {
@@ -875,6 +913,35 @@ impl C64 {
         let now = self.cpu.cycles;
         if let Some(m) = &mut self.bus.modem {
             m.carrier_lost(now);
+        }
+        self.bus.tape_sync();
+    }
+
+    /// Plug a WiC64 into the user port (`false` pulls it).
+    pub fn set_wic64(&mut self, on: bool) {
+        self.bus.wic64 = on.then(|| Box::new(wic64::Wic64::new()));
+        self.bus.tape_sync();
+    }
+
+    /// Host side of the WiC64: the request waiting for an answer.
+    pub fn wic64_pending(&self) -> Option<&wic64::Request> {
+        self.bus.wic64.as_ref().and_then(|w| w.pending())
+    }
+
+    /// Host side of the WiC64: anything else on the module at the current cycle
+    /// (reboot, dropped request, timeouts); `None` without a WiC64.
+    pub fn wic64_host<R>(&mut self, f: impl FnOnce(&mut wic64::Wic64, u64) -> R) -> Option<R> {
+        let now = self.cpu.cycles;
+        let r = self.bus.wic64.as_deref_mut().map(|w| f(w, now));
+        self.bus.tape_sync();
+        r
+    }
+
+    /// Host side of the WiC64: answer request `id` now.
+    pub fn wic64_respond(&mut self, id: u64, r: wic64::Response) {
+        let now = self.cpu.cycles;
+        if let Some(w) = &mut self.bus.wic64 {
+            w.respond(id, r, now);
         }
         self.bus.tape_sync();
     }
@@ -1316,6 +1383,7 @@ impl C64 {
             tape_next,
             modem,
             modem_nmi,
+            wic64,
             cycle_units: _,
             iec_toggles: _,
         } = bus;
@@ -1361,6 +1429,9 @@ impl C64 {
                 modem.field(s);
                 modem_nmi.field(s);
             });
+        }
+        if s.format() >= 9 {
+            s.chunk(*b"WIC6", |s| wic64.field(s));
         }
     }
 }

@@ -624,6 +624,7 @@ impl App {
                     modem: self.cfg.modem.interface(),
                     phonebook: self.cfg.modem.phonebook.clone(),
                     modem_sound: self.cfg.modem.sound,
+                    wic64: self.cfg.wic64.plugged.then(|| self.cfg.wic64.settings()),
                     ports: [0, 1].map(|p| self.cfg.input.port_device(p)),
                 };
                 // An archive on the command line: its only medium starts, else the

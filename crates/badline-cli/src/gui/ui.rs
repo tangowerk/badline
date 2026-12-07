@@ -1114,6 +1114,13 @@ fn status_line(ctx: &egui::Context, cfg: &Config, v: &View) {
                                 ui.add_space(10.0);
                             }
                         }
+                        if let Some(w) = v.status.wic64.as_ref().filter(|w| w.active) {
+                            led(ui, 1.0, 8.0);
+                            let host: String =
+                                w.host.as_deref().unwrap_or("").chars().take(32).collect();
+                            ui.label(f(format!("WiC64 {host}")));
+                            ui.add_space(10.0);
+                        }
                         if let Some(m) = v.message.filter(|_| !cfg.video.osd) {
                             ui.add(
                                 egui::Label::new(RichText::new(m).color(th::warn()).size(12.0))

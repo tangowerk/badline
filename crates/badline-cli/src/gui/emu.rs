@@ -187,6 +187,8 @@ pub struct Status {
     pub program: Option<String>,
     /// Modem (`None` = not attached).
     pub modem: Option<ModemStatus>,
+    /// WiC64 (`None` = not plugged in).
+    pub wic64: Option<Wic64Status>,
     /// Run-ahead frames in use (automatic or fixed).
     pub run_ahead: u32,
     /// Automatic run-ahead: level measured for the running program (to store).
@@ -271,6 +273,16 @@ pub struct ModemStatus {
     pub link: crate::modem_net::Link,
     /// Bytes sent / received on this connection.
     pub bytes: (u64, u64),
+}
+
+/// Snapshot of the WiC64.
+#[derive(Clone, Debug)]
+pub struct Wic64Status {
+    pub settings: crate::wic64_net::Settings,
+    /// A transfer or network request is running.
+    pub active: bool,
+    /// Host of the last network request.
+    pub host: Option<String>,
 }
 
 /// Snapshot of the datasette.
@@ -407,6 +419,10 @@ pub enum Cmd {
     OpenT64(PathBuf, usize),
     /// Autostart the badline terminal (#78) with this phone book.
     Terminal(Vec<crate::modem_net::Entry>),
+    /// WiC64 plugged in with these settings, or pulled (`None`).
+    Wic64(Option<crate::wic64_net::Settings>),
+    /// Plug the WiC64 in, restart and load the portal from its server.
+    Wic64Portal(crate::wic64_net::Settings),
     /// Put a TAP image into the datasette (no reset).
     InsertTape(PathBuf),
     /// Insert an empty tape that will be saved as this file.
@@ -590,6 +606,8 @@ pub struct Setup {
     pub modem: Option<badline_core::c64::modem::Interface>,
     pub phonebook: Vec<crate::modem_net::Entry>,
     pub modem_sound: bool,
+    /// WiC64 (#61) settings when plugged in.
+    pub wic64: Option<crate::wic64_net::Settings>,
 }
 
 /// What sits in a drive slot, carried across power cycles.
@@ -702,6 +720,10 @@ pub struct Emu {
     scope_tick: u32,
     /// Network side of the modem and its pending sound samples.
     net: crate::modem_net::NetModem,
+    /// WiC64 host side (#61).
+    wic: crate::wic64_net::NetWic64,
+    /// Portal download running (Start portal).
+    portal: Option<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
     modem_sfx: std::collections::VecDeque<f32>,
     rewinding: bool,
     rewind_t: Instant,
@@ -744,6 +766,7 @@ impl Emu {
         let replay_seconds = setup.replay_seconds;
         let (ahead_auto, ahead_titles) = (setup.run_ahead_auto, setup.run_ahead_titles.clone());
         let phonebook = setup.phonebook.clone();
+        let wic64 = setup.wic64.clone();
         let latency = latency_samples(super::sound::PREFERRED_RATE);
         let audio = Audio::open(latency);
         let rate = audio.rate;
@@ -825,6 +848,10 @@ impl Emu {
             scope: None,
             scope_tick: 0,
             net: crate::modem_net::NetModem::new(phonebook),
+            wic: crate::wic64_net::NetWic64::new(
+                wic64.unwrap_or_else(crate::wic64_net::Settings::generate),
+            ),
+            portal: None,
             modem_sfx: std::collections::VecDeque::new(),
             rewinding: false,
             rewind_t: Instant::now(),
@@ -1202,6 +1229,27 @@ impl Emu {
             {
                 self.modem_sfx
                     .extend(crate::modem_net::cue_sound(&cue, self.audio.rate));
+            }
+        }
+        if self.c64.bus.wic64.is_some() || self.wic.busy() {
+            for e in self.wic.pump(&mut self.c64) {
+                if e == crate::wic64_net::Event::Settings {
+                    self.setup.wic64 = Some(self.wic.settings.clone());
+                }
+            }
+        }
+        if let Some(rx) = &self.portal {
+            match rx.try_recv() {
+                Ok(Ok(prg)) => {
+                    self.portal = None;
+                    self.start_prg("WiC64 portal", prg);
+                }
+                Ok(Err(e)) => {
+                    self.portal = None;
+                    self.shared.notice(format!("WiC64 portal: {e}"));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(_) => self.portal = None,
             }
         }
         if self.warp {
@@ -1616,6 +1664,11 @@ impl Emu {
                 .filter(|_| self.setup.detect.on && self.setup.detect.joystick)
                 .and_then(|i| i.port),
             proposal: self.ident.as_ref().and_then(|i| i.pending.map(|p| p.0)),
+            wic64: self.c64.bus.wic64.as_ref().map(|w| Wic64Status {
+                settings: self.wic.settings.clone(),
+                active: w.active() || self.wic.busy(),
+                host: self.wic.host.clone(),
+            }),
             modem: self.c64.modem().map(|m| ModemStatus {
                 iface: m.iface.name(),
                 baud: m.baud,
@@ -2017,20 +2070,7 @@ impl Emu {
                 .open(&path)
                 .map_err(|e| format!("{}: {e}", path.display())),
             Cmd::Terminal(book) => {
-                self.program = Some("badline terminal".into());
-                self.model_override = None;
-                self.shared.message.lock().unwrap().take();
-                self.autostart = Some(Autostart {
-                    file: Some(AutoFile::Prg(crate::terminal::prg(&book))),
-                    load_cmd: None,
-                    typing: Vec::new(),
-                    deadline: AUTOSTART_MAX_CYCLES,
-                    tape: TapeStage::None,
-                });
-                self.power_cycle();
-                self.c64.bus.input.release_all();
-                self.c64.bus.input.restore = false;
-                self.update_warp();
+                self.start_prg("badline terminal", crate::terminal::prg(&book));
                 Ok(())
             }
             Cmd::Insert(dev, path) => self
@@ -2208,6 +2248,36 @@ impl Emu {
             }
             Cmd::Binmon(ev) => {
                 self.binmon_event(ev);
+                Ok(())
+            }
+            Cmd::Wic64(s) => {
+                let was = self.setup.wic64.is_some();
+                if let Some(s) = &s {
+                    self.wic.settings = s.clone();
+                }
+                self.setup.wic64 = s;
+                if was != self.setup.wic64.is_some() {
+                    self.c64.set_wic64(!was);
+                    self.wic.reset();
+                }
+                Ok(())
+            }
+            Cmd::Wic64Portal(s) => {
+                self.wic.settings = s.clone();
+                self.setup.wic64 = Some(s);
+                // The real loader fetches menue.prg over the WiC64 and runs it;
+                // badline fetches it on the host and starts it on a fresh C64.
+                let url = "http://x.wic64.net/menue.prg".to_string();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let r = ureq::get(&url)
+                        .call()
+                        .map_err(|e| e.to_string())
+                        .and_then(|mut r| r.body_mut().read_to_vec().map_err(|e| e.to_string()));
+                    let _ = tx.send(r);
+                });
+                self.portal = Some(rx);
+                self.shared.notice("WiC64: loading the portal".to_string());
                 Ok(())
             }
             Cmd::Inspector(on) => {
@@ -2558,6 +2628,24 @@ impl Emu {
         }
     }
 
+    /// Power cycle and autostart a program badline brings along (terminal, portal).
+    fn start_prg(&mut self, name: &str, prg: Vec<u8>) {
+        self.program = Some(name.into());
+        self.model_override = None;
+        self.shared.message.lock().unwrap().take();
+        self.autostart = Some(Autostart {
+            file: Some(AutoFile::Prg(prg)),
+            load_cmd: None,
+            typing: Vec::new(),
+            deadline: AUTOSTART_MAX_CYCLES,
+            tape: TapeStage::None,
+        });
+        self.power_cycle();
+        self.c64.bus.input.release_all();
+        self.c64.bus.input.restore = false;
+        self.update_warp();
+    }
+
     /// Fresh machine with the configured drives; disks stay where they were.
     fn power_cycle(&mut self) {
         self.rewind.clear();
@@ -2566,8 +2654,11 @@ impl Emu {
         let cart = self.c64.bus.cart.take();
         // So does the datasette with its tape and keys.
         let tape = self.c64.take_tape();
-        // And the modem with its connection.
+        // And the modem with its connection. The WiC64 is powered by the user port:
+        // it restarts with the C64.
         let modem = self.c64.take_modem();
+        self.c64.set_wic64(false);
+        self.wic.reset();
         *self.c64 = C64::new(self.setup.roms.clone());
         self.auto_ahead.cancel();
         self.c64.put_tape(tape);
@@ -2576,6 +2667,9 @@ impl Emu {
         } else {
             self.c64.set_modem(self.setup.modem);
             self.net.reset();
+        }
+        if self.setup.wic64.is_some() {
+            self.c64.set_wic64(true);
         }
         if let Some(mut c) = cart {
             c.reset(0);

@@ -29,3 +29,4 @@ pub mod testprogs;
 pub mod timing;
 pub mod update;
 pub mod util;
+pub mod wic64_net;

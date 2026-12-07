@@ -276,6 +276,10 @@ impl Ui {
             cur,
         ) {
             cfg.modem.interface = ifaces[i].0.into();
+            if cfg.modem.interface == "userport" && cfg.wic64.plugged {
+                cfg.wic64.plugged = false;
+                self.emu(Cmd::Wic64(None));
+            }
             self.modem_changed(cfg);
         }
         if let Some(m) = &v.status.modem {
@@ -325,6 +329,98 @@ impl Ui {
         ) {
             menu.open(Sub::PhoneBook);
         }
+        self.wic64_section(r, cfg, v);
+    }
+
+    fn wic64_section(&mut self, r: &mut Rows, cfg: &mut Config, v: &View) {
+        r.section("WIC64");
+        if let Some(on) = r.toggle(
+            "WiC64",
+            "The WiFi module on the user port: WiC64 programs and its portal load \
+             programs, chat and read news over the internet (HTTP and TCP, the host's \
+             network is its WiFi). Takes the user port from a user-port modem.",
+            cfg.wic64.plugged,
+        ) {
+            cfg.wic64.plugged = on;
+            if on && cfg.modem.interface == "userport" {
+                cfg.modem.interface = "off".into();
+                self.modem_changed(cfg);
+            }
+            let s = cfg.wic64.settings();
+            self.emu(Cmd::Wic64(on.then_some(s)));
+            self.config();
+        }
+        if let Some(w) = &v.status.wic64 {
+            let state = match (&w.host, w.active) {
+                (Some(h), true) => format!("busy · {h}"),
+                (_, true) => "busy".into(),
+                (Some(h), false) => format!("idle · last {h}"),
+                (None, false) => "idle".into(),
+            };
+            r.info("Module", &state);
+            // Programs set the server, time zone and token: keep them.
+            if (
+                w.settings.token.as_str(),
+                w.settings.server.as_str(),
+                w.settings.gmt_offset,
+            ) != (
+                cfg.wic64.token.as_str(),
+                cfg.wic64.server.as_str(),
+                cfg.wic64.gmt_offset,
+            ) {
+                cfg.wic64.update(&w.settings);
+                self.config();
+            }
+        }
+        if r.action(
+            "Start portal",
+            "Plugs the WiC64 in, restarts the C64 and loads the WiC64 portal from \
+             x.wic64.net (login, programs, news, chat).",
+            "",
+        ) {
+            if cfg.modem.interface == "userport" {
+                cfg.modem.interface = "off".into();
+                self.modem_changed(cfg);
+            }
+            cfg.wic64.plugged = true;
+            let s = cfg.wic64.settings();
+            self.config();
+            self.guarded(
+                v.status,
+                &[],
+                false,
+                false,
+                Pending::Emu(Cmd::Wic64Portal(s)),
+            );
+            if self.prompt.is_none() {
+                self.open = false;
+            }
+        }
+        r.info(
+            "MAC address",
+            if cfg.wic64.mac.is_empty() {
+                "(made when plugged in)"
+            } else {
+                &cfg.wic64.mac
+            },
+        );
+        let mut token = cfg.wic64.token.clone();
+        if r.text(
+            "Security token",
+            "Appended to the MAC in portal requests (%mac) – the portal's login identity. \
+             The portal sets it itself; enter a real WiC64's token to take over its \
+             account.",
+            &mut token,
+            "(none)",
+        ) {
+            cfg.wic64.token = token.trim().to_string();
+            if cfg.wic64.plugged {
+                let s = cfg.wic64.settings();
+                self.emu(Cmd::Wic64(Some(s)));
+            }
+            self.config();
+        }
+        r.info("Server", &cfg.wic64.server);
     }
 
     fn modem_changed(&mut self, cfg: &Config) {

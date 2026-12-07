@@ -205,6 +205,10 @@ enum Cmd {
         /// opens a TCP (telnet) connection while the run lasts.
         #[arg(long, value_parser = ["userport", "swiftlink", "swiftlink-df"])]
         modem: Option<String>,
+        /// WiC64 on the user port (#61): programs reach the network over HTTP/TCP
+        /// while the run lasts (the emulation waits for each network answer).
+        #[arg(long, conflicts_with = "modem")]
+        wic64: bool,
         /// Resume from a savestate (.bls) instead of booting: the state holds the whole
         /// machine incl. ROMs, disks, cartridge and tape, so the machine setup options
         /// are refused. --prg/--type/--cycles and the --save-* options work as usual
@@ -562,6 +566,7 @@ fn main() -> ExitCode {
             ideal_tape,
             save_tap,
             modem,
+            wic64,
             load_state,
             save_state,
             save_snapshot_crt,
@@ -615,6 +620,7 @@ fn main() -> ExitCode {
                     modem: modem
                         .as_deref()
                         .and_then(badline_core::c64::modem::Interface::from_name),
+                    wic64,
                     load_state,
                     save_state,
                     save_snapshot_crt,
@@ -911,6 +917,7 @@ struct DiskOpts {
     ideal_tape: bool,
     save_tap: Option<PathBuf>,
     modem: Option<badline_core::c64::modem::Interface>,
+    wic64: bool,
     load_state: Option<PathBuf>,
     save_state: Option<PathBuf>,
     save_snapshot_crt: Option<PathBuf>,
@@ -948,6 +955,9 @@ fn c64(
     if disk.modem.is_some() {
         m.set_modem(disk.modem);
     }
+    if disk.wic64 {
+        m.set_wic64(true);
+    }
     let mut typed = text.map(|t| t.replace("\\n", "\n")).unwrap_or_default();
     if let Some((path, entry)) = prg {
         let data = if path.to_ascii_lowercase().ends_with(".t64") {
@@ -981,7 +991,10 @@ fn c64(
         }
         None => None,
     };
-    if wav.is_none() && net.is_none() && rec.is_none() {
+    let mut wic = m.bus.wic64.is_some().then(|| {
+        badline_cli::wic64_net::NetWic64::new(badline_cli::wic64_net::Settings::generate())
+    });
+    if wav.is_none() && net.is_none() && rec.is_none() && wic.is_none() {
         m.run_cycles(cycles);
     } else {
         let rate = wav.map_or(badline_cli::record::AUDIO_RATE, |(_, r)| r);
@@ -1015,6 +1028,21 @@ fn c64(
             if let Some(net) = &mut net {
                 for note in net.pump(&mut m) {
                     eprintln!("{note}");
+                }
+            }
+            if let Some(w) = &mut wic {
+                // Network answers take real time; the run waits for them (at full
+                // speed a C64 program's timeout would expire first).
+                loop {
+                    for e in w.pump(&mut m) {
+                        if let badline_cli::wic64_net::Event::Network(h) = e {
+                            eprintln!("wic64: {h}");
+                        }
+                    }
+                    if !w.busy() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             }
         }

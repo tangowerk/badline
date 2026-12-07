@@ -31,8 +31,8 @@ bytemuck = { version = "1", features = ["derive"], optional = true }
 gilrs = { version = "0.11", optional = true }
 serde = { workspace = true, optional = true }
 toml = { version = "1", optional = true }
-# Local date/time of saved states (M14 S2).
-chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+# Local date/time of saved states (M14 S2), WiC64 clock (#61).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Updater (#129): tar.gz release archives.
 flate2 = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
@@ -76,7 +76,7 @@ objc2-core-graphics = { version = "0.3", optional = true, default-features = fal
 
 [features]
 default = ["gui"]
-gui = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:cpal", "dep:pollster", "dep:bytemuck", "dep:gilrs", "dep:serde", "dep:toml", "dep:chrono", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols", "dep:rustix", "dep:libc", "dep:windows", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-core-foundation", "dep:objc2-core-graphics"]
+gui = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit", "dep:cpal", "dep:pollster", "dep:bytemuck", "dep:gilrs", "dep:serde", "dep:toml", "dep:wayland-client", "dep:wayland-backend", "dep:wayland-protocols", "dep:rustix", "dep:libc", "dep:windows", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-core-foundation", "dep:objc2-core-graphics"]
 
 [dev-dependencies]
 # Tests build 7z archives.

@@ -71,7 +71,10 @@ files named or marked NTSC (or PAL) start on that machine, and it suggests paddl
 a light pen, keys on the pad or a real 1541 when the program needs them (Alt+Y /
 Alt+N). Everything is remembered per program – recognised by its content, so a
 disk you saved a highscore to stays the same program; MEDIA → "Running" shows it
-and forgets it. Nothing is looked up online. The picture is
+and forgets it. Nothing is looked up online. A *WiC64* (MACHINE → WiC64, or `--wic64`
+on the command line) puts the WiFi module on the user port: its portal ("Start
+portal"), WiC64 programs and demos load, post and chat over the host's internet
+connection. The picture is
 scaled sharply at the PAL pixel aspect or stretched to 4:3 (`--integer-scale`,
 `--crop visible|full|window|smart`; *smart* zooms onto the screen plus whatever the
 program draws into the border and follows it smoothly). CRT looks (VIDEO tab or

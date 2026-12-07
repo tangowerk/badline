@@ -560,6 +560,54 @@ fn default_phonebook() -> Vec<crate::modem_net::Entry> {
     .collect()
 }
 
+/// WiC64 (#61): plugged in or not and what its flash holds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wic64Config {
+    pub plugged: bool,
+    /// "AA:BB:CC:DD:EE:FF"; generated once (locally administered) when empty.
+    pub mac: String,
+    /// Security token appended to `%mac` (the portal's login identity).
+    pub token: String,
+    pub server: String,
+    /// GMT offset in seconds (set by the C64 programs' time zone menus).
+    pub gmt_offset: i32,
+}
+
+impl Default for Wic64Config {
+    fn default() -> Self {
+        Wic64Config {
+            plugged: false,
+            mac: String::new(),
+            token: String::new(),
+            server: crate::wic64_net::DEFAULT_SERVER.into(),
+            gmt_offset: 0,
+        }
+    }
+}
+
+impl Wic64Config {
+    /// The module's settings; generates the MAC on first use (then save the config).
+    pub fn settings(&mut self) -> crate::wic64_net::Settings {
+        let mut s = crate::wic64_net::Settings::generate();
+        match crate::wic64_net::Settings::parse_mac(&self.mac) {
+            Some(m) => s.mac = m,
+            None => self.mac = s.mac_string(),
+        }
+        s.token = self.token.clone();
+        s.server = self.server.clone();
+        s.gmt_offset = self.gmt_offset;
+        s
+    }
+
+    /// Take over what the module changed (server, time zone, token).
+    pub fn update(&mut self, s: &crate::wic64_net::Settings) {
+        self.token = s.token.clone();
+        self.server = s.server.clone();
+        self.gmt_offset = s.gmt_offset;
+    }
+}
+
 impl ModemConfig {
     pub fn interface(&self) -> Option<badline_core::c64::modem::Interface> {
         badline_core::c64::modem::Interface::from_name(&self.interface)
@@ -583,6 +631,7 @@ pub struct Config {
     pub audio: AudioConfig,
     pub drives: DrivesConfig,
     pub modem: ModemConfig,
+    pub wic64: Wic64Config,
     /// ROM directory chosen in the ROM dialog (else the usual lookup).
     pub roms: Option<PathBuf>,
     /// Most recent first.

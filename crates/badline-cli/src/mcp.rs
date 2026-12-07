@@ -149,6 +149,8 @@ pub struct State {
     telemetry: Option<TelemetryFn>,
     /// Network side of the modem (headless only; the GUI pumps its own).
     net: crate::modem_net::NetModem,
+    /// Network side of the WiC64 (headless only).
+    wic: crate::wic64_net::NetWic64,
     /// Debug API (#134): watchpoints, raster breakpoints, conditions, history.
     dbg: badline_core::c64::debug::Debugger,
 }
@@ -174,6 +176,7 @@ impl State {
             slots: std::collections::BTreeMap::new(),
             telemetry: None,
             net: crate::modem_net::NetModem::new(Vec::new()),
+            wic: crate::wic64_net::NetWic64::new(crate::wic64_net::Settings::generate()),
             dbg: Default::default(),
         }
     }
@@ -608,11 +611,69 @@ impl State {
                 eprintln!("{n}");
             }
         }
+        self.pump_wic64();
+    }
+
+    /// Headless: answer the WiC64's requests; network answers are waited for (the
+    /// machine does not run while the host works, so no C64 timeout expires).
+    fn pump_wic64(&mut self) {
+        if self.telemetry.is_some() {
+            return;
+        }
+        let Mach::C64(m) = &mut self.m else { return };
+        if m.bus.wic64.is_none() {
+            return;
+        }
+        let start = std::time::Instant::now();
+        loop {
+            for e in self.wic.pump(m) {
+                if let crate::wic64_net::Event::Network(h) = e {
+                    eprintln!("wic64: {h}");
+                }
+            }
+            if !self.wic.busy() || start.elapsed() > std::time::Duration::from_secs(60) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// `run` with a WiC64: in slices, answering its requests in between.
+    fn run_with_wic64(&mut self, a: &Value) -> Result<String, String> {
+        use badline_core::machine::StopReason;
+        let max = a
+            .get("max_cycles")
+            .map(num)
+            .transpose()?
+            .unwrap_or(10_000_000)
+            .min(MAX_RUN_CYCLES);
+        let mut left = max;
+        let stop = loop {
+            let Mach::C64(m) = &mut self.m else {
+                unreachable!()
+            };
+            let start = m.cpu.cycles;
+            let stop = m.run(left.min(200_000));
+            left = left.saturating_sub(m.cpu.cycles - start);
+            self.pump_wic64();
+            if stop != StopReason::CycleLimit || left == 0 {
+                break stop;
+            }
+        };
+        let m = self.m.c64()?;
+        Ok(format!("stop: {stop}\n{}", util::regs_line(&m.cpu)))
     }
 
     fn call_tool(&mut self, name: &str, a: &Value) -> Result<String, String> {
         let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
         // Machine-specific tools first.
+        if name == "run"
+            && self.telemetry.is_none()
+            && let Mach::C64(m) = &self.m
+            && m.bus.wic64.is_some()
+        {
+            return self.run_with_wic64(a);
+        }
         match name {
             "display" => {
                 let t = self
@@ -1184,6 +1245,44 @@ impl State {
                         )
                     }
                 });
+            }
+            "wic64" => {
+                let m = self.m.c64()?;
+                if let Some(on) = a.get("plug").and_then(Value::as_bool) {
+                    if on && m.modem().is_some_and(|md| md.iface.acia_page().is_none()) {
+                        return Err(
+                            "the user port holds the modem (modem interface=off first)".into()
+                        );
+                    }
+                    m.set_wic64(on);
+                    self.wic.reset();
+                }
+                if let Some(t) = a.get("token").and_then(Value::as_str) {
+                    self.wic.settings.token = t.to_string();
+                }
+                let m = self.m.c64()?;
+                let Some(w) = &m.bus.wic64 else {
+                    return Ok("no WiC64\n".into());
+                };
+                let s = &self.wic.settings;
+                return Ok(format!(
+                    "WiC64 on the user port: MAC {}, server {}, GMT offset {} s, {}; {} bytes to the module, {} from it{}\n",
+                    s.mac_string(),
+                    s.server,
+                    s.gmt_offset,
+                    if w.active() {
+                        "transfer running"
+                    } else {
+                        "idle"
+                    },
+                    w.received,
+                    w.sent,
+                    match (&self.wic.host, self.telemetry.is_some()) {
+                        (_, true) => "; network: handled by the GUI".to_string(),
+                        (Some(h), _) => format!("; last host {h}"),
+                        (None, _) => String::new(),
+                    }
+                ));
             }
             "tape" => {
                 use badline_core::c64::datasette::{Button, TapeConfig};
@@ -2034,6 +2133,8 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"eject":{"type":"boolean"},"freeze":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"}}}},
         {"name":"modem","description":"C64 modem (#77): interface = off | userport (RS-232 on the user port, KERNAL OPEN 2,2 / terminal programs, 300-2400 baud, the rate follows the program's AT) | swiftlink (6551 ACIA at $DE00, NMI, up to 38400) | swiftlink-df ($DF00). Hayes commands: ATDT host:port opens a TCP/telnet connection (port 23 if missing), +++ / ATH hang up. Data flows between tool calls (run cycles to let it arrive). Returns interface, rate, carrier and the connection.",
          "inputSchema":{"type":"object","properties":{"interface":{"type":"string","enum":["off","userport","swiftlink","swiftlink-df"]}}}},
+        {"name":"wic64","description":"C64 WiC64 (#61): the WiFi module on the user port. plug=true/false plugs it in or pulls it (not together with a user-port modem); token sets the security token appended to %mac (portal identity). Programs then reach the network over HTTP and TCP (headless: the emulation waits for each network answer). Returns MAC, server, time zone, transfer state and the last host.",
+         "inputSchema":{"type":"object","properties":{"plug":{"type":"boolean"},"token":{"type":"string"}}}},
         {"name":"tape","description":"C64 datasette (C2N): press = play | record | stop | ffwd | rewind (keys are interlocked, stop releases); blank=true inserts an empty tape (for SAVE with record), eject=true removes the tape, rewind_start=true winds back to the start at once; save=path writes the tape incl. recordings as TAP v1 (overwrite=true for an existing file); ideal=true/false switches the motor ramps and wow & flutter off/on (default on). Always returns key, motor, position/length and counter. Insert an image with load_file(.tap).",
          "inputSchema":{"type":"object","properties":{"press":{"type":"string","enum":["play","record","stop","ffwd","rewind"]},"blank":{"type":"boolean"},"eject":{"type":"boolean"},"rewind_start":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"},"ideal":{"type":"boolean"}}}},
         {"name":"audio","description":"C64: run `seconds` (default 5) and record the SID output as a mono 16-bit WAV at `rate` Hz (default 48000) to `path` (default /tmp/badline-audio.wav); returns peak/RMS level.",

@@ -26,7 +26,8 @@ pub const MAGIC: [u8; 8] = *b"BLSTATE\x1a";
 /// 6: modem (#77, chunk `MODM`).
 /// 7: joystick extra buttons on the POT lines (`PotDevice::Buttons`, M25).
 /// 8: cartridge freeze (`Cartridge::nmi`, Retro Replay `frozen`/`ar` – #135).
-pub const FORMAT_VERSION: u32 = 8;
+/// 9: WiC64 (#61, chunk `WIC6`).
+pub const FORMAT_VERSION: u32 = 9;
 /// Oldest format that still loads; fields added since read as their default
 /// (see [`Snap::format`]).
 pub const MIN_FORMAT_VERSION: u32 = 2;
