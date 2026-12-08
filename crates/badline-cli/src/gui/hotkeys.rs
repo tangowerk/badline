@@ -72,14 +72,10 @@ pub enum Hot {
     PrevTune,
     MiniPlayer,
     Visuals,
-    /// AI agent panel on / off (#109).
-    AgentPanel,
-    /// Hand control to the AI agent's rules (#109; any input takes it back).
-    AgentHandBack,
 }
 
 impl Hot {
-    pub const ALL: [Hot; 49] = [
+    pub const ALL: [Hot; 47] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -105,8 +101,6 @@ impl Hot {
         Hot::PrevTune,
         Hot::MiniPlayer,
         Hot::Visuals,
-        Hot::AgentPanel,
-        Hot::AgentHandBack,
         Hot::DisplaySetup,
         Hot::Bfi,
         Hot::Telemetry,
@@ -162,8 +156,6 @@ impl Hot {
             Hot::Degauss => "degauss",
             Hot::Hitboxes => "hitboxes",
             Hot::Inspector => "inspector",
-            Hot::AgentPanel => "agent_panel",
-            Hot::AgentHandBack => "agent_hand_back",
             Hot::Accept => "accept",
             Hot::Decline => "decline",
             Hot::Freeze => "freeze",
@@ -226,8 +218,6 @@ impl Hot {
             Hot::MiniPlayer => "Jukebox mini player on / off",
             Hot::Visuals => "Music visuals on / off",
             Hot::Inspector => "inspector (debugger, memory, graphics, cheats) on / off",
-            Hot::AgentPanel => "AI agent panel on / off",
-            Hot::AgentHandBack => "hand control to the AI agent",
             Hot::Accept => "accept the detection's suggestion",
             Hot::Decline => "decline the detection's suggestion",
             Hot::Freeze => {
@@ -283,8 +273,6 @@ impl Hot {
             Hot::Degauss => (&[], ""),
             Hot::Hitboxes => (&["Alt+H"], ""),
             Hot::Inspector => (&["Alt+I"], ""),
-            Hot::AgentPanel => (&["Alt+E"], ""),
-            Hot::AgentHandBack => (&["Alt+K"], ""),
             Hot::Accept => (&["Alt+Y"], ""),
             Hot::Decline => (&["Alt+N"], ""),
             Hot::Freeze => (&["Alt+Z"], ""),

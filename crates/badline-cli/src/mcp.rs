@@ -40,18 +40,15 @@ pub fn serve(listen: &str, roms_dir: PathBuf) -> Result<(), String> {
         }
     };
     let mut state = State::new(m, roms_dir);
-    http_loop(&server, None, |body| state.handle_http(body));
+    http_loop(&server, |body| state.handle_http(body));
     Ok(())
 }
 
 /// MCP endpoint whose requests are answered elsewhere (the GUI's emulation thread,
 /// [`State::embedded`]): `handle` gets the POST body and returns the response.
 /// `listen` may use port 0 (a free port is picked); the bound address is returned.
-/// With `token`, only requests carrying `Authorization: Bearer <token>` get through
-/// (the coach's private endpoint, #109).
 pub fn serve_with(
     listen: &str,
-    token: Option<String>,
     handle: impl FnMut(&str) -> HttpResponse + Send + 'static,
 ) -> Result<std::net::SocketAddr, String> {
     let server = Server::http(listen).map_err(|e| format!("bind {listen}: {e}"))?;
@@ -59,43 +56,17 @@ pub fn serve_with(
         .server_addr()
         .to_ip()
         .ok_or_else(|| format!("bind {listen}: not an IP address"))?;
-    if token.is_none() {
-        eprintln!("badline MCP server on http://{addr}/mcp (GUI machine)");
-    }
+    eprintln!("badline MCP server on http://{addr}/mcp (GUI machine)");
     let mut handle = handle;
     std::thread::Builder::new()
         .name("mcp".into())
-        .spawn(move || http_loop(&server, token.as_deref(), &mut handle))
+        .spawn(move || http_loop(&server, &mut handle))
         .map_err(|e| e.to_string())?;
     Ok(addr)
 }
 
-/// A random bearer token for a private endpoint (from the OS's hashed randomness).
-pub fn new_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    (0..4)
-        .map(|i| {
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u64(i);
-            h.write_u128(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0),
-            );
-            format!("{:016x}", h.finish())
-        })
-        .collect()
-}
-
-fn http_loop(server: &Server, token: Option<&str>, mut handle: impl FnMut(&str) -> HttpResponse) {
+fn http_loop(server: &Server, mut handle: impl FnMut(&str) -> HttpResponse) {
     for mut req in server.incoming_requests() {
-        let authorized = token.is_none_or(|t| {
-            req.headers().iter().any(|h| {
-                h.field.equiv("Authorization")
-                    && h.value.as_str().strip_prefix("Bearer ") == Some(t)
-            })
-        });
         let origin_ok = req
             .headers()
             .iter()
@@ -109,8 +80,6 @@ fn http_loop(server: &Server, token: Option<&str>, mut handle: impl FnMut(&str) 
         let path = req.url().split('?').next().unwrap_or("").to_string();
         let resp = if !origin_ok {
             Response::from_string("forbidden origin").with_status_code(403)
-        } else if !authorized {
-            Response::from_string("unauthorized").with_status_code(401)
         } else if path != "/mcp" {
             Response::from_string("not found").with_status_code(404)
         } else {
@@ -213,8 +182,6 @@ pub struct State {
     wic: crate::wic64_net::NetWic64,
     /// Debug API (#134): watchpoints, raster breakpoints, conditions, history.
     dbg: badline_core::c64::debug::Debugger,
-    /// AI agent (#109): recording, study, rules, practice.
-    pub agent: crate::agent::Session,
 }
 
 /// An in-memory savestate with the host directories its virtual drives write back to.
@@ -241,7 +208,6 @@ impl State {
             net: crate::modem_net::NetModem::new(Vec::new()),
             wic: crate::wic64_net::NetWic64::new(crate::wic64_net::Settings::generate()),
             dbg: Default::default(),
-            agent: Default::default(),
         }
     }
 
@@ -287,11 +253,6 @@ impl State {
     }
 
     /// The machine after the call (a new one if a tool replaced it).
-    /// The MCP session id (for responses made outside [`handle_http`](Self::handle_http)).
-    pub fn session_id(&self) -> &str {
-        &self.session
-    }
-
     pub fn give_back(&mut self) -> Option<Box<C64>> {
         match std::mem::replace(&mut self.m, Mach::Bare(new_bare())) {
             Mach::C64(c) => Some(c),
@@ -357,13 +318,6 @@ impl State {
                 self.pump_modem();
                 let r = if name == "screenshot" {
                     self.screenshot(&args)
-                } else if name == "agent" {
-                    let r = match self.m.c64() {
-                        Ok(m) => crate::agent::tool_content(&mut self.agent, m, &args),
-                        Err(e) => Err(e),
-                    };
-                    self.after_tool(name, &args);
-                    r
                 } else {
                     self.call_tool(name, &args)
                         .map(|text| json!([{"type":"text","text":text}]))
@@ -746,26 +700,7 @@ impl State {
     }
 
     fn call_tool(&mut self, name: &str, a: &Value) -> Result<String, String> {
-        let res = self.call_tool_inner(name, a);
-        self.after_tool(name, a);
-        res
-    }
-
-    /// The agent's recording after a tool call: note new input, or restart it when
-    /// the tool changed the machine otherwise.
-    fn after_tool(&mut self, name: &str, a: &Value) {
-        if self.agent.recording()
-            && let Mach::C64(m) = &self.m
-        {
-            if changes_outside_input(name, a) {
-                self.agent.restart(
-                    m,
-                    &format!("tool '{name}' changed the machine outside its input"),
-                );
-            } else {
-                self.agent.observe(m);
-            }
-        }
+        self.call_tool_inner(name, a)
     }
 
     fn call_tool_inner(&mut self, name: &str, a: &Value) -> Result<String, String> {
@@ -1165,27 +1100,6 @@ impl State {
                 let addr = opt_addr(a, "address")?;
                 let is_prg = path.to_ascii_lowercase().ends_with(".prg");
                 let mut out = String::new();
-                // The agent's memory per game (#109): identify the medium like the GUI.
-                if !path.to_ascii_lowercase().ends_with(".sid")
-                    && let Ok(data) = std::fs::read(&path)
-                {
-                    let name = std::path::Path::new(&path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    let medium = crate::medium::identify(&name, &data, None);
-                    let game = crate::agent::Game::load(
-                        &crate::coach::memory_dir(),
-                        &medium.fingerprint,
-                        &medium.name,
-                    );
-                    if self.agent.set_game(Some(game)) {
-                        out.push_str(&format!(
-                            "agent: {} known from earlier sessions – rules restored (agent memory)\n",
-                            medium.name
-                        ));
-                    }
-                }
                 if path.to_ascii_lowercase().ends_with(".sid") {
                     let m = self.m.c64()?;
                     let data = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
@@ -1332,10 +1246,6 @@ impl State {
             "debug" => {
                 let m = self.m.c64()?;
                 return debug_tool(&mut self.dbg, m, a);
-            }
-            "agent" => {
-                let m = self.m.c64()?;
-                return crate::agent::tool(&mut self.agent, m, a);
             }
             "cart" => {
                 let m = self.m.c64()?;
@@ -1557,12 +1467,10 @@ impl State {
                     for &k in &tap {
                         m.bus.input.set_key(k, true);
                     }
-                    self.agent.observe(m);
                     m.run_cycles(hold);
                     for &k in &tap {
                         m.bus.input.set_key(k, false);
                     }
-                    self.agent.observe(m);
                     m.run_cycles(hold);
                 }
                 let held: Vec<String> = m
@@ -1605,7 +1513,6 @@ impl State {
                     p => return Err(format!("joystick port must be 1 or 2, got {p}")),
                 }
                 if let Some(c) = a.get("cycles").map(num).transpose()? {
-                    self.agent.observe(m);
                     m.run_cycles(c.min(MAX_RUN_CYCLES));
                     if flag("release") {
                         if port == 1 {
@@ -1722,7 +1629,6 @@ impl State {
                 };
                 m.set_port_device(i, dev);
                 if let Some(c) = a.get("cycles").map(num).transpose()? {
-                    self.agent.observe(m);
                     m.run_cycles(c.min(MAX_RUN_CYCLES));
                 }
                 return Ok(format!(
@@ -1782,7 +1688,6 @@ impl State {
                     m.set_lightpen(Some(p));
                 }
                 if let Some(c) = a.get("cycles").map(num).transpose()? {
-                    self.agent.observe(m);
                     m.run_cycles(c.min(MAX_RUN_CYCLES));
                 }
                 let v = &m.bus.vic;
@@ -2095,7 +2000,7 @@ impl State {
 }
 
 /// A `load_file` tool call in an MCP request body: the file's path and the T64
-/// entry (the GUI identifies the medium like its own opens, #132/#109).
+/// entry (the GUI identifies the medium like its own opens, #132).
 pub fn load_file_call(body: &str) -> Option<(PathBuf, Option<usize>)> {
     let v: Value = serde_json::from_str(body).ok()?;
     if v.get("method").and_then(Value::as_str) != Some("tools/call") {
@@ -2120,32 +2025,6 @@ pub fn load_file_song(body: &str) -> u16 {
     v.pointer("/params/arguments/song")
         .and_then(Value::as_u64)
         .map_or(0, |s| s.min(u16::MAX as u64) as u16)
-}
-
-/// An `agent` tool call in an MCP request body: `(request id, arguments)` – the GUI
-/// answers some of them itself (#109: study questions on a worker thread, `play`
-/// as a hand over).
-pub fn agent_call(body: &str) -> Option<(Value, Value)> {
-    let v: Value = serde_json::from_str(body).ok()?;
-    if v.get("method").and_then(Value::as_str) != Some("tools/call") {
-        return None;
-    }
-    let params = v.get("params")?;
-    if params.get("name").and_then(Value::as_str) != Some("agent") {
-        return None;
-    }
-    let args = params.get("arguments").cloned().unwrap_or(json!({}));
-    Some((v.get("id").cloned().unwrap_or(Value::Null), args))
-}
-
-/// The response to a `tools/call` with this result (MCP content array, or an error).
-pub fn tool_response(id: Value, r: Result<Value, String>, session: &str) -> HttpResponse {
-    let result = match r {
-        Ok(c) => json!({"content":c}),
-        Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
-    };
-    json_response(&json!({"jsonrpc":"2.0","id":id,"result":result}), 200)
-        .with_header(header("Mcp-Session-Id", session))
 }
 
 fn json_response(v: &Value, status: u16) -> Response<std::io::Cursor<Vec<u8>>> {
@@ -2286,19 +2165,6 @@ fn debug_tool(
     Ok(out)
 }
 
-/// Whether a tool call changes the machine in ways a session recording (inputs only)
-/// cannot replay – the agent's recording restarts after it.
-fn changes_outside_input(name: &str, a: &Value) -> bool {
-    match name {
-        "display" | "screenshot" | "screen_text" | "read_memory" | "vic_state" | "sid_state"
-        | "get_registers" | "disassemble" | "frame_hash" | "hashtest" | "rip" | "breakpoints"
-        | "run" | "step" | "debug" | "joystick" | "keys" | "port_device" | "lightpen" | "agent"
-        | "audio" => false,
-        "state" => a.get("action").and_then(Value::as_str) == Some("load"),
-        _ => true,
-    }
-}
-
 fn num(v: &Value) -> Result<u64, String> {
     match v {
         Value::Number(n) => n.as_u64().ok_or_else(|| format!("invalid number: {n}")),
@@ -2363,10 +2229,10 @@ fn tool_list(gui: bool) -> Value {
              "inputSchema":{"type":"object","properties":{}}}
         ));
         tools.as_array_mut().unwrap().push(json!(
-            {"name":"gui","description":"The window's own actions (badline --mcp), without simulated keys – for shows and automation. Any of: hotkey = an action id as in the [hotkeys] config (e.g. cycle_crt, scope, hitboxes, inspector, agent_panel, fullscreen, record, save_replay, degauss, mini_player, music_visuals, next_tune, pause, warp, screenshot); menu = a tab (media, music, machine, video, audio, input, states, system) or open/close; inspector = cpu, memory, graphics, cheats or close; crt = off, 1084s, tv, pvm, soft; rewind_seconds = rewind that much emulated time (2.5× real time, runs in the background); agent = start, stop, hand_back, take_over, panel, close_panel; fullscreen, scope, spectrum, hitboxes, visuals, mini_player, status_line = true/false; notice = a text shown in the picture; video = start, stop or mark (a video like the record hotkey into the screenshot folder; video_window = true records the window as shown – menus, panels, CRT look – false the C64 picture alone, default from the VIDEO tab; mark writes the current recording time and label into <video>.marks.txt). Several keys in one call run in alphabetical key order – make separate calls when the order matters.",
+            {"name":"gui","description":"The window's own actions (badline --mcp), without simulated keys – for shows and automation. Any of: hotkey = an action id as in the [hotkeys] config (e.g. cycle_crt, scope, hitboxes, inspector, fullscreen, record, save_replay, degauss, mini_player, music_visuals, next_tune, pause, warp, screenshot); menu = a tab (media, music, machine, video, audio, input, states, system) or open/close; inspector = cpu, memory, graphics, cheats or close; crt = off, 1084s, tv, pvm, soft; rewind_seconds = rewind that much emulated time (2.5× real time, runs in the background); fullscreen, scope, spectrum, hitboxes, visuals, mini_player, status_line = true/false; notice = a text shown in the picture; video = start, stop or mark (a video like the record hotkey into the screenshot folder; video_window = true records the window as shown – menus, panels, CRT look – false the C64 picture alone, default from the VIDEO tab; mark writes the current recording time and label into <video>.marks.txt). Several keys in one call run in alphabetical key order – make separate calls when the order matters.",
              "inputSchema":{"type":"object","properties":{
                 "hotkey":{"type":"string"},"menu":{"type":"string"},"inspector":{"type":"string"},"crt":{"type":"string"},
-                "rewind_seconds":{"type":"number"},"agent":{"type":"string","enum":["start","stop","hand_back","take_over","panel","close_panel"]},
+                "rewind_seconds":{"type":"number"},
                 "fullscreen":{"type":"boolean"},"scope":{"type":"boolean"},"spectrum":{"type":"boolean"},"hitboxes":{"type":"boolean"},
                 "visuals":{"type":"boolean"},"mini_player":{"type":"boolean"},"status_line":{"type":"boolean"},"notice":{"type":"string"},
                 "video":{"type":"string","enum":["start","stop","mark"]},"video_window":{"type":"boolean"},"label":{"type":"string"}}}}
@@ -2435,8 +2301,6 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"max_cycles":{"type":["string","integer"]}}}},
         {"name":"debug","description":"C64 debugger (#134). action: 'list' (default) shows the breakpoints; 'add' sets one: kind = exec | read | write | access | raster, address (or from/to for a range; raster: line numbers), cond = condition (A X Y S P PC, LINE, CYC, flags N V B D I Z C, [addr] = memory byte, $hex %bin decimal, == != < > <= >= & | + - * && || ! ( ) – e.g. 'A == $20 && [$D012] > 100'), ignore = matches to skip, once = remove after the first stop; 'remove'/'enable'/'disable' with id; 'clear' removes all; 'run' runs until one hits (watchpoints stop after the accessing instruction, raster at the next instruction boundary; also trap/JAM/max_cycles, default 10M); 'step_into' (count), 'step_over' (a JSR runs until it returns), 'step_out' (until the current subroutine/handler returns) – all stop at breakpoints too; 'history' shows the last `count` (default 40, max 1000) instructions the debugger executed with cycle, raster line/cycle and registers (history_len sets how many are kept, default 10000); 'profile_start'/'profile_stop' switch the profiler (executions and cycles per instruction address while the debugger runs), 'profile' lists the top `count` (default 20) addresses by cycles. Runs under the debugger decode accesses per instruction and are slower than `run`; the plain `breakpoints`/`run` tools are separate.",
          "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove","enable","disable","clear","run","step_into","step_over","step_out","history","profile_start","profile_stop","profile"]},"kind":{"type":"string","enum":["exec","read","write","access","raster"]},"address":addr,"from":addr,"to":addr,"cond":{"type":"string"},"ignore":{"type":"integer"},"once":{"type":"boolean"},"id":{"type":"integer"},"count":{"type":["string","integer"]},"max_cycles":{"type":["string","integer"]},"history_len":{"type":"integer"}}}},
-        {"name":"agent","description":"AI agent (#109): learns a game from a recorded play session and plays it with rules that run every frame (real time; the model only writes and revises them). action: 'status' (default); 'record' starts recording the session at the current state (inputs from joystick/keys/port_device/lightpen and play are noted per cycle; tools that change the machine otherwise – write_memory, load_file, machine_reset, state load … – restart the recording); 'record_stop' drops it. Questions about the recording (frame numbers count from its start, 50 per second): 'motion' (top, agent_too) = RAM bytes that move with a joystick axis (player position; lag = frames until the move); 'counters' (top, max_changes) = bytes that rarely fall (lives, energy, time) or only rise (score) with their history; 'timeline' (address, max) = a byte's changes; 'ram' (frame, address, length) = RAM at a frame; 'inputs_when' (cond over [addr] only, port) = what the player pressed in frames where cond held. Rules: 'rules' shows them, 'set_rules' (rules = text, one per line: `name: <condition> => joy2 left+fire key SPACE hold N rest N`; condition as in debug incl. * / >> <<, abs/min/max, loops any|all|count(i, from, to, cond) and best(i, from, to, cond, key) = the i with the smallest key where cond holds (-1 none), and [addr]@n = that byte n frames ago (1-50, address from numbers and loop variables; only in rules); first rule to claim a joystick axis wins, fire/keys add up, hold = frames pressed after firing, rest = frames released afterwards (taps fire); the action `follow` instead plays the path: `walk: 1 => follow`). 'path' builds the player's way from the recording: place = expression for where in the game the player is (stage, scroll position, …: e.g. '[$43D] * 65536 + [$22] * 256 + [$21]'), port, during (only frames where it holds), lives (frames just before a fall of it are dropped: cut, default 100), from/to (frame range); a follow rule then presses, wherever the game is, what the player pressed at that place (by place, not by time; rules above it override it; at a place the player never was it plays on in time to the end of that stretch of the path, then leaves the joystick to the rules below it; a fresh follower starts at the nearest place; give it a condition that keeps it off title and menu screens); without place it shows the current path. 'deaths' (lives = expression, default the remembered one, place = default the path's, before = frames shown, max, port) = every fall of lives in the recording: how often per place, who played (player/agent), the inputs before each; 'look' (frame) = picture of a recorded frame (see what killed it). 'watch' replays a stretch of the recording on a copy (the game keeps running) under the debugger: kind = write (default) | read | access | exec, address (or from/to for a range), cond (as in debug), frame (start, default the last frames), frames (default 250), max (hits shown, default 6), before (instructions shown before each hit) – which code changes, reads or runs there, with registers: e.g. what decrements the lives byte shows the game's own death check. 'search' tries held moves where the rules fail, on copies in warp: start (recorded frame, default now = the running rules as they are – pick one shortly before a death), moves (default rules, right, up+right, none, up, left, up+left, right+fire; 'rules' = let the rules play those frames – wait for the right moment), lengths (frames, e.g. [4,8,14,20,30,40]), depth (moves per sequence, default 3), beam (default 6), after (frames the rules play on before judging, default 150), score (progress expression, default remembered), lives (a fall = dead); alive beats dead, then score; the best candidates are replayed the way the follow rule will play them once appended, the first that lives through its stretch and beats the rules alone is appended to the path (follow rules play it at its places from then on; apply=false only reports). 'play' (frames, default 250) runs the game with the rules in control and returns the screen (in the GUI's agent mode: hands control to the rules in real time instead). 'practice' tries rule sets on machine copies in warp on worker threads: variants (array of rule texts, default the current rules; each is a WHOLE rule set, \"\" = the current rules as a baseline; patch=true instead applies each on top of the current rules: a rule with a current rule's name replaces it in place, new names go first), starts (omit = now, a count = evenly spread over the recording as it is now – later calls pick other frames, so the result lists the frames to pass again – or frame numbers), repeats (1-8, default 1: each start also 1 s, 2 s … later – one start says little in a chaotic game; reports min/max and, per variant, on how many starts it beat variant 1), frames (default 1500), score (expression: value at the end minus at the start, e.g. '[$FE] * 1000 + [$FC]'; default = the remembered score), until (stop condition, e.g. game over), cores; calls estimated beyond ~45 s are refused (MCP clients time out) unless long=true. Memory per game (when the program on the machine is known): 'memory' shows the notes, score expression and rules kept from earlier sessions (rules are restored when the game starts and saved on every set_rules); 'remember' (append = text added to the end of the notes – the safe way to add a finding; notes = full replacement text, at most 8 KiB: RAM map, how the game works, what worked – refused when it would drop more than half of longer notes unless force=true; score = the score expression for practice; lives = an expression that falls on every lost life: default for deaths, and the agent host reports each fall) saves them; the path is kept too.",
-         "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","record","record_stop","motion","counters","timeline","ram","inputs_when","rules","set_rules","play","practice","path","search","deaths","look","watch","memory","remember"]},"kind":{"type":"string","enum":["write","read","access","exec"]},"moves":{"type":"array","items":{"type":"string"}},"lengths":{"type":"array","items":{"type":"integer"}},"depth":{"type":"integer"},"beam":{"type":"integer"},"after":{"type":"integer"},"start":{"type":"integer"},"apply":{"type":"boolean"},"before":{"type":"integer"},"place":{"type":"string"},"during":{"type":"string"},"lives":{"type":"string"},"cut":{"type":"integer"},"from":{"type":["string","integer"]},"to":{"type":["string","integer"]},"notes":{"type":"string"},"append":{"type":"string"},"force":{"type":"boolean"},"repeats":{"type":"integer"},"patch":{"type":"boolean"},"long":{"type":"boolean"},"top":{"type":"integer"},"agent_too":{"type":"boolean"},"max_changes":{"type":"integer"},"address":{"type":["string","integer"]},"max":{"type":"integer"},"frame":{"type":"integer"},"length":{"type":"integer"},"cond":{"type":"string"},"port":{"type":"integer","enum":[1,2]},"rules":{"type":"string"},"frames":{"type":"integer"},"variants":{"type":"array","items":{"type":"string"}},"starts":{"type":["integer","array"]},"score":{"type":"string"},"until":{"type":"string"},"cores":{"type":"integer"}}}},
         {"name":"breakpoints","description":"Add/remove/clear PC breakpoints; returns the list.",
          "inputSchema":{"type":"object","properties":{"add":{"type":"array","items":addr},"remove":{"type":"array","items":addr},"clear":{"type":"boolean"}}}},
         {"name":"disassemble","description":"Disassemble `count` instructions from address (default PC).",

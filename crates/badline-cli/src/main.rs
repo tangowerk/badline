@@ -63,13 +63,6 @@ struct GuiArgs {
     /// machine; default address 127.0.0.1:6502, another one as --binmon=ADDR.
     #[arg(long, value_name = "ADDR", num_args = 0..=1, require_equals = true, default_missing_value = badline_cli::binmon::DEFAULT_LISTEN)]
     binmon: Option<String>,
-    /// Start the AI agent at once (panel open, coach started) and give it control:
-    /// it plays from the start without a recording of your play.
-    #[arg(long)]
-    agent: bool,
-    /// With --agent: no coach – the agent plays its remembered rules only.
-    #[arg(long)]
-    no_coach: bool,
     /// Use this config file instead of the usual one.
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
@@ -500,34 +493,6 @@ enum Cmd {
         #[arg(long)]
         roms: Option<PathBuf>,
     },
-    /// Headless test stand for the AI agent's coach (#109): starts the game, gives
-    /// the coach (Claude Code or another CLI agent, logged in as you) a turn, lets its
-    /// rules play in warp, repeats. Prints what the coach does.
-    Coach {
-        file: PathBuf,
-        /// Coach turns to run.
-        #[arg(long, default_value_t = 2)]
-        turns: u32,
-        /// Game seconds the rules play between turns.
-        #[arg(long, default_value_t = 30.0)]
-        interval: f64,
-        /// Claude model (alias or id) for the Claude Code backend.
-        #[arg(long)]
-        model: Option<String>,
-        /// Other CLI agent instead of Claude Code: a shell command run per turn (turn
-        /// message on stdin; endpoint in $BADLINE_MCP_URL/$BADLINE_MCP_TOKEN, MCP
-        /// config file in $BADLINE_MCP_CONFIG, system prompt file in
-        /// $BADLINE_SYSTEM_PROMPT).
-        #[arg(long)]
-        command: Option<String>,
-        /// Memory folder (default: the data folder's `agent`).
-        #[arg(long)]
-        memory: Option<PathBuf>,
-        #[arg(long)]
-        screenshot: Option<PathBuf>,
-        #[arg(long)]
-        roms: Option<PathBuf>,
-    },
     /// Serve the MCP endpoint (streamable HTTP).
     Mcp {
         #[arg(long, default_value = "127.0.0.1:6464")]
@@ -557,8 +522,6 @@ fn gui(file: Option<PathBuf>, args: GuiArgs) -> Result<(), String> {
         integer_scale: args.integer_scale,
         mcp: args.mcp,
         binmon: args.binmon,
-        agent: args.agent,
-        no_coach: args.no_coach,
         config: args.config,
         no_save_config: args.no_save_config || args.demo,
         demo: args.demo,
@@ -914,30 +877,6 @@ fn main() -> ExitCode {
             file,
             warp,
         ),
-        Cmd::Coach {
-            file,
-            turns,
-            interval,
-            model,
-            command,
-            memory,
-            screenshot,
-            roms,
-        } => badline_cli::coach::headless(badline_cli::coach::HeadlessOptions {
-            file,
-            roms: roms::resolve_dir(roms.as_deref()),
-            backend: match command {
-                Some(c) => badline_cli::coach::Backend::Command(c),
-                None => badline_cli::coach::Backend::Claude {
-                    program: "claude".into(),
-                    model,
-                },
-            },
-            turns,
-            interval,
-            memory_dir: memory.unwrap_or_else(badline_cli::coach::memory_dir),
-            screenshot,
-        }),
         Cmd::Mcp { listen, roms } => {
             badline_cli::mcp::serve(&listen, roms::resolve_dir(roms.as_deref()))
         }
@@ -2307,7 +2246,7 @@ mod tests {
 
     #[test]
     fn mcp_without_value_leaves_the_file_alone() {
-        let c = Cli::try_parse_from(["badline", "--agent", "--mcp", "game.crt"]).unwrap();
+        let c = Cli::try_parse_from(["badline", "--mcp", "game.crt"]).unwrap();
         assert_eq!(c.file.as_deref(), Some(std::path::Path::new("game.crt")));
         assert_eq!(c.gui.mcp.as_deref(), Some("127.0.0.1:6464"));
         let c = Cli::try_parse_from(["badline", "--mcp=127.0.0.1:7000", "game.crt"]).unwrap();

@@ -2,7 +2,6 @@
 //!
 //! SID: digital part in [`sid`] (M6a/M6b), 6581 filter in [`sid_filter`] (M6c).
 
-pub mod agent;
 pub mod cart;
 pub mod cia;
 pub mod datasette;

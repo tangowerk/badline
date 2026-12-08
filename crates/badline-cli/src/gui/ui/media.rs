@@ -570,7 +570,7 @@ impl Ui {
         if r.action_on(
             "Forget",
             "Forgets the joystick port, machine and answers badline remembered for this \
-             program (it detects them again) and what the AI agent learned about it.",
+             program (it detects them again).",
             "",
             !m.lines.is_empty(),
         ) {

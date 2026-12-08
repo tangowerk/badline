@@ -7,7 +7,6 @@
 //! how fast the emulation runs is decided by the display sync ([`sync`],
 //! [`crate::timing`]): VSync lock, VRR, or blending by time as the fallback.
 
-pub mod agent;
 pub mod autoahead;
 pub mod autowarp;
 pub mod config;
@@ -132,10 +131,6 @@ pub struct Options {
     pub mcp: Option<String>,
     /// Serve the VICE binary monitor protocol at this address (#82).
     pub binmon: Option<String>,
-    /// Start the AI agent at once and give it control (#109).
-    pub agent: bool,
-    /// With `agent`: no coach, the remembered rules only.
-    pub no_coach: bool,
     /// Config file instead of the usual one.
     pub config: Option<PathBuf>,
     /// Never write the config file.
@@ -197,8 +192,6 @@ pub fn run(opts: Options) -> Result<(), String> {
     let mut app = App {
         ui: Ui::new(&cfg),
         inspector: inspector::Inspector::default(),
-        agent_panel: agent::Panel::default(),
-        agent_ep: None,
         eggs: eggs::Eggs::default(),
         session: session_overrides(&opts),
         file_cfg,
@@ -348,10 +341,6 @@ struct App {
     ui: Ui,
     /// Inspector panel (#80/#81).
     inspector: inspector::Inspector,
-    /// AI agent panel (#109).
-    agent_panel: agent::Panel,
-    /// The coach's private MCP endpoint (started with the first agent start).
-    agent_ep: Option<crate::coach::Endpoint>,
     /// Easter eggs (#146).
     eggs: eggs::Eggs,
     keyboard: Keyboard,
@@ -469,47 +458,6 @@ impl App {
         if let Some(tx) = &self.tx {
             let _ = tx.send(cmd);
         }
-    }
-
-    /// The coach's endpoint (#109): 127.0.0.1, a free port, a bearer token; requests
-    /// go to the emulation thread as `Cmd::Coach`.
-    fn agent_endpoint(&mut self) -> Result<crate::coach::Endpoint, String> {
-        if let Some(ep) = &self.agent_ep {
-            return Ok(ep.clone());
-        }
-        let tx = self.tx.clone().ok_or("the emulation is not running")?;
-        let token = crate::mcp::new_token();
-        let addr = crate::mcp::serve_with("127.0.0.1:0", Some(token.clone()), move |body| {
-            let (rtx, rrx) = std::sync::mpsc::channel();
-            let busy =
-                || tiny_http::Response::from_string("emulation not running").with_status_code(503);
-            if tx.send(Cmd::Coach(body.to_string(), rtx)).is_err() {
-                return busy();
-            }
-            rrx.recv().unwrap_or_else(|_| busy())
-        })?;
-        let ep = crate::coach::Endpoint {
-            url: format!("http://{addr}/mcp"),
-            token,
-        };
-        self.agent_ep = Some(ep.clone());
-        Ok(ep)
-    }
-
-    fn agent_action(&mut self, a: agent::PanelAction) {
-        use agent::{AgentCmd, PanelAction as P};
-        match a {
-            P::Start => match self.agent_endpoint() {
-                Ok(ep) => self.send(Cmd::Agent(AgentCmd::Start(self.cfg.agent.clone(), ep))),
-                Err(e) => self.shared.notice(format!("agent: {e}")),
-            },
-            P::Stop => self.send(Cmd::Agent(AgentCmd::Stop)),
-            P::Chat(t) => self.send(Cmd::Agent(AgentCmd::Chat(t))),
-            P::HandBack => self.send(Cmd::Agent(AgentCmd::HandBack)),
-            P::TakeOver => self.send(Cmd::Agent(AgentCmd::TakeOver)),
-            P::Close => self.agent_panel.open = false,
-        }
-        self.dirty = true;
     }
 
     /// First control port with a device the host mouse drives (1351, paddles).
@@ -722,7 +670,7 @@ impl App {
                 let (tx, handle) = emu::spawn(setup, Arc::clone(&self.shared), file);
                 if let Some(listen) = self.opts.mcp.take() {
                     let tx = tx.clone();
-                    let r = crate::mcp::serve_with(&listen, None, move |body| {
+                    let r = crate::mcp::serve_with(&listen, move |body| {
                         let (rtx, rrx) = std::sync::mpsc::channel();
                         let busy = || {
                             tiny_http::Response::from_string("emulation not running")
@@ -748,15 +696,6 @@ impl App {
                 self.emu = Some(handle);
                 self.rom_dialog = None;
                 self.send_joy(true);
-                if std::mem::take(&mut self.opts.agent) {
-                    if self.opts.no_coach {
-                        // Session only: the saved coach stays.
-                        self.cfg.agent.backend = "none".into();
-                    }
-                    self.agent_panel.open = true;
-                    self.agent_action(agent::PanelAction::Start);
-                    self.agent_action(agent::PanelAction::HandBack);
-                }
             }
             Err(e) => {
                 self.rom_dialog = Some(RomDialog::new(dir, e));
@@ -780,9 +719,6 @@ impl App {
         // Command-line values stay session-only unless changed in the UI.
         if self.session.crop.as_ref() == Some(&c.video.crop) {
             c.video.crop = self.file_cfg.video.crop.clone();
-        }
-        if self.opts.no_coach && c.agent.backend == "none" {
-            c.agent.backend = self.file_cfg.agent.backend.clone();
         }
         if self.session.vic.as_ref() == Some(&c.machine.vic) {
             c.machine.vic = self.file_cfg.machine.vic.clone();
@@ -1108,25 +1044,6 @@ impl App {
                     let wall = (s / 2.5).clamp(0.0, 120.0);
                     self.send(Cmd::Rewind(true));
                     self.rewind_until = Some(Instant::now() + Duration::from_secs_f64(wall));
-                }
-                "agent" => {
-                    use agent::PanelAction as P;
-                    match text {
-                        "start" => {
-                            self.agent_panel.open = true;
-                            self.agent_action(P::Start);
-                        }
-                        "stop" => self.agent_action(P::Stop),
-                        "hand_back" => self.agent_action(P::HandBack),
-                        "take_over" => self.agent_action(P::TakeOver),
-                        "panel" => {
-                            if !self.agent_panel.open {
-                                self.run_hot(Hot::AgentPanel);
-                            }
-                        }
-                        "close_panel" => self.agent_panel.open = false,
-                        t => return Err(format!("gui: unknown agent action {t}")),
-                    }
                 }
                 "fullscreen" => {
                     let on = flag(v, k)?;
@@ -1689,20 +1606,8 @@ impl App {
             Hot::Inspector => {
                 self.inspector.open = !self.inspector.open;
                 self.send(Cmd::Inspector(self.inspector.open));
-                if self.inspector.open {
-                    self.agent_panel.open = false;
-                }
                 self.dirty = true;
             }
-            Hot::AgentPanel => {
-                self.agent_panel.open = !self.agent_panel.open;
-                if self.agent_panel.open && self.inspector.open {
-                    self.inspector.open = false;
-                    self.send(Cmd::Inspector(false));
-                }
-                self.dirty = true;
-            }
-            Hot::AgentHandBack => self.send(Cmd::Agent(agent::AgentCmd::HandBack)),
             Hot::NextTune => self.ui.music.hot = Some(Hot::NextTune),
             Hot::PrevTune => self.ui.music.hot = Some(Hot::PrevTune),
             Hot::MiniPlayer => {
@@ -2437,8 +2342,7 @@ CPU threads: {}",
         }
         let ui_keys = self.ui.open
             || self.rom_dialog.is_some()
-            || ((self.inspector.open || self.agent_panel.open)
-                && self.egui_ctx.egui_wants_keyboard_input());
+            || (self.inspector.open && self.egui_ctx.egui_wants_keyboard_input());
         if let Some(h) = self
             .cfg
             .hotkeys
@@ -3116,14 +3020,6 @@ CPU threads: {}",
         let mut setup_clicks = Vec::new();
         let mut setup_h = 0.0;
         let mut debug_cmds = Vec::new();
-        let mut agent_acts = Vec::new();
-        let hand_key = self
-            .cfg
-            .hotkeys
-            .chords(Hot::AgentHandBack)
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "hotkey".into());
         let debug_snap = if self.inspector.open {
             self.shared.debug.lock().unwrap().clone()
         } else {
@@ -3155,19 +3051,6 @@ CPU threads: {}",
                             &insp_palette,
                         ));
                     }
-                    if self.agent_panel.open {
-                        let screen = ctx.content_rect();
-                        let rect = egui::Rect::from_min_max(
-                            egui::pos2(screen.right() - agent::WIDTH, screen.top()),
-                            screen.right_bottom(),
-                        );
-                        agent_acts.extend(self.agent_panel.show(
-                            &ctx,
-                            rect,
-                            status.agent.as_ref(),
-                            &hand_key,
-                        ));
-                    }
                     actions.extend(self.ui.show(&ctx, &mut self.cfg, &view));
                     if let (Some(m), Some(i)) = (&self.setup, &setup_info) {
                         let (clicks, h) = setup::panel(&ctx, m, i);
@@ -3191,8 +3074,6 @@ CPU threads: {}",
         r.reserve_bottom = (setup_h * out.pixels_per_point).round() as u32;
         r.reserve_right = if self.inspector.open {
             (inspector::WIDTH * out.pixels_per_point).round() as u32
-        } else if self.agent_panel.open {
-            (agent::WIDTH * out.pixels_per_point).round() as u32
         } else {
             0
         };
@@ -3339,9 +3220,6 @@ CPU threads: {}",
         for c in debug_cmds {
             self.send(Cmd::Debug(c));
         }
-        for a in agent_acts {
-            self.agent_action(a);
-        }
         self.handle_actions(event_loop, actions);
     }
 }
@@ -3438,8 +3316,7 @@ impl ApplicationHandler for App {
         // to type into.
         let ui_keys = self.ui.open
             || self.rom_dialog.is_some()
-            || ((self.inspector.open || self.agent_panel.open)
-                && self.egui_ctx.egui_wants_keyboard_input());
+            || (self.inspector.open && self.egui_ctx.egui_wants_keyboard_input());
         if let (Some(state), Some(r)) = (&mut self.egui, &self.renderer)
             && (ui_keys || !matches!(event, WindowEvent::KeyboardInput { .. }))
         {

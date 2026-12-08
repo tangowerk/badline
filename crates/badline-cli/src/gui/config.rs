@@ -685,8 +685,6 @@ pub struct Config {
     pub drives: DrivesConfig,
     pub modem: ModemConfig,
     pub wic64: Wic64Config,
-    /// AI agent (#109).
-    pub agent: super::agent::AgentConfig,
     /// ROM directory chosen in the ROM dialog (else the usual lookup).
     pub roms: Option<PathBuf>,
     /// Most recent first.
