@@ -1272,8 +1272,20 @@ impl C64 {
 
     /// SID output samples (mono, -1..1) produced up to now; call regularly (per frame).
     pub fn take_audio(&mut self) -> Vec<f32> {
+        self.take_audio_stereo().0
+    }
+
+    /// Like [`C64::take_audio`], plus the voice panorama's side signal (#40; empty
+    /// while mono): left = sample + side, right = sample − side.
+    pub fn take_audio_stereo(&mut self) -> (Vec<f32>, Vec<f32>) {
         self.bus.sid.clock_to(self.cpu.cycles);
-        self.bus.sid.take_samples()
+        (self.bus.sid.take_samples(), self.bus.sid.take_side())
+    }
+
+    /// The host's voice mixer (#40: mute/solo, panorama) – not machine state.
+    pub fn set_mixer(&mut self, m: crate::c64::sid::Mixer) {
+        self.bus.sid.clock_to(self.cpu.cycles);
+        self.bus.sid.set_mixer(m);
     }
 
     /// Oscilloscope tap (#39): per-voice output alongside the audio samples while

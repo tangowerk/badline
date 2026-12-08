@@ -372,7 +372,9 @@ impl DisplaySync {
     fn restart(&mut self, now: f64, why: &str) {
         let old = self.pacer.decision();
         let mut prefs = self.prefs.clone();
-        if let Some(k) = self.trial.or(self.learned.force) {
+        if let Some(k) = self.trial.or(self.learned.force)
+            && !prefs.free
+        {
             prefs.force = Some(k);
         }
         let d = decide(&self.facts, &prefs);
@@ -592,6 +594,8 @@ impl DisplaySync {
                 }
             }
             Strategy::Cadence { .. } => Plan::ByTime { cadence: true },
+            // Free: no blending – a judder now and then is better than ghosts.
+            Strategy::Blend if self.prefs.free => Plan::Newest,
             Strategy::Blend => Plan::ByTime { cadence: false },
         }
     }

@@ -53,6 +53,11 @@ impl Default for AgentConfig {
 }
 
 impl AgentConfig {
+    /// No coach: the agent plays its remembered rules only.
+    pub fn coach_off(&self) -> bool {
+        self.backend == "none"
+    }
+
     pub fn backend(&self) -> Backend {
         if self.backend == "command" && !self.command.trim().is_empty() {
             Backend::Command(self.command.clone())
@@ -274,6 +279,13 @@ impl Host {
 
     fn start_coach(&mut self) {
         let Some(ep) = &self.endpoint else { return };
+        if self.cfg.coach_off() {
+            self.line(
+                Kind::Info,
+                "no coach – the agent plays the remembered rules (AGENT settings: Coach)",
+            );
+            return;
+        }
         let backend = self.cfg.backend();
         match Coach::start(backend.clone(), ep, &crate::coach::memory_dir()) {
             Ok(c) => {
@@ -309,7 +321,7 @@ impl Host {
             return;
         }
         self.line(Kind::Chat, t);
-        if self.coach.as_ref().is_none_or(|c| !c.alive()) && self.on {
+        if self.coach.as_ref().is_none_or(|c| !c.alive()) && self.on && !self.cfg.coach_off() {
             // The coach died: a chat line starts it again.
             self.start_coach();
         }
@@ -317,7 +329,8 @@ impl Host {
     }
 
     pub fn config(&mut self, cfg: AgentConfig, s: &mut Session) {
-        let restart = cfg.backend() != self.cfg.backend();
+        let restart =
+            cfg.backend() != self.cfg.backend() || cfg.coach_off() != self.cfg.coach_off();
         self.set_config(cfg, s);
         if restart && self.on {
             if let Some(mut c) = self.coach.take() {
@@ -348,7 +361,9 @@ impl Host {
             s.set_control(m, true);
             self.line(
                 Kind::Info,
-                if s.reflexes.rules().rules.is_empty() {
+                if s.reflexes.rules().rules.is_empty() && self.cfg.coach_off() {
+                    "the agent has control – no rules remembered for this game, and no coach"
+                } else if s.reflexes.rules().rules.is_empty() {
                     "the agent has control – no rules yet, the coach is asked"
                 } else {
                     "the agent has control – any input takes it back"
@@ -508,6 +523,7 @@ impl Host {
         }
         let coach = match (&self.coach, &self.error) {
             _ if !self.on => "off".to_string(),
+            _ if self.cfg.coach_off() => "none (remembered rules only)".into(),
             (Some(c), _) if c.busy() => "thinking".into(),
             (Some(_), _) if self.planner.turns() == 0 => "watching your play".into(),
             (Some(_), _) => "waiting for new play".into(),

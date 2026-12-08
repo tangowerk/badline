@@ -9,6 +9,7 @@
 //! frames are dropped by stretching the previous one (sound is never dropped).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::JoinHandle;
 
@@ -37,6 +38,20 @@ pub struct Spec {
     pub frame_cycles: u32,
     pub clock_hz: u32,
     pub palette: [[u8; 3]; 16],
+    /// The window as shown (overlays, CRT look): `width × height` is the encoded
+    /// size, frames come as [`WinImage`]s of any size (scaled to fit).
+    pub window: bool,
+}
+
+/// A picture of the window as presented (GUI recording "as in the window").
+#[derive(Clone, Debug)]
+pub struct WinImage {
+    pub w: usize,
+    pub h: usize,
+    /// Byte order B, G, R, A (else R, G, B, A); sRGB-encoded either way.
+    pub bgra: bool,
+    /// `w × h` pixels, 4 bytes each, rows packed.
+    pub data: Vec<u8>,
 }
 
 impl Spec {
@@ -52,12 +67,33 @@ impl Spec {
             frame_cycles: t.cycles as u32 * t.lines as u32,
             clock_hz: t.clock_hz,
             palette,
+            window: false,
+        }
+    }
+
+    /// Recording of the window (`w × h` physical pixels) as shown: scaled down to
+    /// fit the size limit, aspect kept.
+    pub fn for_window((w, h): (usize, usize), t: &badline_core::c64::vic::Timing) -> Spec {
+        let f = (MAX_W as f64 / w.max(1) as f64)
+            .min(MAX_H as f64 / h.max(1) as f64)
+            .min(1.0);
+        let even = |v: f64| ((v.round() as usize).max(2) + 1) & !1;
+        Spec {
+            width: even(w as f64 * f),
+            height: even(h as f64 * f),
+            frame_cycles: t.cycles as u32 * t.lines as u32,
+            clock_hz: t.clock_hz,
+            palette: [[0; 3]; 16],
+            window: true,
         }
     }
 
     /// Integer scale for a picture of about 1080 lines (YouTube & co. keep the pixels
     /// sharp at that size; smaller videos get blurred by the players).
     pub fn scale(&self) -> usize {
+        if self.window {
+            return 1;
+        }
         (1..=6)
             .rev()
             .find(|s| self.width * s <= MAX_W && self.height * s <= MAX_H)
@@ -79,6 +115,8 @@ impl Spec {
 enum Msg {
     /// One frame: cropped palette indices (`width × height`) and its sound.
     Frame(Vec<u8>, Vec<f32>),
+    /// One frame of a window recording.
+    Window(Arc<WinImage>, Vec<f32>),
     /// A frame the encoder had no time for: only its sound.
     Skipped(Vec<f32>),
 }
@@ -161,6 +199,30 @@ impl Recorder {
             Err(TrySendError::Full(Msg::Frame(_, a))) => {
                 self.dropped += 1;
                 // Sound is small and must not be lost: wait for room.
+                tx.send(Msg::Skipped(a)).is_ok()
+            }
+            Err(_) => {
+                self.tx = None;
+                false
+            }
+        }
+    }
+
+    /// Add one frame of a window recording (`None`: no picture yet – the previous
+    /// one is held, the sound is kept).
+    pub fn frame_window(&mut self, img: Option<Arc<WinImage>>, audio: Vec<f32>) -> bool {
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        self.frames += 1;
+        let msg = match img {
+            Some(i) => Msg::Window(i, audio),
+            None => Msg::Skipped(audio),
+        };
+        match tx.try_send(msg) {
+            Ok(()) => true,
+            Err(TrySendError::Full(Msg::Window(_, a) | Msg::Skipped(a))) => {
+                self.dropped += 1;
                 tx.send(Msg::Skipped(a)).is_ok()
             }
             Err(_) => {
@@ -282,6 +344,42 @@ impl Planes {
     }
 }
 
+impl Planes {
+    /// Nearest-neighbour scale of a window picture to the planes (BT.709 limited).
+    fn fill_window(&mut self, img: &WinImage) {
+        let (r, b) = if img.bgra { (2, 0) } else { (0, 2) };
+        let px = |x: usize, y: usize| {
+            let sx = x * img.w / self.w;
+            let sy = y * img.h / self.h;
+            let p = &img.data[(sy * img.w + sx) * 4..][..4];
+            (
+                p[r] as f32 / 255.0,
+                p[1] as f32 / 255.0,
+                p[b] as f32 / 255.0,
+            )
+        };
+        if img.w == 0 || img.h == 0 || img.data.len() < img.w * img.h * 4 {
+            return;
+        }
+        let q = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let (r, g, b) = px(x, y);
+                self.y[y * self.w + x] = q(16.0 + 219.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b));
+            }
+        }
+        let cw = self.w / 2;
+        for y in 0..self.h / 2 {
+            for x in 0..cw {
+                let (r, g, b) = px(x * 2, y * 2);
+                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                self.u[y * cw + x] = q(128.0 + 224.0 * (b - l) / 1.8556);
+                self.v[y * cw + x] = q(128.0 + 224.0 * (r - l) / 1.5748);
+            }
+        }
+    }
+}
+
 /// Linear resampler that turns each frame's block into an exact sample count;
 /// keeps the last input sample so blocks join without steps.
 #[derive(Default)]
@@ -376,9 +474,13 @@ fn encode(file: std::fs::File, spec: &Spec, rx: Receiver<Msg>) -> Result<(u64, u
     // before the first sample, and a C64 picture compresses to a few MB per minute.
     for msg in rx {
         match msg {
-            Msg::Frame(idx, a) => {
-                audio_for(n, &a, &mut fit, &mut pcm);
-                planes.fill(&idx, spec.width, scale, &lut);
+            Msg::Frame(_, ref a) | Msg::Window(_, ref a) => {
+                audio_for(n, a, &mut fit, &mut pcm);
+                match &msg {
+                    Msg::Frame(idx, _) => planes.fill(idx, spec.width, scale, &lut),
+                    Msg::Window(img, _) => planes.fill_window(img),
+                    Msg::Skipped(_) => unreachable!(),
+                }
                 let src = YUVSlices::new(
                     (&planes.y, &planes.u, &planes.v),
                     (ow, oh),
@@ -544,6 +646,7 @@ mod tests {
             frame_cycles: 19_656,
             clock_hz: 985_248,
             palette: badline_core::c64::palette::colodore(Default::default()),
+            window: false,
         }
     }
 
@@ -605,5 +708,58 @@ mod tests {
         // Audio: whole AAC frames, minus the priming cut – within one AAC frame.
         assert!((ad - vd).abs() < 0.05, "audio {ad} vs video {vd}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_recording_scales_to_the_limit_and_holds_missing_pictures() {
+        let t = &badline_core::c64::vic::PAL;
+        let s = Spec::for_window((3440, 1440), t);
+        assert_eq!((s.width, s.height), (1920, 804));
+        assert_eq!(s.out_size(), (1920, 804));
+        let small = Spec::for_window((875, 601), t);
+        assert_eq!((small.width, small.height), (876, 602));
+
+        let dir = std::env::temp_dir().join(format!("bl-recw-{}", std::process::id()));
+        let path = dir.join("w.mp4");
+        let s = Spec::for_window((640, 360), t);
+        let mut r = Recorder::start(&path, s).unwrap();
+        // The first frames come before the window was read back once.
+        assert!(r.frame_window(None, vec![0.0; 882]));
+        for i in 0..20usize {
+            let data: Vec<u8> = (0..320 * 180)
+                .flat_map(|p| [(p + i) as u8, 128, 255 - p as u8, 255])
+                .collect();
+            let img = Arc::new(WinImage {
+                w: 320,
+                h: 180,
+                bgra: i % 2 == 0,
+                data,
+            });
+            assert!(r.frame_window(Some(img), vec![0.1; 882]));
+        }
+        let sum = r.finish().unwrap();
+        assert_eq!(sum.frames, 21);
+        let f = std::fs::File::open(&path).unwrap();
+        let size = f.metadata().unwrap().len();
+        let m = mp4::Mp4Reader::read_header(std::io::BufReader::new(f), size).unwrap();
+        let v = m.tracks().values().find(|t| t.width() > 0).unwrap();
+        assert_eq!((v.width(), v.height()), (640, 360));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_pictures_convert_to_bt709() {
+        let mut p = Planes::new((4, 2));
+        let white = WinImage {
+            w: 2,
+            h: 1,
+            bgra: true,
+            data: vec![255, 255, 255, 255, 0, 0, 255, 255],
+        };
+        p.fill_window(&white);
+        assert_eq!(p.y[0], 235);
+        // Pixel 1 of the source is red (B=0, G=0, R=255 in BGRA order).
+        assert_eq!(p.y[2], 63);
+        assert_eq!(p.v[1], 240);
     }
 }

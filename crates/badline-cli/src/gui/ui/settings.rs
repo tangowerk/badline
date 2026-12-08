@@ -706,6 +706,16 @@ impl Ui {
             cfg.display.auto_mode = on;
             self.config();
         }
+        if let Some(on) = r.toggle(
+            "Steady sound first",
+            "For displays whose rate is not steady (screen recorders, remote desktops, \
+             some laptops): the C64 runs by the clock and the sound alone, each refresh \
+             shows the newest frame. Motion judders now and then instead of the sound.",
+            cfg.display.free(),
+        ) {
+            cfg.display.sync = if on { "free" } else { "auto" }.into();
+            self.config();
+        }
         let key = self.chord(cfg, Hot::Bfi);
         if let Some(on) = r.toggle(
             "Black frame insertion",
@@ -824,6 +834,16 @@ impl Ui {
                 .unwrap_or_default(),
         ) {
             self.actions.push(Action::Record);
+        }
+        if let Some(on) = r.toggle(
+            "Record the window",
+            "On: the video shows the window as it is – menu, panels, scope, CRT look – \
+             at its size (scaled to at most 1920×1200). Off: the C64 picture alone, \
+             pixels sharp.",
+            cfg.video.record_window,
+        ) {
+            cfg.video.record_window = on;
+            self.actions.push(Action::Config);
         }
         const REPLAY: [u32; 5] = [0, 15, 30, 60, 120];
         let cur = REPLAY
@@ -1120,18 +1140,23 @@ impl Ui {
         let panel = self.chord(cfg, Hot::AgentPanel);
         let hand = self.chord(cfg, Hot::AgentHandBack);
         let a = &mut cfg.agent;
-        let backends = ["Claude Code", "Other CLI agent"];
+        let backends = ["Claude Code", "Other CLI agent", "None (remembered rules)"];
         let help = format!(
-            "Studies your play and writes the rules. Claude Code runs with your own \
+            "Studies your play and writes the rules (None: no coach, the agent plays \
+             what it remembered). Claude Code runs with your own \
              login; badline stores no keys. Panel {panel}, hand over {hand}."
         );
         if let Some(i) = r.choice(
             "Coach",
             &help,
             &backends,
-            usize::from(a.backend == "command"),
+            match a.backend.as_str() {
+                "command" => 1,
+                "none" => 2,
+                _ => 0,
+            },
         ) {
-            a.backend = if i == 1 { "command" } else { "claude" }.into();
+            a.backend = ["claude", "command", "none"][i].into();
         }
         let models = [
             ("", "Default"),

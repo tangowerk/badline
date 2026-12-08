@@ -23,6 +23,7 @@ pub mod hitbox;
 pub mod hotkeys;
 pub mod inspector;
 pub mod interlace;
+pub mod jukebox;
 pub mod keymap;
 pub mod layerfx;
 pub mod mouse;
@@ -35,6 +36,7 @@ pub mod rewind;
 pub mod setup;
 pub mod smartcrop;
 pub mod sound;
+pub mod spectrum;
 pub mod states;
 pub mod states_page;
 pub mod sync;
@@ -43,10 +45,34 @@ pub mod system;
 pub mod theme;
 pub mod ui;
 pub mod video;
+pub mod visuals;
 pub mod wintimer;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Demo/kiosk mode (`--demo`): set once at start.
+pub static DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn demo() -> bool {
+    DEMO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A path as the UI shows it: the home folder as `~` (screenshots and recordings
+/// should not show the user's name).
+pub fn show_path(p: &std::path::Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        && let Ok(rest) = p.strip_prefix(&home)
+    {
+        let rest = rest.display().to_string();
+        return if rest.is_empty() {
+            "~".into()
+        } else {
+            format!("~{}{rest}", std::path::MAIN_SEPARATOR)
+        };
+    }
+    p.display().to_string()
+}
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -108,6 +134,15 @@ pub struct Options {
     pub binmon: Option<String>,
     /// Start the AI agent at once and give it control (#109).
     pub agent: bool,
+    /// With `agent`: no coach, the remembered rules only.
+    pub no_coach: bool,
+    /// Config file instead of the usual one.
+    pub config: Option<PathBuf>,
+    /// Never write the config file.
+    pub no_save_config: bool,
+    /// Demo/kiosk mode: no system-check card, start hints or display notices, the
+    /// home folder shown as ~ (implies `no_save_config`).
+    pub demo: bool,
 }
 
 /// Open the window and run until it is closed.
@@ -115,8 +150,9 @@ pub fn run(opts: Options) -> Result<(), String> {
     feedback::install_panic_hook();
     // Fine waits for the pacing (Windows rounds them to 15.6 ms otherwise).
     let _timer = wintimer::fine();
-    let cfg_path = Config::path();
+    let cfg_path = opts.config.clone().unwrap_or_else(Config::path);
     let (file_cfg, cfg_err) = Config::load(&cfg_path);
+    crate::gui::DEMO.store(opts.demo, std::sync::atomic::Ordering::Relaxed);
     if let Some(e) = &cfg_err {
         eprintln!("{e}");
     }
@@ -184,6 +220,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         keyboard: Keyboard::default(),
         mods: ModifiersState::empty(),
         rewind_key: None,
+        rewind_until: None,
         pad_rewind: false,
         dirty: true,
         pads: pads::Pads::new(),
@@ -321,6 +358,8 @@ struct App {
     mods: ModifiersState,
     /// Key held for rewind (#49): its release ends rewinding, whatever modifiers.
     rewind_key: Option<KeyCode>,
+    /// Rewind asked for by the `gui` MCP tool runs until then.
+    rewind_until: Option<Instant>,
     pad_rewind: bool,
     /// A window event arrived since the last redraw request (paused redraws).
     dirty: bool,
@@ -710,6 +749,10 @@ impl App {
                 self.rom_dialog = None;
                 self.send_joy(true);
                 if std::mem::take(&mut self.opts.agent) {
+                    if self.opts.no_coach {
+                        // Session only: the saved coach stays.
+                        self.cfg.agent.backend = "none".into();
+                    }
                     self.agent_panel.open = true;
                     self.agent_action(agent::PanelAction::Start);
                     self.agent_action(agent::PanelAction::HandBack);
@@ -730,10 +773,16 @@ impl App {
     }
 
     fn save_config(&mut self) {
+        if self.opts.no_save_config {
+            return;
+        }
         let mut c = self.cfg.clone();
         // Command-line values stay session-only unless changed in the UI.
         if self.session.crop.as_ref() == Some(&c.video.crop) {
             c.video.crop = self.file_cfg.video.crop.clone();
+        }
+        if self.opts.no_coach && c.agent.backend == "none" {
+            c.agent.backend = self.file_cfg.agent.backend.clone();
         }
         if self.session.vic.as_ref() == Some(&c.machine.vic) {
             c.machine.vic = self.file_cfg.machine.vic.clone();
@@ -783,6 +832,8 @@ impl App {
         self.send(Cmd::Interlace(self.cfg.video.interlace_blend));
         self.send(Cmd::Hitboxes(self.cfg.video.hitboxes));
         self.send(Cmd::Scope(self.cfg.audio.scope));
+        self.send(Cmd::Spectrum(self.cfg.audio.spectrum));
+        self.ui.music.mixer_changed = true;
         let prefs = crate::timing::Prefs {
             mode_switch: self.cfg.display.match_refresh
                 && (cfg!(any(windows, target_os = "macos"))
@@ -792,6 +843,7 @@ impl App {
             force: self.cfg.display.force(),
             // M20: the output switches for a window too.
             window_modes: self.cfg.display.auto_mode,
+            free: self.cfg.display.free(),
         };
         let now = self.shared.now();
         self.shared.sync.lock().unwrap().set_prefs(prefs, now);
@@ -977,6 +1029,172 @@ impl App {
 
     fn status(&self) -> emu::Status {
         self.shared.status.lock().unwrap().clone()
+    }
+
+    /// `gui` MCP tool calls (badline --mcp): the window's actions without keys.
+    fn gui_requests(&mut self) {
+        let reqs = std::mem::take(&mut *self.shared.gui_requests.lock().unwrap());
+        for (args, reply) in reqs {
+            let r = self.gui_call(&args);
+            self.dirty = true;
+            let _ = reply.send(r);
+        }
+    }
+
+    fn gui_call(&mut self, a: &serde_json::Value) -> Result<String, String> {
+        let obj = a.as_object().ok_or("gui: arguments must be an object")?;
+        if obj.is_empty() {
+            return Err("gui: nothing to do (see the tool description)".into());
+        }
+        let mut done = Vec::new();
+        let flag = |v: &serde_json::Value, k: &str| {
+            v.as_bool()
+                .ok_or_else(|| format!("gui: {k} must be true or false"))
+        };
+        for (k, v) in obj {
+            let text = v.as_str().unwrap_or("");
+            match k.as_str() {
+                "hotkey" => {
+                    let h = Hot::ALL
+                        .into_iter()
+                        .find(|h| h.id() == text)
+                        .ok_or_else(|| format!("gui: unknown hotkey action {text}"))?;
+                    if h == Hot::Rewind {
+                        return Err("gui: use rewind_seconds".into());
+                    }
+                    self.run_hot(h);
+                }
+                "menu" => match text {
+                    "close" => {
+                        if self.ui.open {
+                            self.toggle_overlay();
+                        }
+                    }
+                    "open" => {
+                        if !self.ui.open {
+                            self.toggle_overlay();
+                        }
+                    }
+                    t => {
+                        let tab = ui::menu::Tab::ALL
+                            .into_iter()
+                            .find(|x| x.label().eq_ignore_ascii_case(t))
+                            .ok_or_else(|| format!("gui: unknown menu tab {t}"))?;
+                        if !self.ui.open {
+                            self.toggle_overlay();
+                        }
+                        self.ui.set_tab(tab);
+                    }
+                },
+                "inspector" => {
+                    let open = text != "close";
+                    if open && !self.inspector.set_tab(text) {
+                        return Err(format!("gui: unknown inspector tab {text}"));
+                    }
+                    if self.inspector.open != open {
+                        self.run_hot(Hot::Inspector);
+                    }
+                }
+                "crt" => {
+                    if !crt::PRESETS.iter().any(|p| p.0 == text) {
+                        return Err(format!("gui: unknown look {text}"));
+                    }
+                    self.cfg.video.crt = text.into();
+                    self.apply_config();
+                    self.save_config();
+                }
+                "rewind_seconds" => {
+                    let s = v.as_f64().ok_or("gui: rewind_seconds must be a number")?;
+                    let wall = (s / 2.5).clamp(0.0, 120.0);
+                    self.send(Cmd::Rewind(true));
+                    self.rewind_until = Some(Instant::now() + Duration::from_secs_f64(wall));
+                }
+                "agent" => {
+                    use agent::PanelAction as P;
+                    match text {
+                        "start" => {
+                            self.agent_panel.open = true;
+                            self.agent_action(P::Start);
+                        }
+                        "stop" => self.agent_action(P::Stop),
+                        "hand_back" => self.agent_action(P::HandBack),
+                        "take_over" => self.agent_action(P::TakeOver),
+                        "panel" => {
+                            if !self.agent_panel.open {
+                                self.run_hot(Hot::AgentPanel);
+                            }
+                        }
+                        "close_panel" => self.agent_panel.open = false,
+                        t => return Err(format!("gui: unknown agent action {t}")),
+                    }
+                }
+                "fullscreen" => {
+                    let on = flag(v, k)?;
+                    let is = self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|r| r.window.fullscreen().is_some());
+                    if on != is {
+                        self.fullscreen();
+                    }
+                }
+                "scope" | "spectrum" | "hitboxes" | "visuals" | "mini_player" | "status_line" => {
+                    let on = flag(v, k)?;
+                    match k.as_str() {
+                        "scope" => self.cfg.audio.scope = on,
+                        "spectrum" => self.cfg.audio.spectrum = on,
+                        "hitboxes" => self.cfg.video.hitboxes = on,
+                        "visuals" => self.cfg.music.visuals = on,
+                        "mini_player" => self.cfg.music.mini = on,
+                        _ => self.cfg.video.status_line = on,
+                    }
+                    self.apply_config();
+                    self.save_config();
+                }
+                "video" => {
+                    let running = self.shared.status.lock().unwrap().recording.is_some();
+                    match text {
+                        "start" if running => return Err("gui: a recording runs already".into()),
+                        "start" => {
+                            let mut req = self.record_req();
+                            if let Some(w) = obj.get("video_window").and_then(|v| v.as_bool()) {
+                                req.window = if w {
+                                    self.renderer
+                                        .as_ref()
+                                        .filter(|r| r.can_capture())
+                                        .map(|r| {
+                                            let (w, h) = r.config_size();
+                                            (w as usize, h as usize)
+                                        })
+                                        .or(req.window)
+                                } else {
+                                    None
+                                };
+                                if w && req.window.is_none() {
+                                    return Err(
+                                        "gui: this display cannot be recorded as shown".into()
+                                    );
+                                }
+                            }
+                            self.send(Cmd::Record(req));
+                        }
+                        "stop" if !running => return Err("gui: no recording runs".into()),
+                        "stop" => self.send(Cmd::Record(self.record_req())),
+                        "mark" if !running => return Err("gui: no recording runs".into()),
+                        "mark" => {
+                            let label = obj.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                            self.send(Cmd::RecordMark(label.to_string()));
+                        }
+                        t => return Err(format!("gui: unknown video action {t}")),
+                    }
+                }
+                "video_window" | "label" => continue,
+                "notice" => self.shared.notice(text.to_string()),
+                other => return Err(format!("gui: unknown key {other}")),
+            }
+            done.push(k.clone());
+        }
+        Ok(format!("done: {}", done.join(", ")))
     }
 
     fn toggle_overlay(&mut self) {
@@ -1416,7 +1634,8 @@ impl App {
 
     /// Run a hotkey action.
     fn stop_rewind(&mut self) {
-        if self.rewind_key.take().is_some() || self.pad_rewind {
+        let timed = self.rewind_until.take().is_some();
+        if self.rewind_key.take().is_some() || self.pad_rewind || timed {
             self.pad_rewind = false;
             self.send(Cmd::Rewind(false));
         }
@@ -1484,6 +1703,26 @@ impl App {
                 self.dirty = true;
             }
             Hot::AgentHandBack => self.send(Cmd::Agent(agent::AgentCmd::HandBack)),
+            Hot::NextTune => self.ui.music.hot = Some(Hot::NextTune),
+            Hot::PrevTune => self.ui.music.hot = Some(Hot::PrevTune),
+            Hot::MiniPlayer => {
+                self.cfg.music.mini = !self.cfg.music.mini;
+                self.save_config();
+                self.dirty = true;
+            }
+            Hot::Visuals => {
+                self.cfg.music.visuals = !self.cfg.music.visuals;
+                self.save_config();
+                self.dirty = true;
+                self.shared.notice(format!(
+                    "music visuals {}",
+                    if self.cfg.music.visuals {
+                        "on (while a tune plays)"
+                    } else {
+                        "off"
+                    }
+                ));
+            }
             Hot::Scope => {
                 self.cfg.audio.scope = !self.cfg.audio.scope;
                 self.save_config();
@@ -1810,13 +2049,13 @@ CPU threads: {}",
         let rgb = palette_rgb(&self.cfg.video.palette, frame.model.is_ntsc());
         let res = crate::screenshot::png_stride(&frame.pixels, frame.width(), crop, 1, rgb)
             .and_then(|png| {
-                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", show_path(&dir)))?;
                 let path = config::next_screenshot(&dir);
-                std::fs::write(&path, png).map_err(|e| format!("{}: {e}", path.display()))?;
+                std::fs::write(&path, png).map_err(|e| format!("{}: {e}", show_path(&path)))?;
                 Ok(path)
             });
         self.shared.notice(match res {
-            Ok(p) => format!("screenshot: {}", p.display()),
+            Ok(p) => format!("screenshot: {}", show_path(&p)),
             Err(e) => format!("screenshot failed: {e}"),
         });
     }
@@ -1888,6 +2127,11 @@ CPU threads: {}",
             dir: self.cfg.video.screenshot_dir(),
             crop: self.cfg.video.crop.clone(),
             palette: self.cfg.video.palette.clone(),
+            window: self
+                .renderer
+                .as_ref()
+                .filter(|r| self.cfg.video.record_window && r.can_capture())
+                .map(|r| (r.config_size().0 as usize, r.config_size().1 as usize)),
         }
     }
 
@@ -2271,6 +2515,7 @@ CPU threads: {}",
                 Action::Record => self.record(),
                 Action::SaveReplay(gif) => self.save_replay(gif),
                 Action::Degauss => self.degauss(),
+                Action::Notice(m) => self.shared.notice(m),
                 Action::FetchRoms => {
                     if self.rom_fetch.is_none() {
                         let dir = self.rom_dir();
@@ -2734,7 +2979,10 @@ CPU threads: {}",
                 log_speed = s.speed();
             }
             for n in s.take_notices() {
-                self.shared.notice(n);
+                // Demo mode: no "display: lock1 → blend" notices in the picture.
+                if !demo() {
+                    self.shared.notice(n);
+                }
             }
             // badline picks the strategy itself (KC 2026-12-05); the setup is
             // only suggested when the runtime check had to step down repeatedly.
@@ -2832,6 +3080,11 @@ CPU threads: {}",
             hitboxes: &hitboxes,
             scope: if self.cfg.audio.scope {
                 self.shared.scope.lock().unwrap().clone()
+            } else {
+                None
+            },
+            spectrum: if self.cfg.audio.spectrum {
+                self.shared.spectrum.lock().unwrap().clone()
             } else {
                 None
             },
@@ -2955,6 +3208,11 @@ CPU threads: {}",
         };
         let shown = self.pick_frame(plan);
         if let Some(r) = &mut self.renderer {
+            let capture = self.shared.window_capture.load(Ordering::Relaxed);
+            if r.capture && !capture {
+                r.stop_capture();
+            }
+            r.capture = capture;
             r.render(
                 tex,
                 shown.as_ref().map(|(a, b, w)| (&**a, &**b, *w)),
@@ -2962,6 +3220,9 @@ CPU threads: {}",
                 self.cfg.display.bfi_compensation,
                 paint,
             );
+            if let Some(img) = r.take_captured() {
+                *self.shared.window_frame.lock().unwrap() = Some(Arc::new(img));
+            }
             self.presents += 1;
             if self.present_log.active() {
                 self.present_log.push(
@@ -3265,6 +3526,10 @@ impl ApplicationHandler for App {
         }
         self.flush_mouse();
         self.flush_pen();
+        self.gui_requests();
+        if self.rewind_until.is_some_and(|t| Instant::now() >= t) {
+            self.stop_rewind();
+        }
         // Render continuously; presentation blocks on VSync. While paused the picture
         // stands still: redraw only after window events (input for the overlay,
         // resize, expose), so a paused emulator costs next to no CPU.

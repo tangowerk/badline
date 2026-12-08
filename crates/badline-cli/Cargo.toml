@@ -18,6 +18,7 @@ clap = { version = "4", features = ["derive"] }
 tiny_http = "0.12"
 ureq = "3"
 sha2 = "0.10"
+md5 = { package = "md-5", version = "0.10" }
 png = "0.18"
 base64 = "0.22"
 # GUI (feature `gui`, default on). wgpu/winit come through egui's re-exports so the
@@ -36,7 +37,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Updater (#129): tar.gz release archives.
 flate2 = "1"
 zip = { version = "9", default-features = false, features = ["deflate"] }
-sevenz-rust2 = { version = "0.27", default-features = false }
+sevenz-rust2 = { version = "0.27", default-features = false, features = ["ppmd"] }
 # Video recording (#57): H.264 (OpenH264, BSD-2, built from source), AAC-LC (chelys,
 # MIT, pure Rust), MP4 container.
 openh264 = "0.9"

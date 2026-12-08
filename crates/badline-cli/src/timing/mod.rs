@@ -124,6 +124,10 @@ pub struct Prefs {
     /// Mode switches also for a window (M20: the whole output switches while the
     /// window is on it).
     pub window_modes: bool,
+    /// `sync = "free"`: the emulation runs by the wall clock and the sound alone
+    /// (never following the display), each refresh shows the newest frame – for
+    /// displays whose rate is not steady (screen recorders, remote desktops).
+    pub free: bool,
 }
 
 impl Default for Prefs {
@@ -134,6 +138,7 @@ impl Default for Prefs {
             scan: true,
             force: None,
             window_modes: false,
+            free: false,
         }
     }
 }
@@ -397,6 +402,12 @@ pub fn candidates(f: &Facts, p: &Prefs) -> Vec<Decision> {
 /// The strategy to use: the user's forced kind if it is possible, else the best one.
 pub fn decide(f: &Facts, p: &Prefs) -> Decision {
     let all = candidates(f, p);
+    if p.free {
+        // Blend is always a candidate: its schedule is the free-running one.
+        if let Some(d) = all.iter().find(|d| d.strategy.kind() == Kind::Blend) {
+            return *d;
+        }
+    }
     p.force
         .and_then(|k| all.iter().find(|d| d.strategy.kind() == k).copied())
         .unwrap_or(all[0])
@@ -448,6 +459,23 @@ mod tests {
             "lock2",
             "no VRR → forced kind ignored"
         );
+    }
+
+    #[test]
+    fn free_always_runs_the_free_schedule() {
+        let mut f = Facts::new(Target::PAL);
+        f.refresh = Some(100.0);
+        f.vrr = Some(VrrRange {
+            min: 48.0,
+            max: 120.0,
+        });
+        let p = Prefs {
+            free: true,
+            force: Some(Kind::Lock),
+            ..Prefs::default()
+        };
+        assert_eq!(decide(&f, &p).strategy.kind(), Kind::Blend);
+        assert_ne!(decide(&f, &Prefs::default()).strategy.kind(), Kind::Blend);
     }
 
     #[test]

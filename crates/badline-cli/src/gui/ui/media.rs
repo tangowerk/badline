@@ -753,7 +753,7 @@ impl Ui {
                         vec![
                             "Load it".into(),
                             "Write a note".into(),
-                            format!("Export to {}", self.export_dir().display()),
+                            format!("Export to {}", crate::gui::show_path(&self.export_dir())),
                             "Delete".into(),
                         ],
                     );

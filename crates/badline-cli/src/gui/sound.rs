@@ -1,4 +1,5 @@
-//! Audio output (cpal): a mono sample queue drained by the device callback.
+//! Audio output (cpal): a queue of stereo frames drained by the device callback
+//! (mono = both channels the same).
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +12,7 @@ use cpal::{FromSample, SizedSample};
 pub const PREFERRED_RATE: u32 = 48_000;
 
 struct Queue {
-    buf: Mutex<VecDeque<f32>>,
+    buf: Mutex<VecDeque<[f32; 2]>>,
     /// Device callbacks that found too few samples.
     underruns: AtomicU64,
 }
@@ -52,10 +53,26 @@ impl Audio {
         self.stream.is_some()
     }
 
-    /// Queue samples (dropped without a device).
+    /// Queue mono samples (dropped without a device).
     pub fn push(&self, samples: &[f32]) {
         if self.stream.is_some() {
-            self.queue.buf.lock().unwrap().extend(samples);
+            self.queue
+                .buf
+                .lock()
+                .unwrap()
+                .extend(samples.iter().map(|&s| [s, s]));
+        }
+    }
+
+    /// Queue stereo frames from sum and side signal: left = sum + side, right =
+    /// sum − side (voice panorama, #40).
+    pub fn push_stereo(&self, sum: &[f32], side: &[f32]) {
+        if self.stream.is_some() {
+            self.queue
+                .buf
+                .lock()
+                .unwrap()
+                .extend(sum.iter().zip(side).map(|(&m, &s)| [m + s, m - s]));
         }
     }
 
@@ -69,7 +86,7 @@ impl Audio {
     pub fn refill(&self, n: usize, level: f32) {
         let mut b = self.queue.buf.lock().unwrap();
         b.clear();
-        b.extend(std::iter::repeat_n(level, n));
+        b.extend(std::iter::repeat_n([level, level], n));
     }
 
     /// Drop the oldest samples beyond `keep` (the device started late or stalled:
@@ -151,7 +168,7 @@ where
 {
     let channels = config.channels as usize;
     let q = Arc::clone(queue);
-    let mut last = 0.0f32;
+    let mut last = [0.0f32; 2];
     device
         .build_output_stream(
             *config,
@@ -166,8 +183,16 @@ where
                     if let Some(s) = buf.pop_front() {
                         last = s;
                     }
-                    let v = T::from_sample(last);
-                    frame.fill(v);
+                    match frame {
+                        [mono] => *mono = T::from_sample((last[0] + last[1]) / 2.0),
+                        [l, r, rest @ ..] => {
+                            *l = T::from_sample(last[0]);
+                            *r = T::from_sample(last[1]);
+                            // Centre/LFE/surround: the sum.
+                            rest.fill(T::from_sample((last[0] + last[1]) / 2.0));
+                        }
+                        [] => {}
+                    }
                 }
             },
             |e| eprintln!("audio: {e}"),

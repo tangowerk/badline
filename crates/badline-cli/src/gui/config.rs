@@ -122,6 +122,9 @@ pub struct VideoConfig {
     pub interlace_blend: bool,
     /// CRT looks (#29): power-on animation with degauss at start and power cycle.
     pub crt_power_on: bool,
+    /// Videos show the window as it is (menus, panels, scope, CRT look) instead of
+    /// the C64 picture alone.
+    pub record_window: bool,
     /// Sprite hitboxes (#94) over the picture.
     pub hitboxes: bool,
     /// Layer effects (#24): preset name (`gui::layerfx::NAMES`, "off" = none).
@@ -147,6 +150,7 @@ impl Default for VideoConfig {
             replay_secs: crate::replay::DEFAULT_SECONDS,
             interlace_blend: true,
             crt_power_on: true,
+            record_window: false,
             hitboxes: false,
             layers: "off".into(),
             layer_custom: crate::gui::layerfx::NEUTRAL,
@@ -169,6 +173,12 @@ pub struct AudioConfig {
     pub keep_pitch: bool,
     /// SID oscilloscope (#39) over the picture.
     pub scope: bool,
+    /// Spectrum display (#40) over the picture.
+    pub spectrum: bool,
+    /// Voice panorama (#40): stereo output with each voice at its place.
+    pub stereo: bool,
+    /// Place per voice in percent, −100 (left) … 100 (right).
+    pub pan: [i8; 3],
 }
 
 impl AudioConfig {
@@ -186,6 +196,42 @@ impl Default for AudioConfig {
             digiboost: false,
             keep_pitch: false,
             scope: false,
+            spectrum: false,
+            stereo: false,
+            pan: [-60, 0, 60],
+        }
+    }
+}
+
+/// Jukebox (#43).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MusicConfig {
+    /// Tune folder (HVSC); `None` = the downloaded one in the data folder.
+    pub dir: Option<PathBuf>,
+    pub shuffle: bool,
+    /// "off", "list" or "song".
+    pub repeat: String,
+    /// Play each tune on the chip it asks for (6581/8580) instead of the chosen one.
+    pub tune_chip: bool,
+    /// Seconds for songs without a known length (0 = until skipped).
+    pub default_secs: u32,
+    /// Mini player over the picture while a tune plays (Alt+J).
+    pub mini: bool,
+    /// Music visuals over the picture while a tune plays (#45, Alt+Shift+J).
+    pub visuals: bool,
+}
+
+impl Default for MusicConfig {
+    fn default() -> Self {
+        MusicConfig {
+            dir: None,
+            shuffle: false,
+            repeat: "off".into(),
+            tune_chip: true,
+            default_secs: 180,
+            mini: false,
+            visuals: true,
         }
     }
 }
@@ -379,7 +425,7 @@ impl Default for UiConfig {
 #[serde(default)]
 pub struct DisplayConfig {
     /// "auto", or a strategy to use whenever possible: "vrr", "lock", "cadence",
-    /// "blend".
+    /// "blend"; "free" = never follow the display (steady sound first).
     pub sync: String,
     /// Fullscreen may switch the display to a matching mode (50/100 Hz …); the
     /// desktop mode comes back when fullscreen ends. On Wayland desktops only where
@@ -443,6 +489,11 @@ impl Default for DisplayConfig {
 }
 
 impl DisplayConfig {
+    /// `sync = "free"`: never follow the display (see `timing::Prefs::free`).
+    pub fn free(&self) -> bool {
+        self.sync == "free"
+    }
+
     pub fn force(&self) -> Option<crate::timing::Kind> {
         crate::timing::Kind::by_name(&self.sync)
     }
@@ -629,6 +680,8 @@ pub struct Config {
     pub video: VideoConfig,
     pub display: DisplayConfig,
     pub audio: AudioConfig,
+    /// Jukebox (#43).
+    pub music: MusicConfig,
     pub drives: DrivesConfig,
     pub modem: ModemConfig,
     pub wic64: Wic64Config,

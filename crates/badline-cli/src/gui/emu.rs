@@ -203,6 +203,58 @@ pub struct Status {
     pub proposal: Option<super::detect::Proposal>,
     /// AI agent (#109; `None` = never started).
     pub agent: Option<super::agent::AgentStatus>,
+    /// SID tune playing (#43; `None` = no tune started since the last open).
+    pub tune: Option<TuneStatus>,
+    /// SID registers and envelopes now (music visuals, #45).
+    pub sid: SidView,
+}
+
+/// What the music visuals (#45) look at: per voice frequency, control register and
+/// envelope level, the filter and the volume.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SidView {
+    pub freq: [u16; 3],
+    pub ctrl: [u8; 3],
+    pub env: [u8; 3],
+    pub pw: [u16; 3],
+    pub fc: u16,
+    pub res_filt: u8,
+    pub mode_vol: u8,
+    /// Chip clock (Hz).
+    pub clock: f32,
+}
+
+impl SidView {
+    pub fn of(sid: &badline_core::c64::sid::Sid) -> SidView {
+        let v = &sid.voices;
+        SidView {
+            freq: [v[0].freq, v[1].freq, v[2].freq],
+            ctrl: [v[0].ctrl, v[1].ctrl, v[2].ctrl],
+            env: [v[0].env, v[1].env, v[2].env],
+            pw: [v[0].pw, v[1].pw, v[2].pw],
+            fc: sid.fc,
+            res_filt: sid.res_filt,
+            mode_vol: sid.mode_vol,
+            clock: sid.clock_hz() as f32,
+        }
+    }
+}
+
+/// The SID tune the machine plays (jukebox, #43).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TuneStatus {
+    pub path: PathBuf,
+    pub name: String,
+    pub author: String,
+    pub released: String,
+    /// 1-based.
+    pub song: u16,
+    pub songs: u16,
+    /// Emulated time since the song started (stands still while paused; `None` =
+    /// still starting).
+    pub elapsed_ms: Option<u64>,
+    /// The chip it plays on.
+    pub chip: SidModel,
 }
 
 /// MEDIA info card (#132).
@@ -224,6 +276,8 @@ pub struct RecordReq {
     /// Picture area (visible, full, window; smart records the visible area).
     pub crop: String,
     pub palette: String,
+    /// Record the window as shown at this size (physical pixels).
+    pub window: Option<(usize, usize)>,
 }
 
 /// A running recording.
@@ -233,6 +287,10 @@ struct Rec {
     model: VicModel,
     /// SID samples since the last frame.
     audio: Vec<f32>,
+    /// Pictures come from the window (`Shared::window_frame`).
+    window: bool,
+    /// Marks set during the recording (seconds, label), written next to the video.
+    marks: Vec<(f64, String)>,
 }
 
 /// `badline-<program>-<date>-<time><tag>.mp4` in `dir` (local time).
@@ -324,7 +382,17 @@ pub struct Shared {
     /// SID oscilloscope (#39) while it is on: the last [`SCOPE_LEN`] samples of
     /// voices 1-3 and the mixed output.
     pub scope: Mutex<Option<Arc<[Vec<i16>; 4]>>>,
+    /// Spectrum bands (#40), 0..1, while the display is on.
+    pub spectrum: Mutex<Option<Arc<[f32; super::spectrum::BANDS]>>>,
+    /// Window recording: the render thread reads the presented pictures back while
+    /// set and leaves the newest here.
+    pub window_capture: AtomicBool,
+    pub window_frame: Mutex<Option<Arc<crate::record::WinImage>>>,
+    /// `gui` MCP tool calls waiting for the window (args, answer).
+    pub gui_requests: Mutex<Vec<GuiRequest>>,
 }
+
+pub type GuiRequest = (serde_json::Value, Sender<Result<String, String>>);
 
 /// Samples kept per oscilloscope trace (43 ms at 48 kHz; the view picks a
 /// triggered window inside).
@@ -352,6 +420,10 @@ impl Shared {
             status: Mutex::new(Status::default()),
             debug: Mutex::new(None),
             scope: Mutex::new(None),
+            spectrum: Mutex::new(None),
+            gui_requests: Mutex::new(Vec::new()),
+            window_capture: AtomicBool::new(false),
+            window_frame: Mutex::new(None),
         }
     }
 
@@ -406,6 +478,13 @@ pub enum Cmd {
     Joy([u8; 2]),
     /// Autostart a file (hard reset, then load/run it). Disks in the drives stay.
     Open(PathBuf),
+    /// Jukebox (#43): play song `song` (1-based, 0 = the file's start song) of a SID
+    /// file, on `chip` when given (the tune's own chip) instead of the chosen one.
+    PlayTune {
+        path: PathBuf,
+        song: u16,
+        chip: Option<SidModel>,
+    },
     /// Put an image (or, for a virtual drive, a folder) into a drive, no reset.
     Insert(u8, PathBuf),
     Eject(u8),
@@ -526,6 +605,10 @@ pub enum Cmd {
     ForgetMedium,
     /// SID oscilloscope (#39) on / off.
     Scope(bool),
+    /// Voice mixer (#40): mute/solo, panorama.
+    Mixer(badline_core::c64::sid::Mixer),
+    /// Spectrum display (#40) on / off.
+    Spectrum(bool),
     /// The CRT degauss sound (#29), mixed into the C64's sound.
     DegaussSound,
     /// Save the instant replay as a video (folder, picture area, palette), or as
@@ -537,6 +620,8 @@ pub enum Cmd {
     /// Video recording (#57) on / off: start one into the folder with this picture
     /// area and palette, or stop the running one.
     Record(RecordReq),
+    /// A mark at the current recording time (label), saved next to the video.
+    RecordMark(String),
     /// Replace the machine with a saved state.
     LoadState(Which),
     /// Save on quit / continue at the next start (setting).
@@ -661,6 +746,13 @@ pub struct Emu {
     /// Preset forced by the last opened file (NTSC-only PSID tune, a medium's
     /// PAL/NTSC hint) instead of `setup.vic`, until another file is opened.
     model_override: Option<VicModel>,
+    /// SID chip the jukebox asked for (the tune's own) instead of `setup.sid`, until
+    /// another file is opened.
+    sid_override: Option<SidModel>,
+    /// Song the next SID autostart plays (0 = the file's start song).
+    tune_song: u16,
+    /// The tune started last and the cycle its song started at.
+    tune: Option<(TuneStatus, Option<u64>)>,
     /// Auto detection (#132): the medium opened last, how to open it again, the
     /// remembered settings and the probe sampling its run.
     ident: Option<super::detect::Session>,
@@ -731,6 +823,11 @@ pub struct Emu {
     /// SID oscilloscope (#39): traces being collected, publish counter.
     scope: Option<[VecDeque<i16>; 4]>,
     scope_tick: u32,
+    /// Voice mixer (#40), applied to whichever machine runs.
+    mixer: badline_core::c64::sid::Mixer,
+    /// Spectrum display (#40): the last samples and the shown (decaying) bands.
+    spectrum: Option<(VecDeque<f32>, [f32; super::spectrum::BANDS])>,
+    spectrum_tick: u32,
     /// Network side of the modem and its pending sound samples.
     net: crate::modem_net::NetModem,
     /// WiC64 host side (#61).
@@ -770,6 +867,28 @@ impl Emu {
             let snap = tr.clone().map(Vec::from);
             *self.shared.scope.lock().unwrap() = Some(Arc::new(snap));
         }
+    }
+
+    /// Keep the last samples for the spectrum and publish its bands about 25 times
+    /// a second (peaks fall off smoothly).
+    fn feed_spectrum(&mut self, samples: &[f32]) {
+        use super::spectrum;
+        let Some((buf, shown)) = &mut self.spectrum else {
+            return;
+        };
+        buf.extend(samples.iter().copied());
+        let n = buf.len().saturating_sub(spectrum::N);
+        buf.drain(..n);
+        self.spectrum_tick += 1;
+        if self.spectrum_tick < 8 {
+            return;
+        }
+        self.spectrum_tick = 0;
+        let now = spectrum::bands(buf.make_contiguous(), self.audio.rate);
+        for (s, n) in shown.iter_mut().zip(now) {
+            *s = n.max(*s - 0.04);
+        }
+        *self.shared.spectrum.lock().unwrap() = Some(Arc::new(*shown));
     }
 
     pub fn new(setup: Setup, shared: Arc<Shared>) -> Emu {
@@ -816,6 +935,9 @@ impl Emu {
             frame_cycles: 312.0 * 63.0,
             clock_hz: badline_core::PAL_CPU_HZ,
             model_override: None,
+            sid_override: None,
+            tune_song: 0,
+            tune: None,
             ident: None,
             ident_src: None,
             media_store: super::detect::Store::load(&super::detect::Store::path()),
@@ -862,6 +984,9 @@ impl Emu {
             layer_fx: false,
             scope: None,
             scope_tick: 0,
+            mixer: Default::default(),
+            spectrum: None,
+            spectrum_tick: 0,
             net: crate::modem_net::NetModem::new(phonebook),
             wic: crate::wic64_net::NetWic64::new(
                 wic64.unwrap_or_else(crate::wic64_net::Settings::generate),
@@ -1155,8 +1280,17 @@ impl Emu {
             }
             let dt = stat_t.elapsed();
             if dt >= Duration::from_millis(500) {
-                let cycles = self.c64.cpu.cycles - stat_cycles;
+                // Rewind, a state load or a power cycle puts the cycle counter back:
+                // the speed is how fast emulated time moves, either way (it once
+                // wrapped to 429496729 % while rewinding).
+                let cycles = self.c64.cpu.cycles.abs_diff(stat_cycles);
                 let permille = cycles as f64 / self.clock_hz / dt.as_secs_f64() * 1000.0;
+                let permille = if self.c64.cpu.cycles < stat_cycles && !self.rewinding {
+                    // A jump (load, power cycle): no meaningful rate this time.
+                    self.shared.speed.load(Ordering::Relaxed) as f64
+                } else {
+                    permille.min(u32::MAX as f64)
+                };
                 self.shared.speed.store(permille as u32, Ordering::Relaxed);
                 let busy = work.as_secs_f64() / dt.as_secs_f64() * 1000.0;
                 self.shared.busy.store(busy as u32, Ordering::Relaxed);
@@ -1287,9 +1421,15 @@ impl Emu {
             self.modem_sfx.clear();
         }
         if !self.warp {
-            let mut samples = self.c64.take_audio();
+            if self.c64.bus.sid.mixer() != self.mixer {
+                self.c64.set_mixer(self.mixer);
+            }
+            let (mut samples, mut side) = self.c64.take_audio_stereo();
             if self.scope.is_some() {
                 self.feed_scope(&samples);
+            }
+            if self.spectrum.is_some() {
+                self.feed_spectrum(&samples);
             }
             if !self.modem_sfx.is_empty() {
                 for s in &mut samples {
@@ -1306,12 +1446,15 @@ impl Emu {
                 self.last_sample = s;
             }
             if self.setup.volume != 1.0 {
-                for s in &mut samples {
+                for s in samples.iter_mut().chain(&mut side) {
                     *s *= self.setup.volume;
                 }
                 self.last_sample *= self.setup.volume;
             }
-            if self.setup.keep_pitch {
+            // Panorama: stereo frames (the pitch-keeping stretch is mono only).
+            if side.len() == samples.len() && !self.setup.keep_pitch {
+                self.audio.push_stereo(&samples, &side);
+            } else if self.setup.keep_pitch {
                 self.stretched.clear();
                 self.wsola.process(&samples, &mut self.stretched);
                 self.audio.push(&self.stretched);
@@ -1387,17 +1530,26 @@ impl Emu {
             .or_else(|| badline_core::c64::palette::for_machine("colodore", model.is_ntsc()))
             .ok_or("no palette")?;
         let path = recording_path(&req.dir, &self.program_name(), "");
-        let spec = crate::record::Spec::for_timing(t, crop, palette);
+        let spec = match req.window {
+            Some(size) => crate::record::Spec::for_window(size, t),
+            None => crate::record::Spec::for_timing(t, crop, palette),
+        };
         let r = crate::record::Recorder::start(&path, spec)?;
+        if req.window.is_some() {
+            *self.shared.window_frame.lock().unwrap() = None;
+            self.shared.window_capture.store(true, Ordering::Relaxed);
+        }
         self.shared.notice(format!(
             "recording video: {} (stop: same key)",
-            path.display()
+            super::show_path(&path)
         ));
         self.rec = Some(Rec {
             r,
             crop,
             model,
             audio: Vec::new(),
+            window: req.window.is_some(),
+            marks: Vec::new(),
         });
         Ok(())
     }
@@ -1406,12 +1558,27 @@ impl Emu {
     /// index can take a moment); `why` explains an automatic stop.
     fn stop_recording(&mut self, rec: Rec, why: Option<&str>) {
         let shared = self.shared.clone();
+        if rec.window {
+            shared.window_capture.store(false, Ordering::Relaxed);
+            *shared.window_frame.lock().unwrap() = None;
+        }
+        if !rec.marks.is_empty() {
+            let text: String = rec
+                .marks
+                .iter()
+                .map(|(s, l)| format!("{}:{:06.3} {l}\n", *s as u64 / 60, s % 60.0))
+                .collect();
+            let p = rec.r.path().with_extension("marks.txt");
+            if let Err(e) = std::fs::write(&p, text) {
+                shared.notice(format!("video marks: {}: {e}", super::show_path(&p)));
+            }
+        }
         let why = why.map(|w| format!(" ({w})")).unwrap_or_default();
         std::thread::spawn(move || {
             shared.notice(match rec.r.finish() {
                 Ok(s) => format!(
                     "video saved{why}: {} – {}:{:02}, {:.1} MB{}",
-                    s.path.display(),
+                    super::show_path(&s.path),
                     s.seconds as u64 / 60,
                     s.seconds as u64 % 60,
                     s.bytes as f64 / 1e6,
@@ -1434,6 +1601,15 @@ impl Emu {
         };
         if self.warp || self.parked.is_some() {
             rec.audio.clear();
+            return;
+        }
+        if rec.window {
+            let img = self.shared.window_frame.lock().unwrap().clone();
+            let audio = std::mem::take(&mut rec.audio);
+            if !rec.r.frame_window(img, audio) {
+                let rec = self.rec.take().unwrap();
+                self.stop_recording(rec, Some("the encoder stopped"));
+            }
             return;
         }
         if self.c64.bus.vic.model != rec.model {
@@ -1481,8 +1657,10 @@ impl Emu {
         };
         let palette = req.palette.clone();
         let shared = self.shared.clone();
-        self.shared
-            .notice(format!("saving the instant replay: {}", path.display()));
+        self.shared.notice(format!(
+            "saving the instant replay: {}",
+            super::show_path(&path)
+        ));
         std::thread::Builder::new()
             .name("replay".into())
             .spawn(move || {
@@ -1496,7 +1674,7 @@ impl Emu {
                 shared.notice(match res {
                     Ok((secs, bytes)) => format!(
                         "instant replay saved: {} – {}:{:02}, {:.1} MB",
-                        path.display(),
+                        super::show_path(&path),
                         secs as u64 / 60,
                         secs as u64 % 60,
                         bytes as f64 / 1e6
@@ -1626,6 +1804,20 @@ impl Emu {
         self.shared.frame_ready.notify_all();
     }
 
+    /// The tune playing: its song starts counting once the autostart is done.
+    fn tune_status(&mut self) -> Option<TuneStatus> {
+        let now = self.c64.cpu.cycles;
+        let starting = self.autostart.is_some();
+        let hz = self.c64.clock_hz() as u64;
+        let (t, start) = self.tune.as_mut()?;
+        if start.is_none() && !starting {
+            *start = Some(now);
+        }
+        let mut t = t.clone();
+        t.elapsed_ms = start.map(|s| now.saturating_sub(s) * 1000 / hz.max(1));
+        Some(t)
+    }
+
     fn publish_status(&mut self) {
         self.status_t = Instant::now();
         if self.parked.is_some() {
@@ -1708,6 +1900,8 @@ impl Emu {
                 Some((st, _)) => self.agent.status(&st.agent, &self.c64),
                 None => None,
             },
+            tune: self.tune_status(),
+            sid: SidView::of(&self.c64.bus.sid),
             wic64: self.c64.bus.wic64.as_ref().map(|w| Wic64Status {
                 settings: self.wic.settings.clone(),
                 active: w.active() || self.wic.busy(),
@@ -1986,10 +2180,16 @@ impl Emu {
                 j["warp"] = shared.warp.load(Ordering::Relaxed).into();
                 j
             });
-            self.mcp = Some((
-                crate::mcp::State::embedded(roms, telemetry),
-                Box::new(C64::new(self.setup.roms.clone())),
-            ));
+            let shared = Arc::clone(&self.shared);
+            let gui: crate::mcp::GuiFn = Box::new(move |args| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                shared.gui_requests.lock().unwrap().push((args, tx));
+                rx.recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| "gui: the window did not answer".to_string())?
+            });
+            let mut state = crate::mcp::State::embedded(roms, telemetry);
+            state.set_gui(gui);
+            self.mcp = Some((state, Box::new(C64::new(self.setup.roms.clone()))));
         }
     }
 
@@ -2221,6 +2421,8 @@ impl Emu {
                     | Cmd::Hitboxes(_)
                     | Cmd::LayerFx(_)
                     | Cmd::Scope(_)
+                    | Cmd::Mixer(_)
+                    | Cmd::Spectrum(_)
                     | Cmd::DegaussSound
                     | Cmd::SaveReplay(..)
                     | Cmd::Setup(_)
@@ -2339,16 +2541,34 @@ impl Emu {
                 self.agent_observe();
                 Ok(())
             }
-            Cmd::Open(path) => self
-                .open(&path)
-                .map_err(|e| format!("{}: {e}", path.display())),
+            Cmd::Open(path) => {
+                self.sid_override = None;
+                self.open(&path)
+                    .map_err(|e| format!("{}: {e}", super::show_path(&path)))
+            }
+            Cmd::PlayTune { path, song, chip } => {
+                // A cartridge would start instead of BASIC (no READY for the player).
+                if self.c64.bus.cart.is_some() {
+                    self.cart_path = None;
+                    self.c64.bus.set_cartridge(None);
+                    self.shared
+                        .notice("cartridge removed to play the tune".into());
+                }
+                self.sid_override = chip;
+                self.tune_song = song;
+                let r = self
+                    .open(&path)
+                    .map_err(|e| format!("{}: {e}", super::show_path(&path)));
+                self.tune_song = 0;
+                r
+            }
             Cmd::Terminal(book) => {
                 self.start_prg("badline terminal", crate::terminal::prg(&book));
                 Ok(())
             }
             Cmd::Insert(dev, path) => self
                 .insert(dev, &path)
-                .map_err(|e| format!("{}: {e}", path.display())),
+                .map_err(|e| format!("{}: {e}", super::show_path(&path))),
             Cmd::Eject(dev) => {
                 self.eject(dev);
                 Ok(())
@@ -2390,7 +2610,7 @@ impl Emu {
             }
             Cmd::OpenT64(path, n) => self
                 .open_t64(&path, n)
-                .map_err(|e| format!("{}: {e}", path.display())),
+                .map_err(|e| format!("{}: {e}", super::show_path(&path))),
             Cmd::InsertTape(path) => std::fs::read(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|d| badline_core::media::tap::Tap::parse(&d))
@@ -2398,7 +2618,7 @@ impl Emu {
                     self.c64.insert_tape(Some(&tap));
                     self.tape_path = Some(path.clone());
                 })
-                .map_err(|e| format!("{}: {e}", path.display())),
+                .map_err(|e| format!("{}: {e}", super::show_path(&path))),
             Cmd::BlankTape(path) => {
                 self.c64
                     .insert_tape(Some(&badline_core::media::tap::Tap::blank()));
@@ -2441,6 +2661,7 @@ impl Emu {
             }
             Cmd::Sid(model) => {
                 self.setup.sid = model;
+                self.sid_override = None;
                 Ok(())
             }
             Cmd::Vic(model) => {
@@ -2581,7 +2802,41 @@ impl Emu {
                 // coach's: rebuilding a study on this thread froze the game (and
                 // every other MCP call) for many seconds.
                 if !self.agent_offline_call(&body, &reply) {
-                    let _ = reply.send(self.mcp_call(&body));
+                    let resp = self.mcp_call(&body);
+                    // A medium loaded over MCP is identified like one opened here, so
+                    // the agent panel knows the game (feedback 2026-12-08).
+                    if let Some((path, entry)) = crate::mcp::load_file_call(&body)
+                        && let Ok(data) = std::fs::read(&path)
+                    {
+                        self.identify(&path, &data, entry);
+                        self.tune = None;
+                        let sid = path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("sid"));
+                        // A tune started over MCP shows in MUSIC, the mini player and
+                        // the visuals like one picked there.
+                        if sid && let Ok(tune) = badline_core::c64::psid::SidTune::parse(&data) {
+                            let song = match crate::mcp::load_file_song(&body) {
+                                0 => tune.start_song,
+                                s => s.min(tune.songs),
+                            }
+                            .max(1);
+                            self.tune = Some((
+                                TuneStatus {
+                                    path: path.clone(),
+                                    name: tune.name.clone(),
+                                    author: tune.author.clone(),
+                                    released: tune.released.clone(),
+                                    song,
+                                    songs: tune.songs,
+                                    elapsed_ms: None,
+                                    chip: self.c64.bus.sid.model(),
+                                },
+                                None,
+                            ));
+                        }
+                    }
+                    let _ = reply.send(resp);
                 }
                 Ok(())
             }
@@ -2604,6 +2859,13 @@ impl Emu {
                 self.leave_setup();
                 Ok(())
             }
+            Cmd::RecordMark(label) => match &mut self.rec {
+                Some(r) => {
+                    r.marks.push((r.r.seconds(), label));
+                    Ok(())
+                }
+                None => Err("mark: no recording runs".into()),
+            },
             Cmd::Record(req) => match self.rec.take() {
                 Some(r) => {
                     self.stop_recording(r, None);
@@ -2633,7 +2895,7 @@ impl Emu {
                             r.sprites.len(),
                             if r.sid.is_some() { ", music" } else { "" },
                             files.len(),
-                            dir.display()
+                            super::show_path(&dir)
                         ),
                         Err(e) => format!("rip failed: {e}"),
                     });
@@ -2651,11 +2913,12 @@ impl Emu {
                 crate::snapcart::build(&m, &self.program_name())
                     .and_then(|crt| {
                         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                        std::fs::write(&path, crt).map_err(|e| format!("{}: {e}", path.display()))
+                        std::fs::write(&path, crt)
+                            .map_err(|e| format!("{}: {e}", super::show_path(&path)))
                     })
                     .map(|()| {
                         self.shared
-                            .notice(format!("cartridge saved: {}", path.display()));
+                            .notice(format!("cartridge saved: {}", super::show_path(&path)));
                     })
             }
             Cmd::SaveState => self.save_state(false).map(|p| {
@@ -2691,6 +2954,19 @@ impl Emu {
                 if !self.warp {
                     self.modem_sfx
                         .extend(super::crt::degauss_sound(self.audio.rate));
+                }
+                Ok(())
+            }
+            Cmd::Mixer(m) => {
+                self.mixer = m;
+                Ok(())
+            }
+            Cmd::Spectrum(on) => {
+                if on != self.spectrum.is_some() {
+                    self.spectrum = on.then(|| (VecDeque::new(), [0.0; super::spectrum::BANDS]));
+                    if !on {
+                        *self.shared.spectrum.lock().unwrap() = None;
+                    }
                 }
                 Ok(())
             }
@@ -2926,6 +3202,8 @@ impl Emu {
     fn start_prg(&mut self, name: &str, prg: Vec<u8>) {
         self.program = Some(name.into());
         self.model_override = None;
+        self.sid_override = None;
+        self.tune = None;
         self.shared.message.lock().unwrap().take();
         self.autostart = Some(Autostart {
             file: Some(AutoFile::Prg(prg)),
@@ -2970,7 +3248,8 @@ impl Emu {
             self.c64.bus.set_cartridge(Some(*c));
             self.note_io_conflict();
         }
-        self.c64.set_sid_model(self.setup.sid);
+        self.c64
+            .set_sid_model(self.sid_override.unwrap_or(self.setup.sid));
         self.c64.set_vic_model(self.wanted_model());
         self.c64.set_sid_board(self.setup.board);
         self.c64.set_sid_digiboost(self.setup.digiboost);
@@ -3177,16 +3456,17 @@ impl Emu {
                 let g64 = path.with_extension("g64");
                 eprintln!(
                     "{}: not a clean D64 any more ({e}), saving G64",
-                    path.display()
+                    super::show_path(&path)
                 );
                 (g64, disk.to_image("g64")?)
             }
             Err(e) => return Err(e),
         };
-        std::fs::write(&target, image).map_err(|e| format!("{}: {e}", target.display()))?;
+        std::fs::write(&target, image)
+            .map_err(|e| format!("{}: {e}", super::show_path(&target)))?;
         disk.dirty = false;
         self.shared
-            .notice(format!("drive {dev}: saved {}", target.display()));
+            .notice(format!("drive {dev}: saved {}", super::show_path(&target)));
         self.media[i] = Some(target);
         Ok(())
     }
@@ -3317,6 +3597,7 @@ impl Emu {
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         self.program = path.file_stem().map(|s| s.to_string_lossy().into_owned());
         self.model_override = None;
+        self.tune = None;
         self.identify(path, &data, None);
         let ext = path
             .extension()
@@ -3368,7 +3649,25 @@ impl Emu {
                 if tune.ntsc_only() && !self.setup.vic.is_ntsc() {
                     self.model_override = Some(VicModel::Mos6567R8);
                 }
-                AutoFile::Sid(tune)
+                let song = match self.tune_song {
+                    0 => tune.start_song,
+                    s => s.min(tune.songs),
+                }
+                .max(1);
+                self.tune = Some((
+                    TuneStatus {
+                        path: path.to_path_buf(),
+                        name: tune.name.clone(),
+                        author: tune.author.clone(),
+                        released: tune.released.clone(),
+                        song,
+                        songs: tune.songs,
+                        elapsed_ms: None,
+                        chip: self.sid_override.unwrap_or(self.setup.sid),
+                    },
+                    None,
+                ));
+                AutoFile::Sid(tune, song)
             }
             "tap" => {
                 let tap = badline_core::media::tap::Tap::parse(&data)?;
@@ -3385,7 +3684,7 @@ impl Emu {
         self.shared.message.lock().unwrap().take();
         if let Some(m) = self
             .model_override
-            .filter(|_| matches!(file, AutoFile::Sid(_)))
+            .filter(|_| matches!(file, AutoFile::Sid(..)))
         {
             self.shared.notice(format!(
                 "NTSC-only tune – runs on the {} preset",
@@ -3616,6 +3915,8 @@ impl Emu {
     /// Autostart entry `n` of a T64 archive (injected like a PRG).
     fn open_t64(&mut self, path: &Path, n: usize) -> Result<(), String> {
         self.model_override = None;
+        self.sid_override = None;
+        self.tune = None;
         let data = std::fs::read(path).map_err(|e| e.to_string())?;
         let t = badline_core::media::t64::T64::parse(&data)?;
         let e = t
@@ -3647,10 +3948,11 @@ impl Emu {
     fn save_tape(&mut self) -> Result<(), String> {
         let path = self.tape_path.clone().ok_or("tape has no file")?;
         let tap = self.c64.tape_image().ok_or("no tape")?;
-        std::fs::write(&path, tap.to_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::write(&path, tap.to_bytes())
+            .map_err(|e| format!("{}: {e}", super::show_path(&path)))?;
         self.c64.bus.tape.modified = false;
         self.shared
-            .notice(format!("tape saved: {}", path.display()));
+            .notice(format!("tape saved: {}", super::show_path(&path)));
         Ok(())
     }
 
@@ -3765,8 +4067,8 @@ impl Emu {
                     a.load_cmd = Some(cmd);
                     Ok(false)
                 }
-                Some(AutoFile::Sid(tune)) => {
-                    m.start_sid_tune(&tune, 0)?;
+                Some(AutoFile::Sid(tune, song)) => {
+                    m.start_sid_tune(&tune, song)?;
                     Ok(true)
                 }
                 Some(AutoFile::Tape(tap)) => {
@@ -4068,7 +4370,7 @@ enum AutoFile {
     Prg(Vec<u8>),
     Disk(Disk),
     Storage(Storage),
-    Sid(badline_core::c64::psid::SidTune),
+    Sid(badline_core::c64::psid::SidTune, u16),
     Tape(badline_core::media::tap::Tap),
 }
 

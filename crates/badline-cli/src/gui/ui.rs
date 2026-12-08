@@ -12,6 +12,7 @@ use egui::{
 
 mod media;
 pub mod menu;
+mod music;
 mod settings;
 
 use super::config::{Config, DriveMode};
@@ -190,6 +191,8 @@ pub enum Action {
     Degauss,
     /// Write the third-party license texts to the data folder and open them.
     OpenLicenses,
+    /// Show a short notice in the picture (OSD).
+    Notice(String),
     Quit,
 }
 
@@ -257,6 +260,8 @@ pub struct View<'a> {
     pub hitboxes: &'a [(u8, egui::Rect)],
     /// SID oscilloscope traces (#39): voices 1-3 and the mix, when shown.
     pub scope: Option<std::sync::Arc<[Vec<i16>; 4]>>,
+    /// Spectrum bands (#40), when shown.
+    pub spectrum: Option<std::sync::Arc<[f32; super::spectrum::BANDS]>>,
 }
 
 pub struct Ui {
@@ -296,6 +301,12 @@ pub struct Ui {
     /// Letters typed in the file list (jump to the first match).
     type_ahead: (String, Option<std::time::Instant>),
     actions: Vec<Action>,
+    /// MUSIC tab: jukebox, library, playlist (#43).
+    pub(super) music: music::Music,
+    /// Playlist entry a popup asks about.
+    music_pick: Option<usize>,
+    /// Music visuals (#45).
+    visuals: super::visuals::Visuals,
     states: super::states_page::StatesPage,
 }
 
@@ -309,6 +320,9 @@ impl Ui {
             .unwrap_or_default();
         Ui {
             open: false,
+            music: Default::default(),
+            music_pick: None,
+            visuals: Default::default(),
             update: UpdateView::default(),
             capture: None,
             map_capture: None,
@@ -356,6 +370,11 @@ impl Ui {
         self.map_capture = None;
         // The key that ended the capture reached egui too: not a menu step.
         self.capture_ended = true;
+    }
+
+    /// Show this menu tab (the `gui` MCP tool).
+    pub fn set_tab(&mut self, t: menu::Tab) {
+        self.menu.tab = t;
     }
 
     pub fn toggle(&mut self) {
@@ -496,6 +515,11 @@ impl Ui {
         self.guarded(st, &[8, 9], true, true, Pending::Emu(Cmd::LoadState(which)));
     }
 
+    /// A short notice in the picture.
+    pub(super) fn shared_notice(&mut self, msg: String) {
+        self.actions.push(Action::Notice(msg));
+    }
+
     pub fn request_open(&mut self, st: &Status, path: PathBuf) {
         let Some(path) = self.open_archive(path) else {
             return;
@@ -508,8 +532,28 @@ impl Ui {
 
     /// Draw everything for one frame; returns the actions taken.
     pub fn show(&mut self, ctx: &egui::Context, cfg: &mut Config, v: &View) -> Vec<Action> {
+        self.music_tick(cfg, v);
+        if self.music.working() {
+            // Scan or download in the background: show its progress.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         if cfg.video.status_line && !self.open {
             status_line(ctx, cfg, v);
+        }
+        if cfg.music.visuals && !self.open && v.status.tune.is_some() && !v.paused {
+            let dt = ctx.input(|i| i.stable_dt);
+            self.visuals.update(&v.status.sid, v.status.sid.clock, dt);
+            let pic = v.picture.intersect(ctx.content_rect());
+            let p = ctx
+                .layer_painter(egui::LayerId::new(
+                    egui::Order::Background,
+                    egui::Id::unique("visuals"),
+                ))
+                .with_clip_rect(pic);
+            self.visuals.paint(&p, pic, &v.status.sid);
+        }
+        if cfg.music.mini && !self.open {
+            self.mini_player(ctx, v);
         }
         if self.open {
             self.menu_frame(ctx, cfg, v);
@@ -554,6 +598,11 @@ impl Ui {
         {
             scope(ctx, v.picture, tr);
         }
+        if let Some(b) = &v.spectrum
+            && !self.open
+        {
+            spectrum(ctx, v.picture, b);
+        }
         self.start_hints(ctx, cfg, v);
         std::mem::take(&mut self.actions)
     }
@@ -576,6 +625,7 @@ impl Ui {
             || std::mem::take(&mut self.capture_ended);
         let out = menu::frame(&mut menu, ctx, &status, blocked, |r, menu| match menu.tab {
             menu::Tab::Media => self.tab_media(r, menu, cfg, v),
+            menu::Tab::Music => self.tab_music(r, menu, cfg, v),
             menu::Tab::Machine => self.tab_machine(r, menu, cfg, v),
             menu::Tab::Video => self.tab_video(r, menu, cfg, v),
             menu::Tab::Audio => self.tab_audio(r, menu, cfg, v),
@@ -682,7 +732,9 @@ impl Ui {
             return;
         }
         let issues: Vec<_> = v.checks.iter().filter(|c| c.level != Level::Ok).collect();
-        if !cfg.ui.start_hints && issues.is_empty() {
+        // Demo mode: never the card (it swallowed keys in a scripted show).
+        if super::demo() || (!cfg.ui.start_hints && issues.is_empty()) {
+            self.hints_until = None;
             return;
         }
         let bottom = if cfg.video.status_line {
@@ -921,7 +973,8 @@ fn scope(ctx: &egui::Context, picture: egui::Rect, tr: &[Vec<i16>; 4]) {
     );
     let p = ctx
         .layer_painter(egui::LayerId::new(
-            egui::Order::Background,
+            // Above the music visuals (#45).
+            egui::Order::Middle,
             egui::Id::unique("scope"),
         ))
         .with_clip_rect(rect);
@@ -970,6 +1023,60 @@ fn scope(ctx: &egui::Context, picture: egui::Rect, tr: &[Vec<i16>; 4]) {
             .collect();
         p.add(egui::Shape::line(pts, egui::Stroke::new(1.3, COLORS[n])));
     }
+}
+
+/// Spectrum display (#40): bars at the bottom left of the picture, 40 Hz – 16 kHz.
+fn spectrum(ctx: &egui::Context, picture: egui::Rect, b: &[f32; super::spectrum::BANDS]) {
+    let (w, h) = (280.0f32.min(picture.width() * 0.45), 120.0);
+    let rect = egui::Rect::from_min_size(
+        picture.left_bottom() + egui::vec2(12.0, -(h + 34.0)),
+        egui::vec2(w, h),
+    );
+    let p = ctx
+        .layer_painter(egui::LayerId::new(
+            // Above the music visuals (#45).
+            egui::Order::Middle,
+            egui::Id::unique("spectrum"),
+        ))
+        .with_clip_rect(rect);
+    p.rect_filled(rect, 6.0, Color32::from_black_alpha(170));
+    let inner = rect.shrink2(egui::vec2(6.0, 6.0));
+    let bw = inner.width() / b.len() as f32;
+    for (i, &v) in b.iter().enumerate() {
+        if v <= 0.0 {
+            continue;
+        }
+        let x = inner.left() + i as f32 * bw;
+        let top = inner.bottom() - v * inner.height();
+        // Low bands green, mids yellow, highs red-orange (like the scope's voices).
+        let t = i as f32 / (b.len() - 1) as f32;
+        let c = if t < 0.5 {
+            lerp_color(
+                Color32::from_rgb(0x9A, 0xE2, 0x9B),
+                Color32::from_rgb(0xED, 0xF1, 0x71),
+                t * 2.0,
+            )
+        } else {
+            lerp_color(
+                Color32::from_rgb(0xED, 0xF1, 0x71),
+                Color32::from_rgb(0xF0, 0x8A, 0x5D),
+                t * 2.0 - 1.0,
+            )
+        };
+        p.rect_filled(
+            egui::Rect::from_min_max(
+                egui::pos2(x + 0.5, top),
+                egui::pos2(x + bw - 0.5, inner.bottom()),
+            ),
+            0.0,
+            c,
+        );
+    }
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
 
 /// On-screen display at the top left of the picture: warp/pause badges and the
@@ -1317,7 +1424,7 @@ impl FileBrowser {
         if self.at_drives() {
             "Drives".into()
         } else {
-            self.dir.display().to_string()
+            super::show_path(&self.dir)
         }
     }
 

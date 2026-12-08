@@ -67,6 +67,11 @@ pub enum Hot {
     Freeze,
     /// SID oscilloscope on / off (#39).
     Scope,
+    /// Jukebox: next / previous tune, mini player (#43).
+    NextTune,
+    PrevTune,
+    MiniPlayer,
+    Visuals,
     /// AI agent panel on / off (#109).
     AgentPanel,
     /// Hand control to the AI agent's rules (#109; any input takes it back).
@@ -74,7 +79,7 @@ pub enum Hot {
 }
 
 impl Hot {
-    pub const ALL: [Hot; 45] = [
+    pub const ALL: [Hot; 49] = [
         Hot::Menu,
         Hot::Warp,
         Hot::Fullscreen,
@@ -96,6 +101,10 @@ impl Hot {
         Hot::Decline,
         Hot::Freeze,
         Hot::Scope,
+        Hot::NextTune,
+        Hot::PrevTune,
+        Hot::MiniPlayer,
+        Hot::Visuals,
         Hot::AgentPanel,
         Hot::AgentHandBack,
         Hot::DisplaySetup,
@@ -159,6 +168,10 @@ impl Hot {
             Hot::Decline => "decline",
             Hot::Freeze => "freeze",
             Hot::Scope => "scope",
+            Hot::NextTune => "next_tune",
+            Hot::PrevTune => "prev_tune",
+            Hot::MiniPlayer => "mini_player",
+            Hot::Visuals => "music_visuals",
             Hot::Rewind => "rewind",
             Hot::CycleRunAhead => "cycle_run_ahead",
             Hot::LoadState(n) => {
@@ -208,6 +221,10 @@ impl Hot {
             Hot::Degauss => "degauss the CRT look",
             Hot::Hitboxes => "sprite hitboxes on / off",
             Hot::Scope => "SID oscilloscope on / off",
+            Hot::NextTune => "Jukebox: next tune",
+            Hot::PrevTune => "Jukebox: previous tune",
+            Hot::MiniPlayer => "Jukebox mini player on / off",
+            Hot::Visuals => "Music visuals on / off",
             Hot::Inspector => "inspector (debugger, memory, graphics, cheats) on / off",
             Hot::AgentPanel => "AI agent panel on / off",
             Hot::AgentHandBack => "hand control to the AI agent",
@@ -272,6 +289,10 @@ impl Hot {
             Hot::Decline => (&["Alt+N"], ""),
             Hot::Freeze => (&["Alt+Z"], ""),
             Hot::Scope => (&["Alt+O"], ""),
+            Hot::NextTune => (&["Alt+PageDown"], ""),
+            Hot::PrevTune => (&["Alt+PageUp"], ""),
+            Hot::MiniPlayer => (&["Alt+J"], ""),
+            Hot::Visuals => (&["Alt+Shift+J"], ""),
             Hot::Rewind => (&["Alt+Left"], ""),
             Hot::CycleRunAhead => (&["Alt+A"], ""),
             Hot::LoadState(n) => {

@@ -222,6 +222,18 @@ fn rgb(p: &[[u8; 3]; 16], c: u8) -> Color32 {
 }
 
 impl Inspector {
+    /// Switch to a tab by name (cpu, memory, graphics, cheats); `false` = unknown.
+    pub fn set_tab(&mut self, name: &str) -> bool {
+        self.tab = match name {
+            "cpu" => Tab::Cpu,
+            "memory" => Tab::Memory,
+            "graphics" => Tab::Graphics,
+            "cheats" => Tab::Cheats,
+            _ => return false,
+        };
+        true
+    }
+
     /// Draw the panel into `rect`; returns the commands for the emulation thread.
     pub fn show(
         &mut self,

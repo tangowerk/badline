@@ -52,6 +52,7 @@ pub enum Device {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Media,
+    Music,
     Machine,
     Video,
     Audio,
@@ -61,8 +62,9 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] = [
+    pub const ALL: [Tab; 8] = [
         Tab::Media,
+        Tab::Music,
         Tab::Machine,
         Tab::Video,
         Tab::Audio,
@@ -74,6 +76,7 @@ impl Tab {
     pub fn label(self) -> &'static str {
         match self {
             Tab::Media => "MEDIA",
+            Tab::Music => "MUSIC",
             Tab::Machine => "MACHINE",
             Tab::Video => "VIDEO",
             Tab::Audio => "AUDIO",
@@ -119,6 +122,12 @@ pub enum Sub {
     Licenses,
     /// The running program as auto detection knows it (MEDIA, #132).
     Medium,
+    /// MUSIC (#43): composer letters (`None`) or the groups under one letter.
+    Composers(Option<char>),
+    /// MUSIC: the tunes of one composer/folder.
+    Group(String),
+    /// MUSIC: the playlist.
+    Playlist,
 }
 
 #[derive(Clone, Debug)]

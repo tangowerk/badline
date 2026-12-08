@@ -113,6 +113,26 @@ pub struct Renderer {
     /// Number of the last presented image (counts every present; feedback and the
     /// presentation log refer to it).
     pub presents: u64,
+    /// Read the presented pictures back (window recording).
+    pub capture: bool,
+    can_capture: bool,
+    /// The surface itself can be copied from; else a recording renders each
+    /// picture a second time into `offscreen`.
+    surface_copy: bool,
+    offscreen: Option<wgpu::Texture>,
+    readback: Option<Readback>,
+    captured: Option<crate::record::WinImage>,
+}
+
+/// One picture on its way back from the GPU.
+struct Readback {
+    buf: wgpu::Buffer,
+    w: u32,
+    h: u32,
+    row: u32,
+    /// Copied in a submitted frame, mapping requested.
+    pending: bool,
+    ready: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Renderer {
@@ -153,6 +173,19 @@ impl Renderer {
         // VSync; the palette is converted to linear for sRGB surfaces.
         config.present_mode = wgpu::PresentMode::AutoVsync;
         config.desired_maximum_frame_latency = 1;
+        let caps = surface.get_capabilities(&adapter);
+        // Window recording reads the presented picture back.
+        let surface_copy = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
+        let can_capture = matches!(
+            config.format,
+            wgpu::TextureFormat::Bgra8Unorm
+                | wgpu::TextureFormat::Bgra8UnormSrgb
+                | wgpu::TextureFormat::Rgba8Unorm
+                | wgpu::TextureFormat::Rgba8UnormSrgb
+        );
+        if can_capture && surface_copy {
+            config.usage |= wgpu::TextureUsages::COPY_SRC;
+        }
         surface.configure(&device, &config);
         let mailbox = surface
             .get_capabilities(&adapter)
@@ -271,6 +304,12 @@ impl Renderer {
             smart_seq: u64::MAX,
             reserve_bottom: 0,
             reserve_right: 0,
+            capture: false,
+            can_capture,
+            surface_copy,
+            offscreen: None,
+            readback: None,
+            captured: None,
         })
     }
 
@@ -516,7 +555,57 @@ impl Renderer {
         self.draw(tex, false, ui);
     }
 
+    /// Surface size in physical pixels.
+    pub fn config_size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Whether the window can be recorded as shown.
+    pub fn can_capture(&self) -> bool {
+        self.can_capture
+    }
+
+    /// The newest picture read back since the last call.
+    pub fn take_captured(&mut self) -> Option<crate::record::WinImage> {
+        self.captured.take()
+    }
+
+    /// Finish a readback whose mapping completed (never blocks).
+    fn collect_readback(&mut self) {
+        let Some(rb) = &mut self.readback else {
+            return;
+        };
+        if !rb.pending {
+            return;
+        }
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        if !rb.ready.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        rb.pending = false;
+        let (w, h) = (rb.w as usize, rb.h as usize);
+        let mut data = Vec::with_capacity(w * h * 4);
+        if let Ok(view) = rb.buf.get_mapped_range(..) {
+            for y in 0..h {
+                data.extend_from_slice(&view[y * rb.row as usize..][..w * 4]);
+            }
+        }
+        rb.buf.unmap();
+        if data.len() == w * h * 4 {
+            self.captured = Some(crate::record::WinImage {
+                w,
+                h,
+                bgra: matches!(
+                    self.config.format,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+                ),
+                data,
+            });
+        }
+    }
+
     fn draw(&mut self, tex: wgpu::SurfaceTexture, picture: bool, ui: UiPaint) {
+        self.collect_readback();
         let view = tex
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -534,12 +623,21 @@ impl Renderer {
         let extra =
             self.egui
                 .update_buffers(&self.device, &self.queue, &mut enc, &ui.prims, &screen);
-        {
+        // BFI dark refreshes stay out of a recording; one readback in flight.
+        let record = self.capture
+            && self.can_capture
+            && picture
+            && self.readback.as_ref().is_none_or(|r| !r.pending);
+        let offscreen = (record && !self.surface_copy).then(|| self.offscreen_target());
+        let off_view = offscreen
+            .as_ref()
+            .map(|t| t.create_view(&wgpu::TextureViewDescriptor::default()));
+        for v in std::iter::once(&view).chain(off_view.as_ref()) {
             let mut pass = enc
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("present"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
+                        view: v,
                         resolve_target: None,
                         depth_slice: None,
                         ops: wgpu::Operations {
@@ -557,7 +655,20 @@ impl Renderer {
             }
             self.egui.render(&mut pass, &ui.prims, &screen);
         }
+        let copied = record && {
+            let src = offscreen.as_ref().unwrap_or(&tex.texture);
+            self.copy_out(&mut enc, src)
+        };
         self.queue.submit(extra.into_iter().chain([enc.finish()]));
+        if copied && let Some(rb) = &mut self.readback {
+            rb.pending = true;
+            let ready = Arc::clone(&rb.ready);
+            rb.buf.map_async(wgpu::MapMode::Read, .., move |r| {
+                if r.is_ok() {
+                    ready.store(true, std::sync::atomic::Ordering::Release);
+                }
+            });
+        }
         for id in &ui.delta.free {
             self.egui.free_texture(id);
         }
@@ -567,6 +678,93 @@ impl Renderer {
             f.before_present(self.presents);
         }
         self.queue.present(tex);
+    }
+}
+
+impl Renderer {
+    /// Copy the presented picture into the readback buffer (only when the last one
+    /// came back: at most one in flight).
+    /// The texture a recording renders into when the surface cannot be copied
+    /// (same size and format as the surface).
+    fn offscreen_target(&mut self) -> wgpu::Texture {
+        let (w, h) = (self.config.width, self.config.height);
+        if let Some(t) = &self.offscreen
+            && t.width() == w
+            && t.height() == h
+        {
+            return t.clone();
+        }
+        let t = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("window recording"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        self.offscreen = Some(t.clone());
+        t
+    }
+
+    fn copy_out(&mut self, enc: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) -> bool {
+        let (w, h) = (tex.width(), tex.height());
+        if self.readback.as_ref().is_some_and(|r| r.pending) {
+            return false;
+        }
+        let row = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        if self.readback.as_ref().is_none_or(|r| r.w != w || r.h != h) {
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("window readback"),
+                size: row as u64 * h as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            self.readback = Some(Readback {
+                buf,
+                w,
+                h,
+                row,
+                pending: false,
+                ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            });
+        }
+        let rb = self.readback.as_ref().unwrap();
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rb.buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
+    }
+
+    /// Stop reading pictures back and free the buffer.
+    pub fn stop_capture(&mut self) {
+        self.capture = false;
+        if let Some(rb) = self.readback.take()
+            && rb.pending
+        {
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+        self.captured = None;
+        self.offscreen = None;
     }
 }
 

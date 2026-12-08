@@ -15,6 +15,7 @@ pub mod fastloaders;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod hashtest;
+pub mod hvsc;
 pub mod koala;
 pub mod licenses;
 pub mod mcp;

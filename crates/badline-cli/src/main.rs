@@ -67,6 +67,19 @@ struct GuiArgs {
     /// it plays from the start without a recording of your play.
     #[arg(long)]
     agent: bool,
+    /// With --agent: no coach – the agent plays its remembered rules only.
+    #[arg(long)]
+    no_coach: bool,
+    /// Use this config file instead of the usual one.
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// Never write the config file (settings changed in the menu last until quit).
+    #[arg(long)]
+    no_save_config: bool,
+    /// Demo/kiosk mode for recordings and shows: no system-check card or start hints,
+    /// no display-strategy notices, home folder shown as ~, config not written.
+    #[arg(long)]
+    demo: bool,
 }
 
 // Parsed once at start-up: variant size does not matter.
@@ -464,6 +477,16 @@ enum Cmd {
     },
     /// Print the licenses of the third-party components built into badline.
     Licenses,
+    /// SID tune library (HVSC): index a folder, search it, or download the complete
+    /// High Voltage SID Collection.
+    Hvsc {
+        /// scan (statistics), search <words…>, download, or latest (version only).
+        action: String,
+        words: Vec<String>,
+        /// Collection folder (default: the downloaded one in the data folder).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
     /// Remote monitor for IDEs: VICE's binary monitor protocol on a headless C64
     /// (VS64, C64 Studio, IceBroLite, … – point them at the address).
     Monitor {
@@ -535,6 +558,10 @@ fn gui(file: Option<PathBuf>, args: GuiArgs) -> Result<(), String> {
         mcp: args.mcp,
         binmon: args.binmon,
         agent: args.agent,
+        no_coach: args.no_coach,
+        config: args.config,
+        no_save_config: args.no_save_config || args.demo,
+        demo: args.demo,
     })
 }
 
@@ -761,6 +788,7 @@ fn main() -> ExitCode {
             dry_run,
             pretend,
         } => run_update(check, dry_run, pretend.as_deref()),
+        Cmd::Hvsc { action, words, dir } => run_hvsc(&action, &words, dir),
         Cmd::Licenses => {
             // A closed pipe (`badline licenses | head`) ends the output quietly.
             use std::io::Write;
@@ -2199,6 +2227,76 @@ fn run_update(check: bool, dry_run: bool, pretend: Option<&str>) -> Result<(), S
             println!("installed {} at {}", u.tag, exe.display());
         }
         None => println!("dry run: nothing replaced"),
+    }
+    Ok(())
+}
+
+fn run_hvsc(action: &str, words: &[String], dir: Option<PathBuf>) -> Result<(), String> {
+    use badline_cli::hvsc;
+    let dl = hvsc::download_dir();
+    let root = || -> Result<PathBuf, String> {
+        let d = dir.clone().unwrap_or_else(|| dl.clone());
+        hvsc::find_root(&d).ok_or_else(|| {
+            format!(
+                "{}: no tune folder (badline hvsc download, or --dir <HVSC folder>)",
+                d.display()
+            )
+        })
+    };
+    match action {
+        "latest" => {
+            let (v, url) = hvsc::latest()?;
+            println!("HVSC #{v}: {url}");
+        }
+        "download" => {
+            let dest = dir.clone().unwrap_or(dl);
+            let (v, root) = hvsc::download(&dest, &mut |msg, frac| {
+                match frac {
+                    Some(f) => eprint!("\r{msg} ({:.0} %)   ", f * 100.0),
+                    None => eprint!("\r{msg}   "),
+                }
+                true
+            })?;
+            eprintln!();
+            println!("HVSC #{v} in {}", root.display());
+        }
+        "scan" | "search" => {
+            let root = root()?;
+            let t0 = std::time::Instant::now();
+            let lib = hvsc::Library::scan(&root)?;
+            let secs = t0.elapsed().as_secs_f64();
+            if action == "scan" {
+                let known = lib.tunes.iter().filter(|t| !t.lengths.is_empty()).count();
+                let multi = lib.tunes.iter().filter(|t| t.sids > 1).count();
+                let songs: u32 = lib.tunes.iter().map(|t| t.songs as u32).sum();
+                println!(
+                    "{}: {} tunes ({songs} songs) in {} groups, {known} with song lengths \
+                     ({} database entries), {multi} multi-SID – {secs:.1} s",
+                    root.display(),
+                    lib.tunes.len(),
+                    lib.groups().len(),
+                    lib.songlengths
+                );
+            } else {
+                let q = words.join(" ");
+                for i in lib.search(&q, 50) {
+                    let t = &lib.tunes[i];
+                    let len = t
+                        .length(t.start_song)
+                        .map(|ms| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60))
+                        .unwrap_or_else(|| "?".into());
+                    println!(
+                        "{}  –  {} / {} ({}), {} song(s), {len}",
+                        t.path, t.name, t.author, t.released, t.songs
+                    );
+                }
+            }
+        }
+        a => {
+            return Err(format!(
+                "unknown action {a} (scan, search, download, latest)"
+            ));
+        }
     }
     Ok(())
 }

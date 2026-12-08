@@ -816,6 +816,75 @@ pub struct Sid {
     samples: Vec<f32>,
     /// Per-voice tap for an oscilloscope (off unless the host asks).
     pub scope: Scope,
+    /// Voice mixer (#40): the host's mute/solo and panorama, and what follows from it.
+    mixer: Mixer,
+    tap: Tap,
+}
+
+/// Host-side voice mixer (#40): mute/solo per voice and for digis, stereo panorama.
+/// A listening aid, not machine state – never saved, and with everything audible and
+/// no panorama the output is exactly the chip's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mixer {
+    /// Audible parts: bits 0-2 = voices 1-3, bit 3 = digis (off = the volume stage
+    /// stays at 15: $D418 digis and volume fades are gone).
+    pub on: u8,
+    /// Panorama per voice, −1 (left) … 1 (right); `None` = mono.
+    pub pan: Option<[f32; 3]>,
+}
+
+impl Default for Mixer {
+    fn default() -> Mixer {
+        Mixer { on: 0xF, pan: None }
+    }
+}
+
+/// What the mixer makes of the routing (recomputed lazily, never saved): effective
+/// voice masks, the side signal (L − R) / 2 of the panorama and its output stage.
+#[derive(Clone, Debug)]
+struct Tap {
+    stale: bool,
+    direct_mask: [i32; 3],
+    filter_mask: [i32; 3],
+    stereo: bool,
+    /// Pan per voice in 1/256 (−256 … 256), and of the filter output (mean of the
+    /// audible routed voices – the analog filter can't be split).
+    pan: [i64; 3],
+    filter_pan: f64,
+    /// Side input of the direct path since the last flush (× 256), side sample sum.
+    side: i64,
+    sum: f64,
+    hp_x: f64,
+    hp_y: f64,
+    lp: BoardLp,
+    samples: Vec<f32>,
+}
+
+impl Default for Tap {
+    fn default() -> Tap {
+        Tap {
+            stale: true,
+            direct_mask: [0; 3],
+            filter_mask: [0; 3],
+            stereo: false,
+            pan: [0; 3],
+            filter_pan: 0.0,
+            side: 0,
+            sum: 0.0,
+            hp_x: 0.0,
+            hp_y: 0.0,
+            lp: BoardLp::default(),
+            samples: Vec::new(),
+        }
+    }
+}
+
+impl crate::state::Field for Mixer {
+    fn field(&mut self, _: &mut crate::state::Snap) {}
+}
+
+impl crate::state::Field for Tap {
+    fn field(&mut self, _: &mut crate::state::Snap) {}
 }
 
 /// Oscilloscope tap (#39): each voice's digital output (waveform × envelope, before
@@ -877,6 +946,8 @@ impl Sid {
             lp: BoardLp::default(),
             samples: Vec::new(),
             scope: Scope::default(),
+            mixer: Mixer::default(),
+            tap: Tap::default(),
         };
         let scale = [0, 1, 2].map(|i| sid.output.out_scale(i));
         sid.filter.set_out_scale(scale);
@@ -899,6 +970,7 @@ impl Sid {
         );
         let samples = std::mem::take(&mut self.samples);
         let scope = std::mem::take(&mut self.scope);
+        let mixer = self.mixer;
         let model = self.model();
         let filter = *self.filter.profile;
         let output = self.output.clone();
@@ -917,6 +989,7 @@ impl Sid {
         self.output = output;
         self.samples = samples;
         self.scope = scope;
+        self.mixer = mixer;
         self.set_model(model);
     }
 
@@ -996,6 +1069,7 @@ impl Sid {
             _ if self.rate == 0 => BoardLp::default(),
             _ => BoardLp::new(BOARD_LP_HZ, self.rate as f64),
         };
+        self.tap.lp = self.lp;
     }
 
     /// Chip clock in Hz.
@@ -1036,6 +1110,10 @@ impl Sid {
         self.filter.take();
         self.sum = 0.0;
         self.n = 0;
+        self.tap.hp_x = 0.0;
+        self.tap.hp_y = 0.0;
+        self.tap.side = 0;
+        self.tap.sum = 0.0;
     }
 
     /// Change a running sample rate slightly (host drift control) without resetting
@@ -1051,9 +1129,65 @@ impl Sid {
         std::mem::take(&mut self.samples)
     }
 
-    /// One φ2 cycle; `SAMPLE` = collect output samples.
+    /// The side signal (L − R) / 2 of the samples taken last (empty while mono):
+    /// left = sample + side, right = sample − side.
+    pub fn take_side(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.tap.samples)
+    }
+
+    pub fn mixer(&self) -> Mixer {
+        self.mixer
+    }
+
+    /// Set the voice mixer (#40); takes effect from the next cycle.
+    pub fn set_mixer(&mut self, m: Mixer) {
+        if m != self.mixer {
+            self.mixer = m;
+            self.tap.stale = true;
+        }
+    }
+
+    /// Effective masks and panorama from the routing and the mixer.
+    #[cold]
+    fn refresh_tap(&mut self) {
+        let t = &mut self.tap;
+        t.stale = false;
+        let on = self.mixer.on;
+        for i in 0..3 {
+            let keep = if on & (1 << i) != 0 { -1 } else { 0 };
+            t.direct_mask[i] = self.direct_mask[i] & keep;
+            t.filter_mask[i] = self.filter_mask[i] & keep;
+        }
+        let stereo = self.mixer.pan.is_some();
+        if stereo && !t.stereo {
+            t.side = 0;
+            t.sum = 0.0;
+            t.hp_x = 0.0;
+            t.hp_y = 0.0;
+            t.lp = self.lp;
+            t.lp.clear();
+        }
+        t.stereo = stereo;
+        if !stereo {
+            t.samples = Vec::new();
+        }
+        let pan = self.mixer.pan.unwrap_or([0.0; 3]);
+        // A voice at p goes (1 − p) left, (1 + p) right: side = −p · voice.
+        t.pan = pan.map(|p| (-p.clamp(-1.0, 1.0) * 256.0).round() as i64);
+        let routed: Vec<f32> = (0..3)
+            .filter(|&i| t.filter_mask[i] != 0)
+            .map(|i| pan[i].clamp(-1.0, 1.0))
+            .collect();
+        t.filter_pan = if routed.is_empty() {
+            0.0
+        } else {
+            -(routed.iter().sum::<f32>() as f64) / routed.len() as f64
+        };
+    }
+
+    /// One φ2 cycle; `SAMPLE` = collect output samples, `STEREO` = the side signal too.
     #[inline(always)]
-    fn clock<const SAMPLE: bool>(&mut self) {
+    fn clock<const SAMPLE: bool, const STEREO: bool>(&mut self) {
         self.osc3_prev = self.voices[2].out;
         if self.lockstep {
             self.clock_lockstep();
@@ -1072,7 +1206,7 @@ impl Sid {
             }
         }
         if SAMPLE {
-            self.mix();
+            self.mix::<STEREO>();
         }
     }
 
@@ -1126,12 +1260,30 @@ impl Sid {
             self.hp_y = self.hp_a * (self.hp_y + x - self.hp_x);
             self.hp_x = x;
             self.samples.push(self.hp_y as f32);
+            if self.tap.stereo {
+                self.side_sample();
+            }
             if self.scope.on {
                 self.tap_scope();
             }
             self.sum = 0.0;
             self.n = 0;
         }
+    }
+
+    /// The side signal's sample: same scale and board stages as the sum.
+    #[cold]
+    #[inline(never)]
+    fn side_sample(&mut self) {
+        let t = &mut self.tap;
+        let mut x = t.sum / (self.n as f64 * UNIT) * OUTPUT_LEVEL;
+        if t.lp.on {
+            x = t.lp.run(x);
+        }
+        t.hp_y = self.hp_a * (t.hp_y + x - t.hp_x);
+        t.hp_x = x;
+        t.samples.push(t.hp_y as f32);
+        t.sum = 0.0;
     }
 
     /// One oscilloscope point per voice: waveform centred, scaled by the envelope.
@@ -1151,25 +1303,41 @@ impl Sid {
     fn flush_mix(&mut self) {
         let n = std::mem::take(&mut self.mix_n);
         let dc = self.direct_dc as i64 * (n - std::mem::take(&mut self.dc_mark)) as i64;
-        let total = std::mem::take(&mut self.direct) + dc + self.filter.take();
+        let filtered = self.filter.take();
+        let total = std::mem::take(&mut self.direct) + dc + filtered;
         let p = &self.output.profile;
-        let vol = (self.mode_vol & 0x0F) as usize;
+        // Digis muted: the volume stage stays at 15, so $D418 writes are inaudible
+        // (volume fades too – the voices' zero levels go through the same stage).
+        let vol = if self.mixer.on & 8 != 0 {
+            (self.mode_vol & 0x0F) as usize
+        } else {
+            15
+        };
         if n == 0 {
             return;
         }
         // The mixer compresses its (mean) input level – per flush segment, which is
         // close enough at ~20 cycles per sample.
         let nf = n as f64 * UNIT;
-        let u = total as f64 * self.output.inv_load((self.mode_vol >> 4) & 7) / nf;
-        let u = self.output.compress(u);
+        let inv = self.output.inv_load((self.mode_vol >> 4) & 7);
+        let u0 = total as f64 * inv / nf;
+        let u = self.output.compress(u0);
         self.sum += (p.vol_gain[vol] * u + p.vol_offset[vol]) * p.out_gain * nf;
+        if self.tap.stereo {
+            let t = &mut self.tap;
+            let side = std::mem::take(&mut t.side) as f64 / 256.0 + filtered as f64 * t.filter_pan;
+            let du = side * inv / nf;
+            let o = &self.output;
+            let half = (o.compress(u0 + du) - o.compress(u0 - du)) / 2.0;
+            t.sum += p.vol_gain[vol] * half * p.out_gain * nf;
+        }
     }
 
     /// Add this cycle's mixer input: unfiltered voices to `direct`, routed
     /// voices into the filter. Voice 3 off (unrouted voice 3 only) forces its waveform
     /// to zero – the envelope term and the voice DC stay (6581 level measurements).
     #[inline(always)]
-    fn mix(&mut self) {
+    fn mix<const STEREO: bool>(&mut self) {
         let out = &self.output;
         let v = &self.voices;
         let x3 = v[2].out as usize & self.v3_keep;
@@ -1180,10 +1348,15 @@ impl Sid {
         ];
         // The direct-path DC and the cycle count are added per segment (`clock_to`,
         // `flush_mix`).
-        let [m0, m1, m2] = self.direct_mask;
-        self.direct += ((o[0] & m0) + (o[1] & m1) + (o[2] & m2)) as i64;
+        let [m0, m1, m2] = self.tap.direct_mask;
+        let d = [o[0] & m0, o[1] & m1, o[2] & m2];
+        self.direct += (d[0] + d[1] + d[2]) as i64;
+        if STEREO {
+            let p = self.tap.pan;
+            self.tap.side += d[0] as i64 * p[0] + d[1] as i64 * p[1] + d[2] as i64 * p[2];
+        }
         if self.filter_on {
-            let [f0, f1, f2] = self.filter_mask;
+            let [f0, f1, f2] = self.tap.filter_mask;
             // Block count per segment (`clock_to`).
             self.filter
                 .clock_free(self.routed_dc + (o[0] & f0) + (o[1] & f1) + (o[2] & f2));
@@ -1223,6 +1396,7 @@ impl Sid {
         self.routed_dc = n as i32 * self.output.filter_dc;
         self.filter_on = routed != 0;
         self.filter.set_routed(routed.count_ones() as u8);
+        self.tap.stale = true;
     }
 
     /// Run all cycles before `now`.
@@ -1232,9 +1406,12 @@ impl Sid {
             return;
         }
         let n = now - self.time;
+        if self.tap.stale {
+            self.refresh_tap();
+        }
         if self.rate == 0 {
             for _ in 0..n {
-                self.clock::<false>();
+                self.clock::<false, false>();
             }
         } else {
             // Segments up to the next output sample: no sample bookkeeping per cycle.
@@ -1248,8 +1425,14 @@ impl Sid {
                 if routed {
                     k = k.min(self.filter.block_left() as u64);
                 }
-                for _ in 0..k {
-                    self.clock::<true>();
+                if self.tap.stereo {
+                    for _ in 0..k {
+                        self.clock::<true, true>();
+                    }
+                } else {
+                    for _ in 0..k {
+                        self.clock::<true, false>();
+                    }
                 }
                 if routed {
                     self.filter.advance(k as u32);
@@ -1571,6 +1754,8 @@ crate::fields!(Sid {
     lp,
     samples,
     scope,
+    mixer,
+    tap,
 });
 
 #[cfg(test)]
@@ -1844,6 +2029,110 @@ mod tests {
         // relative to each chip's output level (the 8580 is ~3.5 dB quieter)
         let rel = boosted / (m6581 * OUTPUT_8580.out_gain as f32);
         assert!((rel - 1.0).abs() < 0.3, "boost {boosted} vs 6581 {m6581}");
+    }
+
+    /// Two voices (1: low saw, 2: higher pulse), volume 15; `filt` routes voice 1
+    /// through the low-pass. One second of samples and side signal.
+    fn mixer_run(m: Mixer, filt: bool) -> (Vec<f32>, Vec<f32>) {
+        let mut s = sid();
+        s.set_sample_rate(48_000);
+        s.set_mixer(m);
+        let w = |s: &mut Sid, r: u8, v: u8| s.write(r, v, 0);
+        for (base, freq, ctrl) in [(0u8, 0x0800u16, 0x21u8), (7, 0x2000, 0x41)] {
+            w(&mut s, base, freq as u8);
+            w(&mut s, base + 1, (freq >> 8) as u8);
+            w(&mut s, base + 3, 0x08);
+            w(&mut s, base + 5, 0x00);
+            w(&mut s, base + 6, 0xF0);
+            w(&mut s, base + 4, ctrl);
+        }
+        w(&mut s, 0x15, 0);
+        w(&mut s, 0x16, 0x40);
+        w(&mut s, 0x17, if filt { 0x01 } else { 0 });
+        w(&mut s, 0x18, if filt { 0x1F } else { 0x0F });
+        s.clock_to(CLOCK_HZ);
+        (s.take_samples(), s.take_side())
+    }
+
+    /// RMS of the AC part of the second half (the DC blocker has settled).
+    fn rms(x: &[f32]) -> f64 {
+        let x = &x[x.len() / 2..];
+        let mean = x.iter().map(|&v| v as f64).sum::<f64>() / x.len() as f64;
+        (x.iter().map(|&v| (v as f64 - mean).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
+    }
+
+    /// The mixer with everything on leaves the chip's output bit for bit; the
+    /// panorama only adds a side signal, which is silent with every voice centred.
+    #[test]
+    fn mixer_default_and_centred_pan_keep_the_output() {
+        for filt in [false, true] {
+            let (plain, side) = mixer_run(Mixer::default(), filt);
+            assert!(side.is_empty());
+            let centred = Mixer {
+                pan: Some([0.0; 3]),
+                ..Mixer::default()
+            };
+            let (mono, side) = mixer_run(centred, filt);
+            assert_eq!(plain, mono);
+            assert_eq!(side.len(), mono.len());
+            assert!(rms(&side) < 1e-9, "{}", rms(&side));
+        }
+    }
+
+    /// A voice panned hard left: left = sum + side carries it at twice its share,
+    /// right = sum − side loses it.
+    #[test]
+    fn mixer_pans_and_mutes_voices() {
+        let only = |on: u8| mixer_run(Mixer { on, pan: None }, false).0;
+        let (v1, v2) = (rms(&only(0b1001)), rms(&only(0b1010)));
+        assert!(v1 > 0.01 && v2 > 0.01, "{v1} {v2}");
+        let none = rms(&only(0b1000));
+        // What is left is the DC blocker settling after the start (−40 dB).
+        assert!(none < 0.01 * v1, "all voices muted: {none} vs {v1}");
+        let (m, side) = mixer_run(
+            Mixer {
+                on: 0xF,
+                pan: Some([-1.0, 0.0, 0.0]),
+            },
+            false,
+        );
+        let left: Vec<f32> = m.iter().zip(&side).map(|(a, b)| a + b).collect();
+        let right: Vec<f32> = m.iter().zip(&side).map(|(a, b)| a - b).collect();
+        let r1 = only(0b1010);
+        // Right = voice 2 alone (linear mixer of the 6581 model up to its compression).
+        let diff: Vec<f32> = right.iter().zip(&r1).map(|(a, b)| a - b).collect();
+        assert!(rms(&diff) < 0.05 * v2, "{} vs {v2}", rms(&diff));
+        assert!(rms(&left) > rms(&right));
+        // Filtered voice: the filter output follows the routed voice's panorama.
+        let (m, side) = mixer_run(
+            Mixer {
+                on: 0b1001,
+                pan: Some([1.0, 0.0, 0.0]),
+            },
+            true,
+        );
+        let left: Vec<f32> = m.iter().zip(&side).map(|(a, b)| a + b).collect();
+        assert!(rms(&left) < 0.05 * rms(&m), "{} {}", rms(&left), rms(&m));
+    }
+
+    /// Muted digis: $D418 volume steps without any voice playing are inaudible.
+    #[test]
+    fn mixer_mutes_digis() {
+        let run = |on: u8| {
+            let mut s = sid();
+            s.set_sample_rate(48_000);
+            s.set_mixer(Mixer { on, pan: None });
+            let mut t = 0;
+            for i in 0..4000u64 {
+                t = i * 250;
+                s.write(0x18, (i % 16) as u8, t);
+            }
+            s.clock_to(t + 1);
+            rms(&s.take_samples())
+        };
+        let (loud, muted) = (run(0xF), run(0x7));
+        assert!(loud > 0.01, "{loud}");
+        assert!(muted < 0.01 * loud, "{muted} vs {loud}");
     }
 
     #[test]

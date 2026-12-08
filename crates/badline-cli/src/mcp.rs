@@ -169,8 +169,31 @@ fn new_c64(dir: &std::path::Path) -> Result<Box<C64>, String> {
     Ok(Box::new(C64::new(roms::load(dir)?)))
 }
 
+/// Switch `old` off and on: a fresh machine with the same chips (VIC, SID, CIA,
+/// board, digi boost), control-port devices and cartridge (reset). RAM gets the
+/// power-on pattern; drives start empty.
+fn cold_start(old: &mut C64) -> Box<C64> {
+    let mut fresh = Box::new(C64::new(old.bus.roms.clone()));
+    fresh.set_vic_model(old.bus.vic.model);
+    fresh.set_sid_model(old.bus.sid.model());
+    fresh.set_sid_board(old.bus.sid.board());
+    fresh.set_sid_digiboost(old.bus.sid.digiboost());
+    fresh.set_cia_model(old.bus.cia1.model);
+    for port in 0..2 {
+        fresh.set_port_device(port, old.port_device(port));
+    }
+    if let Some(mut c) = old.bus.cart.take() {
+        c.reset(0);
+        fresh.bus.set_cartridge(Some(*c));
+    }
+    fresh
+}
+
 /// Live display telemetry (GUI) as JSON for the `display` tool.
 pub type TelemetryFn = Box<dyn Fn() -> Value + Send>;
+
+/// GUI actions (`gui` tool, badline --mcp): the window's side answers.
+pub type GuiFn = Box<dyn Fn(Value) -> Result<String, String> + Send>;
 
 pub struct State {
     m: Mach,
@@ -183,6 +206,7 @@ pub struct State {
     /// Embedded in the GUI: the machine is lent for each call ([`State::lend`]),
     /// it stays a C64, and the `display` tool reports the display telemetry.
     telemetry: Option<TelemetryFn>,
+    gui: Option<GuiFn>,
     /// Network side of the modem (headless only; the GUI pumps its own).
     net: crate::modem_net::NetModem,
     /// Network side of the WiC64 (headless only).
@@ -213,6 +237,7 @@ impl State {
             host_dirs: [None, None],
             slots: std::collections::BTreeMap::new(),
             telemetry: None,
+            gui: None,
             net: crate::modem_net::NetModem::new(Vec::new()),
             wic: crate::wic64_net::NetWic64::new(crate::wic64_net::Settings::generate()),
             dbg: Default::default(),
@@ -227,6 +252,11 @@ impl State {
         let mut s = State::new(Mach::Bare(new_bare()), roms_dir);
         s.telemetry = Some(telemetry);
         s
+    }
+
+    /// The window's actions for the `gui` tool.
+    pub fn set_gui(&mut self, f: GuiFn) {
+        self.gui = Some(f);
     }
 
     pub fn lend(&mut self, c64: Box<C64>) {
@@ -749,6 +779,13 @@ impl State {
             return self.run_with_wic64(a);
         }
         match name {
+            "gui" => {
+                let f = self
+                    .gui
+                    .as_ref()
+                    .ok_or("gui: only in the GUI (badline --mcp)")?;
+                return f(a.clone());
+            }
             "display" => {
                 let t = self
                     .telemetry
@@ -1072,6 +1109,30 @@ impl State {
                     .unwrap_or(20_000_000);
                 let m = self.m.c64()?;
                 let max = max.min(MAX_RUN_CYCLES);
+                // Visible typing (feedback 2026-12-08): queue the keys at `cps` and
+                // return – the machine types them as it runs (the GUI at once, the
+                // headless server during later `run` calls).
+                if a.get("realtime").and_then(Value::as_bool) == Some(true) {
+                    let cps = a
+                        .get("cps")
+                        .map(num)
+                        .transpose()?
+                        .unwrap_or(12)
+                        .clamp(1, 30);
+                    let per = m.clock_hz() as u64 / cps;
+                    let n = text.chars().count();
+                    m.type_keys(&text);
+                    if let Some(t) = &mut m.typer {
+                        let min = badline_core::c64::input::TYPE_HOLD as u64;
+                        t.hold = (per / 2).max(min) as u32;
+                        t.gap = (per - per / 2).max(min) as u32;
+                    }
+                    return Ok(format!(
+                        "typing {n} character(s) in real time at {cps}/s (≈{:.1} s); keys from \
+                         `keys` or more typing wait behind them",
+                        n as f64 / cps as f64
+                    ));
+                }
                 match a.get("mode").and_then(Value::as_str).unwrap_or("matrix") {
                     "matrix" => {
                         if !m.type_text(&text, max) {
@@ -1187,10 +1248,22 @@ impl State {
                     let cart = util::load_cartridge(std::path::Path::new(&path))?;
                     let desc = format!("{} cartridge \"{}\"", cart.kind.name(), cart.name);
                     m.bus.set_cartridge(Some(cart));
-                    m.reset();
+                    // Plugging a cartridge in means switching off and on: a reset with
+                    // a previous program's RAM can leave a cartridge in garbage
+                    // (feedback 2026-12-08). power_on=false keeps the old reset.
+                    let how = if a.get("power_on").and_then(Value::as_bool) != Some(false) {
+                        self.sync_host_dirs()?;
+                        self.host_dirs = [None, None];
+                        let fresh = cold_start(self.m.c64()?);
+                        self.m = Mach::C64(fresh);
+                        "machine powered on"
+                    } else {
+                        m.reset();
+                        "machine reset (RAM kept)"
+                    };
                     return Ok(out
                         + &format!(
-                            "{desc} plugged in, machine reset (RAM kept) – use `run`, then `screenshot`; `cart` eject=true pulls it\n"
+                            "{desc} plugged in, {how} – use `run`, then `screenshot`; `cart` eject=true pulls it\n"
                         ));
                 }
                 if lower.ends_with(".t64") {
@@ -2021,6 +2094,34 @@ impl State {
     }
 }
 
+/// A `load_file` tool call in an MCP request body: the file's path and the T64
+/// entry (the GUI identifies the medium like its own opens, #132/#109).
+pub fn load_file_call(body: &str) -> Option<(PathBuf, Option<usize>)> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    if v.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return None;
+    }
+    let params = v.get("params")?;
+    if params.get("name").and_then(Value::as_str) != Some("load_file") {
+        return None;
+    }
+    let args = params.get("arguments")?;
+    let path = args.get("path").and_then(Value::as_str)?;
+    let entry = args
+        .get("entry")
+        .and_then(Value::as_u64)
+        .map(|e| e as usize);
+    Some((PathBuf::from(path), entry))
+}
+
+/// The `song` argument of a `load_file` call (0 = the tune's start song).
+pub fn load_file_song(body: &str) -> u16 {
+    let v: Value = serde_json::from_str(body).unwrap_or_default();
+    v.pointer("/params/arguments/song")
+        .and_then(Value::as_u64)
+        .map_or(0, |s| s.min(u16::MAX as u64) as u16)
+}
+
 /// An `agent` tool call in an MCP request body: `(request id, arguments)` – the GUI
 /// answers some of them itself (#109: study questions on a worker thread, `play`
 /// as a hand over).
@@ -2261,6 +2362,15 @@ fn tool_list(gui: bool) -> Value {
             {"name":"display","description":"GUI display output telemetry: strategy (vrr2, lock2, lock2+bfi1, lock4+scan2, mode100/2, cadence, blend), target and measured display rate, VRR, display interval and jitter, real flip times (presentation feedback), emulation speed deviation (the pitch follows it unless keep_pitch), audio buffer fill, deadline margin, late frames and slips, black frame insertion.",
              "inputSchema":{"type":"object","properties":{}}}
         ));
+        tools.as_array_mut().unwrap().push(json!(
+            {"name":"gui","description":"The window's own actions (badline --mcp), without simulated keys – for shows and automation. Any of: hotkey = an action id as in the [hotkeys] config (e.g. cycle_crt, scope, hitboxes, inspector, agent_panel, fullscreen, record, save_replay, degauss, mini_player, music_visuals, next_tune, pause, warp, screenshot); menu = a tab (media, music, machine, video, audio, input, states, system) or open/close; inspector = cpu, memory, graphics, cheats or close; crt = off, 1084s, tv, pvm, soft; rewind_seconds = rewind that much emulated time (2.5× real time, runs in the background); agent = start, stop, hand_back, take_over, panel, close_panel; fullscreen, scope, spectrum, hitboxes, visuals, mini_player, status_line = true/false; notice = a text shown in the picture; video = start, stop or mark (a video like the record hotkey into the screenshot folder; video_window = true records the window as shown – menus, panels, CRT look – false the C64 picture alone, default from the VIDEO tab; mark writes the current recording time and label into <video>.marks.txt). Several keys in one call run in alphabetical key order – make separate calls when the order matters.",
+             "inputSchema":{"type":"object","properties":{
+                "hotkey":{"type":"string"},"menu":{"type":"string"},"inspector":{"type":"string"},"crt":{"type":"string"},
+                "rewind_seconds":{"type":"number"},"agent":{"type":"string","enum":["start","stop","hand_back","take_over","panel","close_panel"]},
+                "fullscreen":{"type":"boolean"},"scope":{"type":"boolean"},"spectrum":{"type":"boolean"},"hitboxes":{"type":"boolean"},
+                "visuals":{"type":"boolean"},"mini_player":{"type":"boolean"},"status_line":{"type":"boolean"},"notice":{"type":"string"},
+                "video":{"type":"string","enum":["start","stop","mark"]},"video_window":{"type":"boolean"},"label":{"type":"string"}}}}
+        ));
     }
     tools
 }
@@ -2271,8 +2381,8 @@ fn all_tools() -> Value {
     json!([
         {"name":"machine_reset","description":"Reset or switch the machine (breakpoints are kept). machine: 'c64' (default if ROMs present) or 'bare'. C64: reset button (RAM kept), power_on=true for a cold start, boot=true runs to READY. and returns the screen. Bare: CPU registers cleared, PC=$0000; clear_memory; hardware_reset runs the 7-cycle reset sequence via $FFFC.",
          "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"sid":{"type":"string","enum":["6581","8580"],"description":"SID chip revision: 6581 (default at power-on) or 8580"},"preset":{"type":"string","enum":["c64","c64c","c64c-early","ntsc","ntsc-old","c64c-ntsc"],"description":"Machine preset: c64 = PAL 6569 (default at power-on), c64c = PAL 8565, c64c-early = early 8565 without grey dot, ntsc = 6567R8 (65 cycles × 263 lines, 1.0227 MHz, 60 Hz TOD), ntsc-old = 6567R56A (64 × 262), c64c-ntsc = 8562. Sets VIC-II, system clock and mains frequency; use with power_on (+ boot) for a clean start"},"vic":{"type":"string","enum":["6569","8565","8565early","6567R8","6567R56A","8562"],"description":"VIC-II chip (same effect as the matching preset): 8565/8562 show the grey dot on color writes and latch the light pen X one lower"},"board":{"type":"string","enum":["auto","250407","250469","off"],"description":"Board audio output stage: auto (default; 6581 → 250407, 8580 → 250469) or off (chip output, AC coupled only)"},"digiboost":{"type":"boolean","description":"8580 digi boost (mixer DC hardware mod: $D418 sample playback audible); default off"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
-        {"name":"load_file","description":"Load a binary, .prg, .t64, .tap, .crt, .sid, .d64, .g64, .scp, .p64, .nib or .nbz from the local filesystem. A .tap goes into the datasette at its start; run=true types LOAD, presses PLAY and returns once the load runs (turbo loaders included; plain KERNAL tapes get RUN typed) – tool tape for keys/state. A .crt cartridge is plugged in and the machine reset (it stays in across machine_reset power_on; tool cart shows/ejects it). A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.; a tune flagged NTSC-only switches a PAL machine to the ntsc preset and resets it). A zip/7z holding exactly one medium, or `archive.zip/member` for one of several, is extracted first. Optionally set PC.",
-         "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"entry":{"type":"integer"},"device":{"type":"integer","enum":[8,9]}},"required":["path"]}},
+        {"name":"load_file","description":"Load a binary, .prg, .t64, .tap, .crt, .sid, .d64, .g64, .scp, .p64, .nib or .nbz from the local filesystem. A .tap goes into the datasette at its start; run=true types LOAD, presses PLAY and returns once the load runs (turbo loaders included; plain KERNAL tapes get RUN typed) – tool tape for keys/state. A .crt cartridge is plugged in and the machine switched off and on (same chips, RAM power-on pattern, drives empty; power_on=false only resets with RAM kept); it stays in across machine_reset power_on; tool cart shows/ejects it. A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.; a tune flagged NTSC-only switches a PAL machine to the ntsc preset and resets it). A zip/7z holding exactly one medium, or `archive.zip/member` for one of several, is extracted first. Optionally set PC.",
+         "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"entry":{"type":"integer"},"device":{"type":"integer","enum":[8,9]},"power_on":{"type":"boolean","description":".crt only: switch off and on (default true)"}},"required":["path"]}},
         {"name":"cart","description":"C64 expansion-port cartridge: shows the plugged cartridge (type, banks, current bank, GAME/EXROM lines, unsaved flash changes); save=path writes EasyFlash/Retro Replay flash contents as a CRT (overwrite=true to replace an existing file, e.g. the loaded image); eject=true pulls it out and resets; freeze=true presses the freeze button (Retro Replay, Nordic Replay, Action Replay, Final Cartridge III – run cycles afterwards to see the freezer menu). Plug one in with load_file(.crt).",
          "inputSchema":{"type":"object","properties":{"eject":{"type":"boolean"},"freeze":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"}}}},
         {"name":"modem","description":"C64 modem (#77): interface = off | userport (RS-232 on the user port, KERNAL OPEN 2,2 / terminal programs, 300-2400 baud, the rate follows the program's AT) | swiftlink (6551 ACIA at $DE00, NMI, up to 38400) | swiftlink-df ($DF00). Hayes commands: ATDT host:port opens a TCP/telnet connection (port 23 if missing), +++ / ATH hang up. Data flows between tool calls (run cycles to let it arrive). Returns interface, rate, carrier and the connection.",
@@ -2297,8 +2407,8 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{}}},
         {"name":"screen_text","description":"C64: the 40x25 text screen as ASCII (screen codes decoded, reverse video ignored).",
          "inputSchema":{"type":"object","properties":{}}},
-        {"name":"type_text","description":"C64: type text ('\\n' or a newline = RETURN; letters of either case type the unshifted key), run until done plus settle_cycles (default 200000), return the screen. mode 'matrix' (default) presses keys in the keyboard matrix (~80k cycles per key, works with any program scanning the keyboard); 'buffer' fills the KERNAL keyboard buffer directly (fast, KERNAL input only).",
-         "inputSchema":{"type":"object","properties":{"text":{"type":"string"},"mode":{"type":"string","enum":["matrix","buffer"]},"max_cycles":{"type":["string","integer"]},"settle_cycles":{"type":["string","integer"]}},"required":["text"]}},
+        {"name":"type_text","description":"C64: type text ('\\n' or a newline = RETURN; letters of either case type the unshifted key), run until done plus settle_cycles (default 200000), return the screen. mode 'matrix' (default) presses keys in the keyboard matrix (~80k cycles per key, works with any program scanning the keyboard); 'buffer' fills the KERNAL keyboard buffer directly (fast, KERNAL input only). realtime=true (matrix): queue the keys at cps characters per second (default 12, 1-30) and return at once – the machine types them while it runs (visible in the GUI with --mcp; headless during later run calls).",
+         "inputSchema":{"type":"object","properties":{"text":{"type":"string"},"mode":{"type":"string","enum":["matrix","buffer"]},"max_cycles":{"type":["string","integer"]},"settle_cycles":{"type":["string","integer"]},"realtime":{"type":"boolean"},"cps":{"type":"integer"}},"required":["text"]}},
         {"name":"keys","description":"C64 keyboard matrix: press/release keys (held until released), or tap (press, run hold_cycles (default 40000), release, run hold_cycles again). Names: A-Z, 0-9, + - . : @ , * ; = /, RETURN, SPACE, DEL, HOME, LSHIFT, RSHIFT, CTRL, CBM, RUNSTOP, F1 F3 F5 F7, CRSR_DOWN, CRSR_RIGHT, POUND, UP_ARROW, LEFT_ARROW. restore=true/false holds RESTORE (NMI). Returns held keys.",
          "inputSchema":{"type":"object","properties":{"press":{"type":"array","items":{"type":"string"}},"release":{"type":"array","items":{"type":"string"}},"tap":{"type":"array","items":{"type":"string"}},"hold_cycles":{"type":["string","integer"]},"release_all":{"type":"boolean"},"restore":{"type":"boolean"}}}},
         {"name":"joystick","description":"C64 joystick state for port 1 or 2 (default 2); directions not given are released. Optionally run `cycles`, then release=true lets go.",
@@ -2332,4 +2442,57 @@ fn all_tools() -> Value {
         {"name":"disassemble","description":"Disassemble `count` instructions from address (default PC).",
          "inputSchema":{"type":"object","properties":{"address":addr,"count":{"type":["string","integer"]}}}}
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cartridge loaded over MCP starts from a switched-off machine: RAM left by a
+    /// previous program is gone (feedback 2026-12-08: Galaga after another demo's
+    /// savestate showed garbage), the chips stay; power_on=false keeps the old reset.
+    #[test]
+    fn crt_load_switches_off_and_on() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../roms");
+        let Ok(roms) = roms::load(&dir) else {
+            eprintln!("no ROMs – skipped");
+            return;
+        };
+        let crt = badline_core::media::crt::Crt {
+            version: 0x0100,
+            hw_type: 0,
+            hw_subtype: 0,
+            exrom: false,
+            game: true,
+            name: "TEST".into(),
+            chips: vec![badline_core::media::crt::Chip {
+                kind: badline_core::media::crt::ChipKind::Rom,
+                bank: 0,
+                load: 0x8000,
+                data: vec![0xEA; 0x2000],
+            }],
+        };
+        let path = std::env::temp_dir().join(format!("badline-mcp-{}.crt", std::process::id()));
+        std::fs::write(&path, crt.to_bytes()).unwrap();
+        for (power_on, cleared) in [(None, true), (Some(false), false)] {
+            let mut c = Box::new(C64::new(roms.clone()));
+            c.set_sid_model(badline_core::c64::sid::SidModel::Mos8580);
+            c.bus.ram[0x4000..0x4100].fill(0x5A);
+            let mut st = State::with_c64(c, dir.clone());
+            let mut args = json!({"path": path.to_string_lossy()});
+            if let Some(p) = power_on {
+                args["power_on"] = json!(p);
+            }
+            let out = st.tool("load_file", &args).unwrap();
+            let m = st.m.c64().unwrap();
+            assert_eq!(m.bus.ram[0x4000] != 0x5A, cleared, "{out}");
+            assert!(m.bus.cart.is_some());
+            assert_eq!(
+                m.bus.sid.model(),
+                badline_core::c64::sid::SidModel::Mos8580,
+                "chips kept"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }
