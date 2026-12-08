@@ -71,6 +71,9 @@ jobs:
           [[ "${{ runner.os }}" == "Windows" ]] && bin=badline.exe
           cp "target/${{ matrix.target }}/dist/$bin" "dist/$name/"
           cp README.md TESTING.md LICENSE-MIT LICENSE-APACHE THIRD-PARTY-LICENSES.txt "dist/$name/"
+          # Our own C64 game, built from games/glitchfall (MIT).
+          mkdir -p "dist/$name/games/glitchfall"
+          cp games/glitchfall/glitchfall.prg games/glitchfall/README.md games/glitchfall/LICENSE "dist/$name/games/glitchfall/"
           if [[ "${{ runner.os }}" == "Linux" ]]; then
             # For packagers and manual installs (badline also adds an app menu
             # entry by itself when run from an unpacked archive).

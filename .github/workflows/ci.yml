@@ -37,6 +37,18 @@ jobs:
       # THIRD-PARTY-LICENSES.txt must match Cargo.lock (regenerate with gen.sh).
       - run: packaging/licenses/gen.sh --check
 
+  game:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y acme
+      # The shipped glitchfall.prg must be what its source builds to.
+      - run: |
+          cd games/glitchfall
+          cp glitchfall.prg /tmp/shipped.prg
+          acme src/main.asm
+          cmp glitchfall.prg /tmp/shipped.prg
+
   test:
     strategy:
       fail-fast: false

@@ -28,6 +28,10 @@ not signed:
     itself to the app menu on the first start (SYSTEM tab to remove). Needs ALSA
     (`libasound2`), udev, and Vulkan or OpenGL drivers.
 
+Each `.zip`/`.tar.gz` archive also holds **GLITCHFALL** (`games/glitchfall/glitchfall.prg`), a fixed
+shooter written for the C64 in assembler – open it in badline or on any PAL C64.
+Source and notes: [games/glitchfall](games/glitchfall/README.md).
+
 On first start badline asks for the Commodore ROMs – it can download them for you
 (see [ROMs](#roms)).
 
