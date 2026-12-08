@@ -35,12 +35,26 @@ pub struct Outcome {
 
 /// Play `rules` from `start` (copied, no audio) under `trial`.
 pub fn play(start: &C64, rules: &RuleSet, trial: &Trial) -> Outcome {
+    play_from(start, None, rules, trial)
+}
+
+/// [`play`] continuing the rules' state `from` (hold/rest phases, `@n` history –
+/// e.g. [`super::Recording::reflexes_at`]): rules that are textually the same keep
+/// their state, so the current rules play on exactly as they did there.
+pub fn play_from(start: &C64, from: Option<&Reflexes>, rules: &RuleSet, trial: &Trial) -> Outcome {
     let mut m = start.clone();
     if m.audio_rate() != 0 {
         m.set_audio_rate(0);
     }
     let s0 = trial.score.value(&m);
-    let mut r = Reflexes::new(rules.clone());
+    let mut r = match from {
+        Some(r) => {
+            let mut r = r.clone();
+            r.set_rules(rules.clone());
+            r
+        }
+        None => Reflexes::new(rules.clone()),
+    };
     let mut frames = 0;
     let mut ended = false;
     let (mut presses, mut gains) = (0, 0);

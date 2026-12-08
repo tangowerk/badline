@@ -8,7 +8,7 @@ use badline_core::c64::C64;
 use std::sync::Arc;
 
 use badline_core::c64::agent::path::{Path, PathSpec};
-use badline_core::c64::agent::practice::{Outcome, Trial, play};
+use badline_core::c64::agent::practice::{Outcome, Trial, play_from};
 use badline_core::c64::agent::search::{RULES, Search, Seg, Verdict, default_moves};
 use badline_core::c64::agent::study::{Study, joy_text};
 use badline_core::c64::agent::{Recording, Reflexes, RuleSet};
@@ -184,7 +184,7 @@ impl Session {
     /// A machine that went back in time (state load, rewind) restarts the recording.
     pub fn observe(&mut self, m: &C64) {
         if let Some(rec) = &mut self.rec
-            && !rec.observe(m)
+            && !rec.observe_with(m, Some(&self.reflexes))
         {
             self.restart(m, "the machine was replaced (state load or rewind)");
         }
@@ -202,7 +202,24 @@ impl Session {
     /// Note who controls the input from now on.
     pub fn set_control(&mut self, m: &C64, agent: bool) {
         if let Some(rec) = &mut self.rec {
+            // Control before this cycle: handing back and forth within one cycle
+            // (consecutive `play` calls) is no change.
+            let was = rec.agent_at(m.cpu.cycles.saturating_sub(1));
             rec.set_control(m, agent);
+            if agent && !was {
+                rec.mark_reflexes(m, &self.reflexes);
+            }
+        }
+    }
+
+    /// The rules changed: the recording notes their state (at the last observed
+    /// cycle when no machine is at hand), so replays continue with them.
+    fn mark_rules(&mut self, m: Option<&C64>) {
+        if let Some(rec) = &mut self.rec {
+            match m {
+                Some(m) => rec.mark_reflexes(m, &self.reflexes),
+                None => rec.mark_reflexes_at(rec.end_cycle(), &self.reflexes),
+            }
         }
     }
 
@@ -220,6 +237,7 @@ impl Session {
             .and_then(|g| Path::parse(&g.memory.path).ok())
             .map(Arc::new);
         self.reflexes.set_rules(rules);
+        self.mark_rules(None);
         self.game = game;
         known
     }
@@ -229,6 +247,7 @@ impl Session {
         let mut set = self.reflexes.rules().clone();
         set.path = Some(path.clone());
         self.reflexes.set_rules(set);
+        self.mark_rules(None);
         if let Some(g) = &mut self.game {
             g.memory.path = path.to_text();
         }
@@ -346,10 +365,11 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], cores: usize, f: impl Fn(&T) -> R 
     out.into_iter().map(|r| r.expect("every job ran")).collect()
 }
 
-/// Run every variant from every start under `trial` on up to `cores` threads.
+/// Run every variant from every start under `trial` on up to `cores` threads; a
+/// start may carry the rules' state there (they play on from it).
 /// `result[v][s]` = variant v from start s; independent of the thread count.
 pub fn practice(
-    starts: &[C64],
+    starts: &[(C64, Option<Reflexes>)],
     variants: &[RuleSet],
     trial: &Trial,
     cores: usize,
@@ -358,7 +378,7 @@ pub fn practice(
         .flat_map(|v| (0..starts.len()).map(move |st| (v, st)))
         .collect();
     let res = par_map(&jobs, cores, |&(v, st)| {
-        play(&starts[st], &variants[v], trial)
+        play_from(&starts[st].0, starts[st].1.as_ref(), &variants[v], trial)
     });
     res.chunks(starts.len().max(1))
         .map(<[Outcome]>::to_vec)
@@ -533,6 +553,7 @@ pub fn tool(s: &mut Session, m: &mut C64, a: &Value) -> Result<String, String> {
                 return Err("no path yet for 'follow' – build one with action path".into());
             }
             s.reflexes.set_rules(set);
+            s.mark_rules(Some(m));
             if let Some(g) = &mut s.game {
                 g.memory.rules = s.reflexes.rules().to_string();
             }
@@ -1184,14 +1205,21 @@ fn search_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> {
     let cores = get_u64(a, "cores")?.map_or(s.cores, |c| c as usize).max(1);
     let rules = s.reflexes.rules().clone();
     // Now: the running rules as they are (a follow rule keeps its place); a recorded
-    // frame: the rules start fresh there.
+    // frame: the rules as they were there (current rules, with the state they had).
     let (root, label) = match get_u64(a, "start")? {
         None => (search.root_with(m, s.reflexes.clone()), "now".to_string()),
         Some(f) => {
             let (st, rec) = s.study()?;
             let f = (f as usize).min(st.frames().len() - 1);
-            let start = st.machine_at(rec, f).expect("in range");
-            (search.root(&start, &rules), format!("frame {f}"))
+            let (start, r) = st.start_at(rec, f).expect("in range");
+            let root = match r {
+                Some(mut r) => {
+                    r.set_rules(rules.clone());
+                    search.root_with(&start, r)
+                }
+                None => search.root(&start, &rules),
+            };
+            (root, format!("frame {f}"))
         }
     };
     let t0 = std::time::Instant::now();
@@ -1433,10 +1461,18 @@ fn practice_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> 
     // Starts: the current machine, or positions from the recorded session.
     let mut labels = Vec::new();
     let mut used: Vec<usize> = Vec::new();
-    let starts: Vec<C64> = match a.get("starts") {
+    // Starts outside play (title, boot, a lost life) measure nothing but
+    // garbage score bytes: the remembered lives expression keeps them out.
+    let lives = s
+        .game
+        .as_ref()
+        .map(|g| g.memory.lives.trim())
+        .filter(|l| !l.is_empty())
+        .and_then(|l| Cond::parse(l).ok());
+    let starts: Vec<(C64, Option<Reflexes>)> = match a.get("starts") {
         None | Some(Value::Null) if repeats == 1 => {
             labels.push("now".to_string());
-            vec![m.clone()]
+            vec![(m.clone(), Some(s.reflexes.clone()))]
         }
         v => {
             let (st, rec) = s.study()?;
@@ -1465,12 +1501,31 @@ fn practice_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> 
                     used.push((f + r * REPEAT_STEP).min(n - 1));
                 }
             }
-            used.iter()
-                .map(|&f| {
-                    labels.push(format!("frame {f}"));
-                    st.machine_at(rec, f).expect("frame in range")
-                })
-                .collect()
+            let mut skipped = Vec::new();
+            let mut v = Vec::new();
+            for &f in &used {
+                let (c, r) = st.start_at(rec, f).expect("frame in range");
+                if lives.as_ref().is_some_and(|l| l.value(&c) <= 0) {
+                    skipped.push(f);
+                    continue;
+                }
+                labels.push(format!("frame {f}"));
+                v.push((c, r));
+            }
+            used.retain(|f| !skipped.contains(f));
+            if !skipped.is_empty() {
+                warnings += &format!(
+                    "skipped {} start(s) outside play (lives expression 0): frames {:?}\n",
+                    skipped.len(),
+                    skipped
+                );
+            }
+            if v.is_empty() {
+                return Err(format!(
+                    "{warnings}no start is in play – pick frames where the game runs"
+                ));
+            }
+            v
         }
     };
     // MCP clients give up on a call after about a minute (the coach saw "operation
@@ -1609,11 +1664,17 @@ mod tests {
     #[test]
     fn practice_is_independent_of_threads() {
         let m = game();
-        let starts = vec![m.clone(), {
-            let mut b = m.clone();
-            b.run_cycles(300_000);
-            b
-        }];
+        let starts = vec![
+            (m.clone(), None),
+            (
+                {
+                    let mut b = m.clone();
+                    b.run_cycles(300_000);
+                    b
+                },
+                None,
+            ),
+        ];
         let variants: Vec<RuleSet> = ["r: 1 => joy2 right", "l: 1 => joy2 left", "n: 0 => none"]
             .iter()
             .map(|t| RuleSet::parse(t).unwrap())
@@ -1722,6 +1783,37 @@ mod tests {
         let names: Vec<&str> = p.rules.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(names, ["n", "a", "b"]);
         assert!(p.to_string().contains("b: 1 => joy2 down"), "{p}");
+        // Starts outside play (remembered lives expression 0) are skipped.
+        let dir = std::env::temp_dir().join(format!("badline-agent-skip-{}", std::process::id()));
+        let mut g = Game::load(&dir, "0123012301230123", "Skip");
+        let (last, v0, v1) = {
+            let (st, rec) = s.study().unwrap();
+            let last = st.frames().len() - 1;
+            let at = |f| st.machine_at(rec, f).unwrap().peek(0xFB);
+            (last, at(0), at(last))
+        };
+        assert_ne!(v0, v1);
+        g.memory.lives = format!("[$FB] == ${v1:02X}");
+        s.game = Some(g);
+        let out = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"practice","score":"[$FB]","frames":20,
+                "starts":[0, last],"variants":[""]}),
+        )
+        .unwrap();
+        assert!(out.contains("skipped 1 start(s) outside play"), "{out}");
+        assert!(out.contains(&format!("starts (frames): [{last}]")), "{out}");
+        s.game.as_mut().unwrap().memory.lives = "0".into();
+        let e = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"practice","score":"[$FB]","frames":20,"starts":[0]}),
+        )
+        .unwrap_err();
+        assert!(e.contains("no start is in play"), "{e}");
+        s.game = None;
+        let _ = std::fs::remove_dir_all(&dir);
         // The agent's play went into the recording as agent frames.
         let out = call(&mut s, &mut m, serde_json::json!({"action":"status"})).unwrap();
         assert!(out.contains("recording:"), "{out}");

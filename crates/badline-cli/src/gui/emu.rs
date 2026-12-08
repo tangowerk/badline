@@ -1233,7 +1233,7 @@ impl Emu {
                 if s.reflexes.on_cycle(&mut self.c64)
                     && let Some(rec) = &mut s.rec
                 {
-                    rec.observe(&self.c64);
+                    rec.observe_with(&self.c64, Some(&s.reflexes));
                 }
                 self.c64.tick();
                 n += 1;

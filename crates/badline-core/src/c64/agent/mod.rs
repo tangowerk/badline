@@ -408,6 +408,14 @@ pub struct Reflexes {
 }
 
 impl Reflexes {
+    /// A copy to keep in a recording (no search override).
+    fn recorded(&self) -> Reflexes {
+        Reflexes {
+            force_joy: None,
+            ..self.clone()
+        }
+    }
+
     pub fn new(rules: RuleSet) -> Reflexes {
         let state = vec![RuleState::default(); rules.rules.len()];
         Reflexes {
@@ -552,6 +560,18 @@ impl Reflexes {
         true
     }
 
+    /// Evaluate at a frame start like [`on_cycle`](Self::on_cycle) without touching
+    /// the machine: replays rebuild the rules' state (hold/rest phases, `@n` history)
+    /// along recorded play. Call it before the inputs of that cycle are applied – the
+    /// live rules saw the machine before their own output.
+    pub fn shadow(&mut self, c64: &C64) {
+        let f = c64.bus.vic.frame;
+        if self.frame != Some(f) {
+            self.frame = Some(f);
+            self.evaluate(c64);
+        }
+    }
+
     /// Run `n` cycles with the reflexes in control of the joysticks and keyboard.
     pub fn run(&mut self, c64: &mut C64, n: u64) {
         for _ in 0..n {
@@ -566,7 +586,7 @@ impl Reflexes {
     pub fn run_recorded(&mut self, c64: &mut C64, n: u64, rec: &mut Recording) {
         for _ in 0..n {
             if self.on_cycle(c64) {
-                rec.observe(c64);
+                rec.observe_with(c64, Some(self));
             }
             c64.tick();
         }
@@ -635,7 +655,12 @@ pub struct Recording {
     events: Vec<(u64, InputSnap)>,
     /// Changes of who is in control: `(cycle, agent)`.
     control: Vec<(u64, bool)>,
-    checkpoints: Vec<C64>,
+    /// Machine copies for seeking, each with the rules' state at that cycle when the
+    /// front end passed it (see [`reflexes_at`](Self::reflexes_at)).
+    checkpoints: Vec<(C64, Option<Reflexes>)>,
+    /// The rules' state where it changed outside a frame evaluation (new rules,
+    /// control handed over): `(cycle, state)`.
+    marks: Vec<(u64, Reflexes)>,
     interval: u64,
     max_checkpoints: usize,
     last: InputSnap,
@@ -671,6 +696,7 @@ impl Recording {
             events: Vec::new(),
             control: Vec::new(),
             checkpoints: Vec::new(),
+            marks: Vec::new(),
             interval: interval.max(1),
             max_checkpoints: max_checkpoints.max(2),
             last: InputSnap::of(c64),
@@ -687,6 +713,13 @@ impl Recording {
     /// it and should be restarted. Changes the input cannot show (reset, memory
     /// writes, media) also break the replay; front ends restart the recording then.
     pub fn observe(&mut self, c64: &C64) -> bool {
+        self.observe_with(c64, None)
+    }
+
+    /// [`observe`](Self::observe), with the rules as they are now: checkpoints keep
+    /// their state, so practice and search can start a recorded moment with the rules
+    /// exactly as they played there.
+    pub fn observe_with(&mut self, c64: &C64, reflexes: Option<&Reflexes>) -> bool {
         let now = c64.cpu.cycles;
         if now < self.end {
             return false;
@@ -699,6 +732,13 @@ impl Recording {
                 // from it only apply events after its cycle).
                 snap.apply(&mut self.start);
             } else {
+                // A checkpoint taken earlier in this same cycle takes it too: replays
+                // from a checkpoint skip the events of its own cycle.
+                if let Some(ck) = self.checkpoints.last_mut()
+                    && ck.0.cpu.cycles == now
+                {
+                    snap.apply(&mut ck.0);
+                }
                 self.events.push((now, snap.clone()));
             }
             self.last = snap;
@@ -706,9 +746,10 @@ impl Recording {
         let last_ck = self
             .checkpoints
             .last()
-            .map_or(self.start.cpu.cycles, |c| c.cpu.cycles);
+            .map_or(self.start.cpu.cycles, |c| c.0.cpu.cycles);
         if now >= last_ck + self.interval {
-            self.checkpoints.push(quiet_copy(c64));
+            self.checkpoints
+                .push((quiet_copy(c64), reflexes.map(Reflexes::recorded)));
             if self.checkpoints.len() > self.max_checkpoints {
                 let mut keep = false;
                 self.checkpoints.retain(|_| {
@@ -721,10 +762,34 @@ impl Recording {
         true
     }
 
+    /// The rules changed (or took over) at `c64`'s cycle: note their state, so replays
+    /// continue them from here.
+    pub fn mark_reflexes(&mut self, c64: &C64, r: &Reflexes) {
+        self.mark_reflexes_at(c64.cpu.cycles.max(self.end), r);
+    }
+
+    /// [`mark_reflexes`](Self::mark_reflexes) without the machine: at the last
+    /// observed cycle.
+    pub fn mark_reflexes_at(&mut self, cycle: u64, r: &Reflexes) {
+        let cycle = cycle.max(self.marks.last().map_or(0, |m| m.0));
+        // Like inputs: a checkpoint of this same cycle carries the new state.
+        if let Some(ck) = self.checkpoints.last_mut()
+            && ck.0.cpu.cycles == cycle
+        {
+            ck.1 = Some(r.recorded());
+        }
+        self.marks.push((cycle, r.recorded()));
+    }
+
     /// Note who controls the input from now on (`true` = the agent's reflexes).
     pub fn set_control(&mut self, c64: &C64, agent: bool) {
-        if self.agent_at(c64.cpu.cycles) != agent {
-            self.control.push((c64.cpu.cycles, agent));
+        let now = c64.cpu.cycles;
+        // A change back within the same cycle cancels the first one.
+        if self.control.last().is_some_and(|c| c.0 == now) {
+            self.control.pop();
+        }
+        if self.agent_at(now) != agent {
+            self.control.push((now, agent));
         }
     }
 
@@ -783,11 +848,60 @@ impl Recording {
             .checkpoints
             .iter()
             .rev()
-            .find(|c| c.cpu.cycles <= cycle)
-            .unwrap_or(&*self.start);
+            .find(|c| c.0.cpu.cycles <= cycle)
+            .map_or(&*self.start, |c| &c.0);
         let mut m = base.clone();
         self.replay(&mut m, cycle);
         m
+    }
+
+    /// The machine at `cycle` like [`machine_at`](Self::machine_at), and the rules'
+    /// state as it was there (`None` when the front end never passed it): from the
+    /// checkpoint's state, evaluated along the replay in every frame the agent had
+    /// control, with the noted rule changes – a copy started there plays on as the
+    /// live rules would have.
+    pub fn reflexes_at(&self, cycle: u64) -> (C64, Option<Reflexes>) {
+        let cycle = cycle.clamp(self.start_cycle(), self.end);
+        let (base, r0) = self
+            .checkpoints
+            .iter()
+            .rev()
+            .find(|c| c.0.cpu.cycles <= cycle)
+            .map_or((&*self.start, None), |c| (&c.0, c.1.as_ref()));
+        let mut m = base.clone();
+        let from = m.cpu.cycles;
+        // Marks up to the base cycle are in the checkpoint's state already (they were
+        // noted before it); without one, the latest mark stands.
+        let mut mi = self.marks.partition_point(|(c, _)| *c <= from);
+        let mut r = r0
+            .cloned()
+            .or_else(|| mi.checked_sub(1).map(|i| self.marks[i].1.clone()));
+        let mut ei = self.events.partition_point(|(c, _)| *c <= from);
+        loop {
+            let now = m.cpu.cycles;
+            while mi < self.marks.len() && self.marks[mi].0 <= now {
+                r = Some(self.marks[mi].1.clone());
+                mi += 1;
+            }
+            if let Some(r) = &mut r
+                && self.agent_at(now)
+            {
+                r.shadow(&m);
+            }
+            while ei < self.events.len() && self.events[ei].0 <= now {
+                if self.events[ei].0 > cycle {
+                    break;
+                }
+                self.events[ei].1.apply(&mut m);
+                ei += 1;
+            }
+            if now >= cycle {
+                break;
+            }
+            m.tick();
+        }
+        m.sync_drives();
+        (m, r)
     }
 
     /// Run a machine taken from this recording on to `cycle`, applying the recorded

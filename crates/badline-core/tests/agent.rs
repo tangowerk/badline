@@ -415,3 +415,85 @@ fn follow_plays_the_players_way_by_place() {
     // A follow rule takes no input of its own.
     assert!(RuleSet::parse("x: 1 => joy2 up follow").is_err());
 }
+
+/// A copy started at a recorded moment with [`Recording::reflexes_at`] plays on
+/// exactly like the live session did there: hold/rest phases, `@n` history, rule
+/// changes and handovers between player and rules are all rebuilt.
+#[test]
+fn recorded_moments_continue_with_the_rules_state() {
+    const A: &str = "\
+right: [$FB] < 100 => joy2 right hold 3 rest 2
+left: [$FB] > 140 => joy2 left
+shoot: [$FB] - [$FB]@4 > 2 => joy2 fire hold 2 rest 3
+";
+    const B: &str = "\
+left: [$FB] > 60 => joy2 left hold 5 rest 1
+shoot: 1 => joy2 fire hold 1 rest 2
+right: [$FB]@7 < 200 => joy2 right hold 4
+";
+    let mut m = game();
+    let mut rec = Recording::with_checkpoints(&m, 200_000, 6);
+    let mut r = Reflexes::new(RuleSet::parse(A).unwrap());
+    let mut rng = Lcg(7);
+    let mut agent = false;
+    let mut truth: Vec<(C64, Reflexes)> = Vec::new();
+    let dirs = [0, JOY_LEFT, JOY_RIGHT, JOY_FIRE];
+    for i in 0..300 {
+        // Chunk start, as the GUI does it.
+        rec.observe_with(&m, Some(&r));
+        match rng.next(10) {
+            0 => {
+                agent = !agent;
+                if agent {
+                    rec.mark_reflexes(&m, &r);
+                }
+                rec.set_control(&m, agent);
+            }
+            1 => {
+                r.set_rules(RuleSet::parse(if i % 2 == 0 { A } else { B }).unwrap());
+                rec.mark_reflexes(&m, &r);
+            }
+            _ => {}
+        }
+        if !agent && rng.next(2) == 0 {
+            m.bus.input.joy2 = dirs[rng.next(4) as usize];
+            rec.observe_with(&m, Some(&r));
+        }
+        // After everything the front end does at this cycle.
+        if i % 23 == 11 {
+            truth.push((m.clone(), r.clone()));
+        }
+        for _ in 0..1 + rng.next(40_000) {
+            if agent && r.on_cycle(&mut m) {
+                rec.observe_with(&m, Some(&r));
+            }
+            m.tick();
+        }
+        // Chunks end like `run_cycles` does (drives caught up).
+        m.sync_drives();
+    }
+    rec.observe_with(&m, Some(&r));
+    assert!(rec.checkpoints() >= 2, "checkpoints carry rule state");
+    let mut fresh_differs = false;
+    for (live, lr) in &truth {
+        let (mut at, ar) = rec.reflexes_at(live.cpu.cycles);
+        assert_eq!(at.save_state(), live.clone().save_state());
+        let mut ar = ar.expect("rule state known");
+        // Both play on with their rules: identical machines afterwards.
+        let (mut a, mut b) = (live.clone(), at.clone());
+        let mut lr = lr.clone();
+        lr.run_frames(&mut a, 120);
+        ar.run_frames(&mut b, 120);
+        assert_eq!(
+            a.save_state(),
+            b.save_state(),
+            "at cycle {}",
+            live.cpu.cycles
+        );
+        // Rules started fresh there would (mostly) play differently.
+        let mut c = at.clone();
+        Reflexes::new(lr.rules().clone()).run_frames(&mut c, 120);
+        fresh_differs |= c.save_state() != a.save_state();
+    }
+    assert!(fresh_differs, "the test must tell rebuilt from fresh state");
+}

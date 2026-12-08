@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use badline_core::c64::debug::Cond;
 use serde_json::Value;
 
 /// MCP tools the coach may use: studying, rules and looking – nothing that loads,
@@ -437,6 +438,101 @@ pub fn facts(
         screen: m.screen_text(),
         aim: None,
         score: None,
+    }
+}
+
+/// Frames the headless test stand plays between two looks at the game.
+const WATCH_FRAMES: u64 = 25;
+
+/// The remembered score and lives expressions, watched while the game runs: a fall
+/// of lives is a lost life, a score that drops below half its peak a new game. Both
+/// become notes for the coach's next turn.
+#[derive(Default)]
+pub struct GameWatch {
+    /// (expression text, parsed, last value)
+    lives: Option<(String, Cond, i64)>,
+    /// (expression text, parsed, last value, peak of this game: only values reached
+    /// by a rise while alive count – boot garbage in the score bytes is no game)
+    score: Option<(String, Cond, i64, i64)>,
+}
+
+impl GameWatch {
+    /// The score expression's last value.
+    pub fn score(&self) -> Option<i64> {
+        self.score.as_ref().map(|g| g.2)
+    }
+
+    /// The lives expression says the player is in the game (true when unknown).
+    pub fn alive(&self) -> bool {
+        self.lives.as_ref().is_none_or(|l| l.2 > 0)
+    }
+
+    /// Look at the machine now (`who` played since the last look); returns what
+    /// happened, as notes.
+    pub fn update(
+        &mut self,
+        s: &crate::agent::Session,
+        m: &badline_core::c64::C64,
+        who: &str,
+    ) -> Vec<String> {
+        let mem = s.game.as_ref().map(|g| &g.memory);
+        let lives = mem.map(|g| g.lives.trim()).unwrap_or("");
+        let score = mem.map(|g| g.score.trim()).unwrap_or("");
+        let at = |m: &badline_core::c64::C64| {
+            s.rec.as_ref().map_or(String::new(), |r| {
+                let secs =
+                    m.cpu.cycles.saturating_sub(r.start_cycle()) as f64 / m.clock_hz() as f64;
+                format!(" at {secs:.0} s of the recording")
+            })
+        };
+        let score_now = self.score();
+        let mut notes = Vec::new();
+        if lives.is_empty() {
+            self.lives = None;
+        } else if self.lives.as_ref().is_none_or(|g| g.0 != lives) {
+            self.lives = Cond::parse(lives)
+                .ok()
+                .map(|c| (lives.to_string(), c.clone(), c.value(m)));
+        } else {
+            let g = self.lives.as_mut().expect("set");
+            let v = g.1.value(m);
+            if v < g.2 {
+                notes.push(format!(
+                    "lost a life ({} → {v}) while {who} played{}{} – `deaths` shows it",
+                    g.2,
+                    score_now
+                        .map(|s| format!(", score {s}"))
+                        .unwrap_or_default(),
+                    at(m)
+                ));
+            }
+            g.2 = v;
+        }
+        if score.is_empty() {
+            self.score = None;
+        } else if self.score.as_ref().is_none_or(|g| g.0 != score) {
+            self.score = Cond::parse(score).ok().map(|c| {
+                let v = c.value(m);
+                (score.to_string(), c, v, 0)
+            });
+        } else {
+            let alive = self.alive();
+            let g = self.score.as_mut().expect("set");
+            let v = g.1.value(m);
+            if g.3 > 0 && v * 2 < g.3 {
+                notes.push(format!(
+                    "game over: that game peaked at {} (score expression); a new game runs now{}",
+                    g.3,
+                    at(m)
+                ));
+                g.3 = 0;
+            }
+            if v > g.2 && alive {
+                g.3 = g.3.max(v);
+            }
+            g.2 = v;
+        }
+        notes
     }
 }
 
@@ -996,6 +1092,7 @@ pub fn headless(o: HeadlessOptions) -> Result<(), String> {
     };
     let t0 = std::time::Instant::now();
     let mut cost = 0.0;
+    let mut watch = GameWatch::default();
     while planner.turns() < o.turns || coach.busy() {
         for e in coach.poll() {
             print_event(&e);
@@ -1003,12 +1100,20 @@ pub fn headless(o: HeadlessOptions) -> Result<(), String> {
                 Event::TurnDone { cost: c, .. } => {
                     cost += c.unwrap_or(0.0);
                     planner.turn_done(t0.elapsed().as_secs_f64());
-                    // The game plays on with the rules until the next turn.
+                    // The game plays on with the rules until the next turn, in short
+                    // pieces so lost lives and game overs are seen (as in the GUI).
                     let frames = (o.interval * 50.125).ceil() as u64 + 1;
-                    state.lock().expect("state").tool(
-                        "agent",
-                        &serde_json::json!({"action":"play","frames":frames}),
-                    )?;
+                    let mut s = state.lock().expect("state");
+                    let s = &mut *s;
+                    for k in (0..frames).step_by(WATCH_FRAMES as usize) {
+                        let n = WATCH_FRAMES.min(frames - k);
+                        s.tool("agent", &serde_json::json!({"action":"play","frames":n}))?;
+                        let m = s.c64_mut().ok_or("no C64")?.clone();
+                        for note in watch.update(&s.agent, &m, "your rules") {
+                            println!("· {note}");
+                            planner.note(&note);
+                        }
+                    }
                 }
                 Event::Exited(why) if !coach.alive() => return Err(why),
                 _ => {}
@@ -1019,7 +1124,10 @@ pub fn headless(o: HeadlessOptions) -> Result<(), String> {
                 let mut s = state.lock().expect("state");
                 let s = &mut *s;
                 let m = s.c64_mut().ok_or("no C64")?.clone();
-                planner.next(t0.elapsed().as_secs_f64(), &facts(&s.agent, &m, true))
+                let mut f = facts(&s.agent, &m, true);
+                watch.update(&s.agent, &m, "your rules");
+                f.score = watch.score();
+                planner.next(t0.elapsed().as_secs_f64(), &f)
             };
             if let Some(msg) = msg {
                 println!("── turn {} ──\n{}", planner.turns(), msg.trim_end());
@@ -1240,6 +1348,8 @@ mod tests {
         assert!(find_program("sh").is_absolute());
     }
 
+    // Runs a shell script as the coach program.
+    #[cfg(unix)]
     #[test]
     fn stream_costs_become_per_turn() {
         use std::os::unix::fs::PermissionsExt;

@@ -437,6 +437,12 @@ impl Study {
     pub fn machine_at(&self, rec: &Recording, f: usize) -> Option<C64> {
         self.frames.get(f).map(|fr| rec.machine_at(fr.cycle))
     }
+
+    /// The machine at frame `f` and the rules' state there
+    /// ([`Recording::reflexes_at`]).
+    pub fn start_at(&self, rec: &Recording, f: usize) -> Option<(C64, Option<super::Reflexes>)> {
+        self.frames.get(f).map(|fr| rec.reflexes_at(fr.cycle))
+    }
 }
 
 /// Per port, the joystick input held for most cycles in `from..to` (starting with
