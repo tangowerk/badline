@@ -175,8 +175,13 @@ the path; if none holds, try a start further back. Repeat for the next place tha
 4. Later turns: badline tells you what happened since your last turn (also when the score stood still while \
 your rules played – then the game may refuse shots or wait for something: find out with `watch` before \
 changing rules). Fix the place where the rules died last; \
-keep notes current (the path and rules are saved by themselves). If you learned nothing new, say so in one line \
-and end the turn.
+keep notes current with `remember append` (one line per finding; `notes` replaces ALL notes – only for a \
+condensed full rewrite). Remember a `lives` expression too: badline then reports every lost life and every game \
+over in the next update. When nothing went wrong, don't spend the turn on a score report: take one step on the \
+open ideas in your notes (measure, then `practice` one variant). Practice compares variants on chaotic games: put \"\" (the current rules) first, pass \
+only the changed or new rules with `patch` true (without it a variant is a whole rule set and plays without the \
+rest), use `repeats` 3 or more and the same start frames (the result lists them) for every variant you compare, and trust a \
+change only when it wins on most starts, not on the mean of one lucky start.
 
 Keep turns short (a few tool calls) – the game is running while you think. Answer the player's chat messages \
 in one or two sentences. Never write more than {} bytes of notes.",
@@ -201,6 +206,8 @@ pub struct Facts {
     pub screen: Vec<String>,
     /// Since the last turn, while the rules played: fire rule starts and score rises.
     pub aim: Option<(u64, u32)>,
+    /// The remembered score expression's value now (host-watched).
+    pub score: Option<i64>,
 }
 
 /// When to ask the coach for a turn, and what to tell it. Pure; times in seconds of
@@ -216,6 +223,8 @@ pub struct Planner {
     /// Recorded seconds at the last turn's start.
     last_recorded: f64,
     last_control: Option<bool>,
+    /// Score at the last turn's start.
+    last_score: Option<i64>,
     chat: Vec<String>,
     notes: Vec<String>,
 }
@@ -229,6 +238,7 @@ impl Default for Planner {
             last_end: None,
             last_recorded: 0.0,
             last_control: None,
+            last_score: None,
             chat: Vec::new(),
             notes: Vec::new(),
         }
@@ -281,8 +291,9 @@ impl Planner {
         let msg = if self.turns == 0 {
             first_message(f, &self.chat)
         } else {
-            update_message(f, &self.chat, &self.notes, control_changed)
+            update_message(f, &self.chat, &self.notes, control_changed, self.last_score)
         };
+        self.last_score = f.score;
         self.turns += 1;
         self.last_recorded = f.recorded;
         self.last_control = Some(f.agent_in_control);
@@ -324,7 +335,13 @@ Check they still fit, then improve them.\n"
     m
 }
 
-fn update_message(f: &Facts, chat: &[String], notes: &[String], control_changed: bool) -> String {
+fn update_message(
+    f: &Facts,
+    chat: &[String],
+    notes: &[String],
+    control_changed: bool,
+    last_score: Option<i64>,
+) -> String {
     let mut m = format!(
         "Update: {:.0} s recorded ({:.0} s by the player); {}{}.\n",
         f.recorded,
@@ -336,8 +353,23 @@ fn update_message(f: &Facts, chat: &[String], notes: &[String], control_changed:
             ""
         }
     );
+    if let Some(sc) = f.score {
+        m.push_str(&format!(
+            "Score expression now {sc}{}.\n",
+            last_score
+                .map(|l| format!(" (at your last turn {l})"))
+                .unwrap_or_default()
+        ));
+    }
     for n in notes {
         m.push_str(&format!("- {n}\n"));
+    }
+    if notes.is_empty() && chat.is_empty() && f.agent_in_control {
+        m.push_str(
+            "No life lost and nothing else reported since your last turn. Don't only report the \
+score: take the next step on an open idea from your notes (measure something, `practice` one variant \
+against the current rules on the same starts) – one or two tool calls, then end the turn.\n",
+        );
     }
     push_common(&mut m, f, chat);
     m
@@ -404,7 +436,30 @@ pub fn facts(
         rules: crate::agent::rules_text(&s.reflexes),
         screen: m.screen_text(),
         aim: None,
+        score: None,
     }
+}
+
+/// Append one entry to the coach log file (`tag` = coach, tool, info …; multi-line
+/// text is indented). The file is rotated to `<name>.1` beyond 2 MB. Errors are
+/// ignored: the log is a convenience, the panel shows the same.
+pub fn log_append(path: &Path, tag: &str, text: &str) {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 2 << 20) {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
+    }
+    if let Some(d) = path.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    else {
+        return;
+    };
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let body = text.trim_end().replace('\n', "\n    ");
+    let _ = writeln!(f, "{ts} {tag}: {body}");
 }
 
 /// A running coach process.
@@ -1091,7 +1146,49 @@ mod tests {
             rules: "rules: none".into(),
             screen: vec![],
             aim: None,
+            score: None,
         }
+    }
+
+    #[test]
+    fn updates_carry_the_score_and_push_quiet_turns_to_work() {
+        let mut p = Planner::default();
+        let mut f = facts(0.0, true);
+        f.game = Some(("Game".into(), true));
+        f.score = Some(100);
+        p.next(0.0, &f).expect("first turn");
+        p.turn_done(1.0);
+        f.recorded = 40.0;
+        f.score = Some(350);
+        let m = p.next(40.0, &f).expect("quiet turn");
+        assert!(
+            m.contains("Score expression now 350 (at your last turn 100)"),
+            "{m}"
+        );
+        assert!(m.contains("open idea"), "{m}");
+        p.turn_done(41.0);
+        // Something happened: reported, no push to other work.
+        p.note("lost a life (3 → 2) while your rules played");
+        f.recorded = 80.0;
+        let m = p.next(80.0, &f).expect("turn after a death");
+        assert!(m.contains("- lost a life"), "{m}");
+        assert!(!m.contains("open idea"), "{m}");
+    }
+
+    #[test]
+    fn log_file_gets_tagged_entries() {
+        let dir = std::env::temp_dir().join(format!("badline-coach-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("coach.log");
+        log_append(&path, "tool", "agent {}");
+        log_append(&path, "message", "Update: 1 s\nrules: none");
+        let t = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines.len(), 3, "{t}");
+        assert!(lines[0].ends_with(" tool: agent {}"), "{t}");
+        assert!(lines[1].ends_with(" message: Update: 1 s"), "{t}");
+        assert_eq!(lines[2], "    rules: none");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2023,32 +2023,15 @@ impl Emu {
     /// A request of the coach: study questions on a worker thread (the game keeps
     /// running), `play` = hand over, the rest on the machine.
     fn coach_call(&mut self, body: &str, reply: Sender<crate::mcp::HttpResponse>) {
-        self.ensure_mcp();
-        let call = crate::mcp::agent_call(body);
-        let action = call
-            .as_ref()
-            .and_then(|(_, a)| a.get("action").and_then(serde_json::Value::as_str))
-            .unwrap_or("")
-            .to_string();
+        if self.agent_offline_call(body, &reply) {
+            return;
+        }
         let (st, _) = self.mcp.as_mut().expect("made");
         let session_id = st.session_id().to_string();
+        let call = crate::mcp::agent_call(body);
         if let Some((id, args)) = call {
-            if crate::agent::OFFLINE_ACTIONS.contains(&action.as_str()) {
-                st.agent.observe(&self.c64);
-                let mut off = st.agent.detach();
-                let mut m = (*self.c64).clone();
-                let back = self.agent_back.0.clone();
-                std::thread::Builder::new()
-                    .name("agent-study".into())
-                    .spawn(move || {
-                        let r = crate::agent::tool_content(&mut off, &mut m, &args);
-                        let _ = reply.send(crate::mcp::tool_response(id, r, &session_id));
-                        let _ = back.send(off);
-                    })
-                    .expect("thread");
-                return;
-            }
-            if action == "play" {
+            let action = args.get("action").and_then(serde_json::Value::as_str);
+            if action == Some("play") {
                 let r = self.agent.hand_back(&mut st.agent, &self.c64).map(|()| {
                     "your rules have control now, in real time (the player can take over \
                          at any input); watch with status, screen_text or screenshot – \
@@ -2061,6 +2044,39 @@ impl Emu {
             }
         }
         let _ = reply.send(self.mcp_call_with(body, true));
+    }
+
+    /// An `agent` study action ([`crate::agent::OFFLINE_ACTIONS`]) answered on a
+    /// worker thread on a copy of the session and machine (the game keeps running);
+    /// false = not one of those, the caller answers it.
+    fn agent_offline_call(&mut self, body: &str, reply: &Sender<crate::mcp::HttpResponse>) -> bool {
+        self.ensure_mcp();
+        let Some((id, args)) = crate::mcp::agent_call(body) else {
+            return false;
+        };
+        let action = args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if !crate::agent::OFFLINE_ACTIONS.contains(&action) {
+            return false;
+        }
+        let (st, _) = self.mcp.as_mut().expect("made");
+        let session_id = st.session_id().to_string();
+        st.agent.observe(&self.c64);
+        let mut off = st.agent.detach();
+        let mut m = (*self.c64).clone();
+        let back = self.agent_back.0.clone();
+        let reply = reply.clone();
+        std::thread::Builder::new()
+            .name("agent-study".into())
+            .spawn(move || {
+                let r = crate::agent::tool_content(&mut off, &mut m, &args);
+                let _ = reply.send(crate::mcp::tool_response(id, r, &session_id));
+                let _ = back.send(off);
+            })
+            .expect("thread");
+        true
     }
 
     /// The program on the machine as the agent's game (memory per fingerprint).
@@ -2076,14 +2092,18 @@ impl Emu {
 
     /// Once per chunk: recording restarts, studies coming back, coach turns.
     fn agent_pump(&mut self) {
+        // Studies come back from worker threads also when an outside MCP client
+        // asked (agent mode off).
+        if let Some((st, _)) = self.mcp.as_mut() {
+            while let Ok(off) = self.agent_back.1.try_recv() {
+                st.agent.attach_study(off);
+            }
+        }
         if !self.agent.on {
             return;
         }
         self.ensure_mcp();
         let (st, _) = self.mcp.as_mut().expect("made");
-        while let Ok(off) = self.agent_back.1.try_recv() {
-            st.agent.attach_study(off);
-        }
         if self.autostart.is_none()
             && let Some(why) = self.agent.restart.take()
         {
@@ -2557,7 +2577,12 @@ impl Emu {
                 Ok(())
             }
             Cmd::Mcp(body, reply) => {
-                let _ = reply.send(self.mcp_call(&body));
+                // Study questions of the agent tool go to a worker thread like the
+                // coach's: rebuilding a study on this thread froze the game (and
+                // every other MCP call) for many seconds.
+                if !self.agent_offline_call(&body, &reply) {
+                    let _ = reply.send(self.mcp_call(&body));
+                }
                 Ok(())
             }
             Cmd::KeepPitch(on) => {

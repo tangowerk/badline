@@ -86,6 +86,19 @@ pub enum Kind {
     Error,
 }
 
+impl Kind {
+    /// Tag in the log file.
+    fn tag(self) -> &'static str {
+        match self {
+            Kind::Thought => "coach",
+            Kind::Tool => "tool",
+            Kind::Chat => "chat",
+            Kind::Info => "info",
+            Kind::Error => "error",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Line {
     pub kind: Kind,
@@ -154,6 +167,21 @@ pub struct Host {
     stall: Option<(String, Cond, i64, u64, bool)>,
     /// Hit rate since the last turn: fire rule starts at the turn, score rises since.
     aim: (u64, u32),
+    /// Lost lives and finished games, told to the coach (independent of control).
+    game: GameWatch,
+    /// The panel log is also appended here (`<data>/agent/coach.log`); `None` in tests.
+    log_file: Option<std::path::PathBuf>,
+}
+
+/// The remembered score and lives expressions, watched per chunk: a fall of lives is
+/// a lost life, a score that drops below half its peak a new game.
+#[derive(Default)]
+struct GameWatch {
+    /// (expression text, parsed, last value)
+    lives: Option<(String, Cond, i64)>,
+    /// (expression text, parsed, last value, peak of this game: only values reached
+    /// by a rise while alive count – boot garbage in the score bytes is no game)
+    score: Option<(String, Cond, i64, i64)>,
 }
 
 fn fires(r: &badline_core::c64::agent::Rule) -> bool {
@@ -197,6 +225,8 @@ impl Default for Host {
             error: None,
             stall: None,
             aim: (0, 0),
+            game: GameWatch::default(),
+            log_file: None,
         }
     }
 }
@@ -204,6 +234,9 @@ impl Default for Host {
 impl Host {
     pub fn line(&mut self, kind: Kind, text: impl Into<String>) {
         let text = text.into();
+        if let Some(p) = &self.log_file {
+            crate::coach::log_append(p, kind.tag(), &text);
+        }
         if self.log.len() >= LOG_LINES {
             self.log.pop_front();
         }
@@ -231,6 +264,12 @@ impl Host {
         self.planner = Planner::default();
         self.planner.interval = interval;
         s.host_records = true;
+        self.game = GameWatch::default();
+        self.log_file = Some(crate::coach::memory_dir().join("coach.log"));
+        if let Some(p) = &self.log_file {
+            let name = s.game.as_ref().map_or("unknown game", |g| g.name.as_str());
+            crate::coach::log_append(p, "start", &format!("agent on: {name}"));
+        }
         if ready {
             s.start_recording(m);
         } else {
@@ -382,6 +421,7 @@ impl Host {
                 .note("handed back after the player stopped playing");
         }
         self.watch_score(s, m);
+        self.watch_game(s, m);
         if let Some(c) = &mut self.coach
             && !c.busy()
             && s.rec.is_some()
@@ -392,11 +432,15 @@ impl Host {
                 self.aim.0 = 0; // new rules
             }
             f.aim = Some((fired - self.aim.0, self.aim.1));
+            f.score = self.game.score.as_ref().map(|g| g.2);
             let now = self.t0.elapsed().as_secs_f64();
             if let Some(msg) = self.planner.next(now, &f) {
                 match c.send(&msg) {
                     Ok(()) => {
                         self.aim = (fired, 0);
+                        if let Some(p) = &self.log_file {
+                            crate::coach::log_append(p, "message", &msg);
+                        }
                         self.line(Kind::Info, format!("turn {}", self.planner.turns()))
                     }
                     Err(e) => self.line(Kind::Error, e),
@@ -441,6 +485,78 @@ impl Host {
             self.planner.note(&format!(
                 "{text}; find out with `watch` (read of the joystick port $DC00 or $DC01, then the code that uses it, write of the score)"
             ));
+        }
+    }
+
+    /// Lost lives (fall of the remembered lives expression) and finished games (the
+    /// remembered score drops below half its peak) go to the panel and the coach, so
+    /// its next turn knows what happened since the last one.
+    fn watch_game(&mut self, s: &Session, m: &C64) {
+        let mem = s.game.as_ref().map(|g| &g.memory);
+        let lives = mem.map(|g| g.lives.trim()).unwrap_or("");
+        let score = mem.map(|g| g.score.trim()).unwrap_or("");
+        let at = |m: &C64| {
+            s.rec.as_ref().map_or(String::new(), |r| {
+                let secs =
+                    m.cpu.cycles.saturating_sub(r.start_cycle()) as f64 / m.clock_hz() as f64;
+                format!(" at {secs:.0} s of the recording")
+            })
+        };
+        let who = if self.control {
+            "your rules"
+        } else {
+            "the player"
+        };
+        let score_now = self.game.score.as_ref().map(|g| g.2);
+        let mut notes = Vec::new();
+        if lives.is_empty() {
+            self.game.lives = None;
+        } else if self.game.lives.as_ref().is_none_or(|g| g.0 != lives) {
+            self.game.lives = Cond::parse(lives)
+                .ok()
+                .map(|c| (lives.to_string(), c.clone(), c.value(m)));
+        } else {
+            let g = self.game.lives.as_mut().expect("set");
+            let v = g.1.value(m);
+            if v < g.2 {
+                notes.push(format!(
+                    "lost a life ({} → {v}) while {who} played{}{} – `deaths` shows it",
+                    g.2,
+                    score_now
+                        .map(|s| format!(", score {s}"))
+                        .unwrap_or_default(),
+                    at(m)
+                ));
+            }
+            g.2 = v;
+        }
+        if score.is_empty() {
+            self.game.score = None;
+        } else if self.game.score.as_ref().is_none_or(|g| g.0 != score) {
+            self.game.score = Cond::parse(score).ok().map(|c| {
+                let v = c.value(m);
+                (score.to_string(), c, v, 0)
+            });
+        } else {
+            let alive = self.game.lives.as_ref().is_none_or(|l| l.2 > 0);
+            let g = self.game.score.as_mut().expect("set");
+            let v = g.1.value(m);
+            if g.3 > 0 && v * 2 < g.3 {
+                notes.push(format!(
+                    "game over: that game peaked at {} (score expression); a new game runs now{}",
+                    g.3,
+                    at(m)
+                ));
+                g.3 = 0;
+            }
+            if v > g.2 && alive {
+                g.3 = g.3.max(v);
+            }
+            g.2 = v;
+        }
+        for n in notes {
+            self.line(Kind::Info, n.clone());
+            self.planner.note(&n);
         }
     }
 
@@ -812,6 +928,60 @@ mod tests {
         h.control = false;
         h.watch_score(&s, &m);
         assert!(h.stall.is_none());
+    }
+
+    #[test]
+    fn lost_lives_and_game_over_reach_the_coach() {
+        let mut m = C64::new(Roms::blank());
+        let mut s = Session::default();
+        s.game = Some(crate::agent::Game {
+            fingerprint: "x".into(),
+            name: "x".into(),
+            path: std::env::temp_dir().join("badline-game-watch-test.json"),
+            memory: crate::agent::Memory {
+                score: "[$02] * 100".into(),
+                lives: "[$03]".into(),
+                ..Default::default()
+            },
+        });
+        let mut h = Host {
+            on: true,
+            control: true,
+            ..Host::default()
+        };
+        let infos = |h: &Host, what: &str| h.log.iter().filter(|l| l.text.contains(what)).count();
+        // Boot garbage: a high score that only falls is no game.
+        m.bus.ram[2] = 200;
+        m.bus.ram[3] = 0;
+        h.watch_game(&s, &m);
+        m.bus.ram[2] = 0;
+        h.watch_game(&s, &m);
+        assert_eq!(infos(&h, "game over"), 0);
+        m.bus.ram[2] = 10;
+        m.bus.ram[3] = 3;
+        h.watch_game(&s, &m);
+        m.bus.ram[2] = 40;
+        h.watch_game(&s, &m);
+        m.bus.ram[3] = 2;
+        h.watch_game(&s, &m);
+        assert_eq!(
+            infos(
+                &h,
+                "lost a life (3 → 2) while your rules played, score 4000"
+            ),
+            1
+        );
+        h.watch_game(&s, &m);
+        assert_eq!(infos(&h, "lost a life"), 1, "once per fall");
+        // New game: score back to 0, lives back up – a game over, no lost life.
+        m.bus.ram[2] = 0;
+        m.bus.ram[3] = 3;
+        h.watch_game(&s, &m);
+        assert_eq!(infos(&h, "game over: that game peaked at 4000"), 1);
+        assert_eq!(infos(&h, "lost a life"), 1);
+        m.bus.ram[2] = 1;
+        h.watch_game(&s, &m);
+        assert_eq!(infos(&h, "game over"), 1);
     }
 
     #[test]

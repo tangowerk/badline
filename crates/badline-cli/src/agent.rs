@@ -75,6 +75,9 @@ pub struct Memory {
     pub rules: String,
     /// The coach's score expression for practice runs.
     pub score: String,
+    /// The coach's lives expression (falls on every lost life): default for
+    /// `deaths`, and the host reports each fall to the coach.
+    pub lives: String,
     /// The player's way through the game ([`Path::to_text`]) for `follow` rules.
     pub path: String,
 }
@@ -84,6 +87,7 @@ impl Memory {
         self.notes.is_empty()
             && self.rules.is_empty()
             && self.score.is_empty()
+            && self.lives.is_empty()
             && self.path.is_empty()
     }
 
@@ -94,6 +98,7 @@ impl Memory {
             "notes": self.notes,
             "rules": self.rules,
             "score": self.score,
+            "lives": self.lives,
             "path": self.path,
         });
         serde_json::to_string_pretty(&v).expect("json") + "\n"
@@ -106,6 +111,7 @@ impl Memory {
             notes: f("notes"),
             rules: f("rules"),
             score: f("score"),
+            lives: f("lives"),
             path: f("path"),
         }
     }
@@ -557,22 +563,68 @@ pub fn tool(s: &mut Session, m: &mut C64, a: &Value) -> Result<String, String> {
                 .as_mut()
                 .ok_or("no known game on the machine – nothing to remember it by")?;
             let notes = get_str(a, "notes");
+            let append = get_str(a, "append");
             let score = get_str(a, "score");
-            if notes.is_none() && score.is_none() {
-                return Err("pass notes (replaces the notes) and/or score".into());
+            let lives = get_str(a, "lives");
+            let force = a.get("force").and_then(Value::as_bool).unwrap_or(false);
+            if notes.is_none() && append.is_none() && score.is_none() && lives.is_none() {
+                return Err(
+                    "pass append (adds to the notes), notes (replaces them all), score and/or lives"
+                        .into(),
+                );
             }
+            if notes.is_some() && append.is_some() {
+                return Err("pass either notes (replaces all) or append (adds), not both".into());
+            }
+            // Check everything before changing anything.
             if let Some(sc) = score {
                 Cond::parse(sc).map_err(|e| format!("score: {e}"))?;
+            }
+            if let Some(l) = lives {
+                let c = Cond::parse(l).map_err(|e| format!("lives: {e}"))?;
+                if !c.memory_only() {
+                    return Err("lives: only memory ([addr]) and numbers here".into());
+                }
+            }
+            let new_notes = match (notes, append) {
+                (Some(n), _) => {
+                    let (old, new) = (g.memory.notes.trim().len(), n.trim().len());
+                    if !force && old >= 200 && new * 2 < old {
+                        return Err(format!(
+                            "notes: the new text ({new} bytes) would replace notes of {old} bytes – \
+                             notes replaces ALL of them. Use append to add a line, or pass the full \
+                             text (force=true if dropping most of it is really meant)"
+                        ));
+                    }
+                    Some(n.trim().to_string())
+                }
+                (None, Some(add)) => {
+                    let old = g.memory.notes.trim_end();
+                    Some(if old.is_empty() {
+                        add.trim().to_string()
+                    } else {
+                        format!("{old}\n{}", add.trim())
+                    })
+                }
+                (None, None) => None,
+            };
+            if let Some(n) = &new_notes
+                && n.len() > MAX_NOTES
+            {
+                return Err(format!(
+                    "notes: {} bytes, at most {MAX_NOTES} – keep them short (replace them with a \
+                     condensed full text)",
+                    n.len()
+                ));
+            }
+            if let Some(sc) = score {
                 g.memory.score = sc.trim().to_string();
             }
-            if let Some(n) = notes {
-                if n.len() > MAX_NOTES {
-                    return Err(format!(
-                        "notes: {} bytes, at most {MAX_NOTES} – keep them short",
-                        n.len()
-                    ));
-                }
-                g.memory.notes = n.trim().to_string();
+            if let Some(l) = lives {
+                g.memory.lives = l.trim().to_string();
+            }
+            if let Some(n) = new_notes {
+                g.memory.notes = n;
             }
             s.save_memory();
             Ok(memory_text(s))
@@ -582,6 +634,37 @@ pub fn tool(s: &mut Session, m: &mut C64, a: &Value) -> Result<String, String> {
         )),
     }
 }
+
+/// `changes` on top of `current`: a rule with a current rule's name replaces it in
+/// place, the other rules go first (above the current ones, so a new dodge wins).
+fn patched(current: &RuleSet, changes: RuleSet) -> RuleSet {
+    let mut rules: Vec<_> = changes
+        .rules
+        .iter()
+        .filter(|r| !current.rules.iter().any(|c| c.name == r.name))
+        .cloned()
+        .collect();
+    rules.extend(current.rules.iter().map(|c| {
+        changes
+            .rules
+            .iter()
+            .find(|r| r.name == c.name)
+            .unwrap_or(c)
+            .clone()
+    }));
+    RuleSet {
+        rules,
+        path: current.path.clone(),
+    }
+}
+
+/// Practice speed per thread in frames per second (measured: Galaga 2021, ~790 on
+/// a Ryzen laptop, kept low on purpose) and the longest estimated practice call.
+const PRACTICE_FPS: f64 = 600.0;
+const PRACTICE_MAX_SECS: f64 = 45.0;
+
+/// Frames between the repeated starts of one practice start.
+const REPEAT_STEP: usize = 50;
 
 /// Longest notes the agent may keep per game (they go into every first prompt).
 pub const MAX_NOTES: usize = 8 * 1024;
@@ -598,6 +681,9 @@ fn memory_text(s: &Session) -> String {
             }
             if !m.score.is_empty() {
                 out.push_str(&format!("score: {}\n", m.score));
+            }
+            if !m.lives.is_empty() {
+                out.push_str(&format!("lives: {}\n", m.lives));
             }
             out.push_str(&format!(
                 "notes:\n{}\n",
@@ -908,7 +994,15 @@ fn watch_tool(s: &mut Session, a: &Value) -> Result<String, String> {
 
 /// Action `deaths`: every fall of `lives` in the recording, where and how.
 fn deaths_tool(s: &mut Session, a: &Value) -> Result<String, String> {
-    let lives = Cond::parse(get_str(a, "lives").ok_or("missing argument: lives (expression)")?)?;
+    let lives = Cond::parse(
+        get_str(a, "lives")
+            .or(s
+                .game
+                .as_ref()
+                .map(|g| g.memory.lives.as_str())
+                .filter(|t| !t.is_empty()))
+            .ok_or("missing argument: lives (expression; remember one with action remember lives=… to make it the default)")?,
+    )?;
     let place = match get_str(a, "place") {
         Some(p) => Some(Cond::parse(p).map_err(|e| format!("place: {e}"))?),
         None => s.path().map(|p| p.place.clone()),
@@ -1280,18 +1374,40 @@ fn path_text(p: &Path, cursor: usize, max: usize) -> String {
 }
 
 fn practice_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> {
+    let current = s.reflexes.rules().clone();
+    let patch = a.get("patch").and_then(Value::as_bool).unwrap_or(false);
+    let mut warnings = String::new();
     let variants: Vec<RuleSet> = match a.get("variants") {
         Some(Value::Array(v)) => v
             .iter()
             .enumerate()
             .map(|(i, t)| {
-                let mut v = RuleSet::parse(t.as_str().ok_or("variants: strings with rules")?)
-                    .map_err(|e| format!("variant {}: {e}", i + 1))?;
+                let text = t.as_str().ok_or("variants: strings with rules")?;
+                // An empty variant is the current rules (a baseline next to changes).
+                if text.trim().is_empty() {
+                    return Ok(current.clone());
+                }
+                let mut v =
+                    RuleSet::parse(text).map_err(|e| format!("variant {}: {e}", i + 1))?;
+                if patch {
+                    v = patched(&current, v);
+                } else if !current.rules.is_empty()
+                    && v.rules.len() * 2 < current.rules.len()
+                    && v.rules.iter().all(|r| current.rules.iter().any(|c| c.name == r.name))
+                {
+                    warnings.push_str(&format!(
+                        "note: variant {} has {} of the current {} rules and plays WITHOUT the others \
+                         (a variant is a whole rule set) – pass patch=true to replace only those rules\n",
+                        i + 1,
+                        v.rules.len(),
+                        current.rules.len()
+                    ));
+                }
                 v.path = s.path();
                 Ok::<_, String>(v)
             })
             .collect::<Result<_, _>>()?,
-        None => vec![s.reflexes.rules().clone()],
+        None => vec![current.clone()],
         Some(_) => return Err("variants: an array of rule texts".into()),
     };
     if variants.iter().all(|v| v.rules.is_empty()) {
@@ -1313,30 +1429,43 @@ fn practice_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> 
         until: get_str(a, "until").map(Cond::parse).transpose()?,
     };
     let cores = get_u64(a, "cores")?.map_or(s.cores, |c| c as usize).max(1);
+    let repeats = get_u64(a, "repeats")?.unwrap_or(1).clamp(1, 8) as usize;
     // Starts: the current machine, or positions from the recorded session.
     let mut labels = Vec::new();
+    let mut used: Vec<usize> = Vec::new();
     let starts: Vec<C64> = match a.get("starts") {
-        None | Some(Value::Null) => {
+        None | Some(Value::Null) if repeats == 1 => {
             labels.push("now".to_string());
             vec![m.clone()]
         }
-        Some(v) => {
+        v => {
             let (st, rec) = s.study()?;
             let n = st.frames().len();
-            let frames: Vec<usize> = match v {
-                Value::Number(k) => {
+            if n == 0 {
+                return Err("nothing recorded yet to start from".into());
+            }
+            let base: Vec<usize> = match v {
+                // repeats without starts: the latest recorded moments.
+                None | Some(Value::Null) => vec![n.saturating_sub(1 + (repeats - 1) * REPEAT_STEP)],
+                Some(Value::Number(k)) => {
                     let k = k.as_u64().unwrap_or(1).clamp(1, 32) as usize;
                     (0..k).map(|i| i * n / k).collect()
                 }
-                Value::Array(fs) => fs
+                Some(Value::Array(fs)) => fs
                     .iter()
                     .map(|f| f.as_u64().map(|f| (f as usize).min(n - 1)))
                     .collect::<Option<_>>()
                     .ok_or("starts: frame numbers")?,
-                _ => return Err("starts: a count or an array of frame numbers".into()),
+                Some(_) => return Err("starts: a count or an array of frame numbers".into()),
             };
-            frames
-                .iter()
+            // Each start once more per repeat, REPEAT_STEP frames later: games are
+            // chaotic, one start alone says little about a variant.
+            for &f in &base {
+                for r in 0..repeats {
+                    used.push((f + r * REPEAT_STEP).min(n - 1));
+                }
+            }
+            used.iter()
                 .map(|&f| {
                     labels.push(format!("frame {f}"));
                     st.machine_at(rec, f).expect("frame in range")
@@ -1344,9 +1473,26 @@ fn practice_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> 
                 .collect()
         }
     };
+    // MCP clients give up on a call after about a minute (the coach saw "operation
+    // timed out" and lost the result): refuse what would clearly take longer.
+    let runs = (variants.len() * starts.len()) as u64;
+    let est = (runs * trial.frames) as f64 / (PRACTICE_FPS * cores.min(runs as usize) as f64);
+    if est > PRACTICE_MAX_SECS && !a.get("long").and_then(Value::as_bool).unwrap_or(false) {
+        return Err(format!(
+            "practice: {} variant(s) × {} start(s) × {} frames would take about {est:.0} s – \
+             MCP calls time out after about a minute. Use fewer variants, starts, repeats or \
+             frames (about {} runs of {} frames fit), or long=true if your client waits longer",
+            variants.len(),
+            starts.len(),
+            trial.frames,
+            ((PRACTICE_MAX_SECS * PRACTICE_FPS * cores as f64) / trial.frames as f64) as u64,
+            trial.frames
+        ));
+    }
     let t0 = std::time::Instant::now();
     let res = practice(&starts, &variants, &trial, cores);
-    let mut out = format!(
+    let mut out = warnings;
+    out += &format!(
         "{} variant(s) × {} start(s), {} frames each, score {}{} – {:.1} s on {} thread(s)\n",
         variants.len(),
         starts.len(),
@@ -1364,6 +1510,28 @@ fn practice_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> 
     for (v, row) in res.iter().enumerate() {
         let total: i64 = row.iter().map(|o| o.score).sum();
         let mean = total as f64 / row.len() as f64;
+        let lo = row.iter().map(|o| o.score).min().unwrap_or(0);
+        let hi = row.iter().map(|o| o.score).max().unwrap_or(0);
+        let spread = if row.len() > 1 {
+            format!(" (min {lo}, max {hi})")
+        } else {
+            String::new()
+        };
+        // Head to head against variant 1 on the same starts.
+        let vs = if v > 0 && row.len() > 1 {
+            let (w, l) = row.iter().zip(&res[0]).fold((0, 0), |(w, l), (a, b)| {
+                (
+                    w + (a.score > b.score) as u32,
+                    l + (a.score < b.score) as u32,
+                )
+            });
+            format!(
+                " – vs variant 1: better on {w}, worse on {l} of {} starts",
+                row.len()
+            )
+        } else {
+            String::new()
+        };
         if total > best.0 {
             best = (total, v);
         }
@@ -1393,9 +1561,18 @@ fn practice_tool(s: &mut Session, m: &C64, a: &Value) -> Result<String, String> 
             String::new()
         };
         out.push_str(&format!(
-            "  variant {}: mean {mean:.1}  [{}]{aim}\n",
+            "  variant {}: mean {mean:.1}{spread}{vs}  [{}]{aim}\n",
             v + 1,
             cells.join(", ")
+        ));
+    }
+    if !used.is_empty() {
+        let fs: Vec<String> = used.iter().map(usize::to_string).collect();
+        out.push_str(&format!(
+            "starts (frames): [{}] – pass these as starts (repeats 1) to compare later variants on \
+             the same moments; a count spreads over the recording as it is now, so it picks other \
+             frames once more is recorded\n",
+            fs.join(", ")
         ));
     }
     out.push_str(&format!(
@@ -1496,6 +1673,55 @@ mod tests {
         )
         .unwrap();
         assert!(out.contains("best: variant 1"), "{out}");
+        // Repeats: every start again 50 frames later, frames listed for reuse,
+        // head to head against variant 1.
+        let out = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"practice","score":"[$FB]","frames":20,"starts":[0],
+                "repeats":2,"variants":["a: 1 => joy2 right","b: 1 => joy2 left"]}),
+        )
+        .unwrap();
+        assert!(out.contains("× 2 start(s)"), "{out}");
+        assert!(out.contains("starts (frames): [0, 50]"), "{out}");
+        assert!(
+            out.contains("vs variant 1: better on 0, worse on 2 of 2"),
+            "{out}"
+        );
+        // Calls that would outlast an MCP client's timeout are refused.
+        let e = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"practice","score":"[$FB]","frames":150000}),
+        )
+        .unwrap_err();
+        assert!(e.contains("time out"), "{e}");
+        // "" = the current rules; a partial variant warns, patch replaces by name.
+        call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"set_rules","rules":"a: 1 => joy2 right\nb: [$FB] > $F0 => joy2 left\nc: 1 => joy2 fire"}),
+        )
+        .unwrap();
+        let args = |patch: bool| {
+            serde_json::json!({"action":"practice","score":"[$FB]","frames":20,"starts":[0],
+                "patch":patch,"variants":["","a: 1 => joy2 left"]})
+        };
+        let out = call(&mut s, &mut m, args(false)).unwrap();
+        assert!(
+            out.contains("variant 2 has 1 of the current 3 rules"),
+            "{out}"
+        );
+        let out = call(&mut s, &mut m, args(true)).unwrap();
+        assert!(!out.contains("WITHOUT"), "{out}");
+        assert!(out.contains("best: variant 1"), "{out}");
+        let p = patched(
+            &RuleSet::parse("a: 1 => joy2 right\nb: 1 => joy2 up").unwrap(),
+            RuleSet::parse("n: 1 => joy2 fire\nb: 1 => joy2 down").unwrap(),
+        );
+        let names: Vec<&str> = p.rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["n", "a", "b"]);
+        assert!(p.to_string().contains("b: 1 => joy2 down"), "{p}");
         // The agent's play went into the recording as agent frames.
         let out = call(&mut s, &mut m, serde_json::json!({"action":"status"})).unwrap();
         assert!(out.contains("recording:"), "{out}");
@@ -1709,6 +1935,63 @@ mod tests {
                 &mut s,
                 &mut m,
                 serde_json::json!({"action":"remember","score":"[$"})
+            )
+            .is_err()
+        );
+        // append adds a line; a replacement that drops most of long notes is refused
+        // unless forced; lives is kept and is the default for deaths.
+        let long = format!("$FB = ship X\n{}", "detail ".repeat(40));
+        call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"remember","notes":long}),
+        )
+        .unwrap();
+        let out = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"remember","append":"pincers kill","lives":"[$FC]"}),
+        )
+        .unwrap();
+        assert!(
+            out.contains("detail \npincers kill") || out.contains("detail\npincers kill"),
+            "{out}"
+        );
+        assert!(out.contains("lives: [$FC]"), "{out}");
+        let e = call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"remember","notes":"short"}),
+        )
+        .unwrap_err();
+        assert!(e.contains("append"), "{e}");
+        assert!(
+            s.game
+                .as_ref()
+                .unwrap()
+                .memory
+                .notes
+                .ends_with("pincers kill")
+        );
+        call(
+            &mut s,
+            &mut m,
+            serde_json::json!({"action":"remember","notes":"$FB = ship X","force":true}),
+        )
+        .unwrap();
+        assert!(
+            call(
+                &mut s,
+                &mut m,
+                serde_json::json!({"action":"remember","notes":"a","append":"b"})
+            )
+            .is_err()
+        );
+        assert!(
+            call(
+                &mut s,
+                &mut m,
+                serde_json::json!({"action":"remember","lives":"PC == 3"})
             )
             .is_err()
         );
