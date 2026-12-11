@@ -106,6 +106,54 @@ impl Ui {
             self.emu(Cmd::Sid(m));
             self.config();
         }
+        let addrs = [
+            (None, "Off"),
+            (Some(0xD420), "$D420"),
+            (Some(0xD500), "$D500"),
+            (Some(0xDE00), "$DE00"),
+            (Some(0xDF00), "$DF00"),
+        ];
+        let sid2 = cfg.machine.sid2();
+        let cur = addrs
+            .iter()
+            .position(|a| a.0 == sid2.map(|s| s.0))
+            .unwrap_or(0);
+        let labels: Vec<&str> = addrs.iter().map(|a| a.1).collect();
+        if let Some(i) = r.choice(
+            "Second SID",
+            "A second sound chip, as stereo SID adapters fit it. Games and demos that \
+             support one ask for its address (e.g. \"sound fx on D420\"); without it their \
+             writes land on the first SID and garble its music. $DE00/$DF00 share the \
+             cartridge port's I/O area. SID tunes bring their own setup. Takes effect at \
+             once.",
+            &labels,
+            cur,
+        ) {
+            cfg.machine.sid2 = match addrs[i].0 {
+                Some(a) => format!("{a:04x}"),
+                None => "off".into(),
+            };
+            self.emu(Cmd::Sid2(cfg.machine.sid2()));
+            self.config();
+        }
+        let models = [
+            (None, "Same as the first"),
+            (Some(SidModel::Mos6581), "6581"),
+            (Some(SidModel::Mos8580), "8580"),
+        ];
+        let m2 = SidModel::parse(&cfg.machine.sid2_model);
+        let cur = models.iter().position(|m| m.0 == m2).unwrap_or(0);
+        let labels: Vec<&str> = models.iter().map(|m| m.1).collect();
+        if let Some(i) = r.choice(
+            "Second SID chip",
+            "The second SID's revision.",
+            &labels,
+            cur,
+        ) {
+            cfg.machine.sid2_model = models[i].0.map_or("same", |m| m.name()).into();
+            self.emu(Cmd::Sid2(cfg.machine.sid2()));
+            self.config();
+        }
 
         r.section("LOADING AND TIME");
         if let Some(on) = r.toggle(
@@ -947,6 +995,16 @@ impl Ui {
         ) {
             cfg.audio.digiboost = on;
             self.emu(Cmd::Digiboost(on));
+            self.config();
+        }
+        if let Some(on) = r.toggle(
+            "Second SID in stereo",
+            "With a second SID chip (Machine page, or a stereo SID tune): the first SID \
+             on the left, the second on the right. Off: both on both sides.",
+            cfg.audio.sid_stereo,
+        ) {
+            cfg.audio.sid_stereo = on;
+            self.emu(Cmd::SidStereo(on));
             self.config();
         }
         if let Some(on) = r.toggle(

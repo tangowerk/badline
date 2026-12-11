@@ -147,6 +147,8 @@ fn cold_start(old: &mut C64) -> Box<C64> {
     fresh.set_sid_model(old.bus.sid.model());
     fresh.set_sid_board(old.bus.sid.board());
     fresh.set_sid_digiboost(old.bus.sid.digiboost());
+    fresh.set_extra_sids(&old.extra_sids()).ok();
+    fresh.sid_stereo = old.sid_stereo;
     fresh.set_cia_model(old.bus.cia1.model);
     for port in 0..2 {
         fresh.set_port_device(port, old.port_device(port));
@@ -821,6 +823,44 @@ impl State {
                         }
                         if let Some(on) = a.get("digiboost").and_then(Value::as_bool) {
                             self.m.c64()?.set_sid_digiboost(on);
+                        }
+                        if let Some(list) = a.get("extra_sids").and_then(Value::as_array) {
+                            let m = self.m.c64()?;
+                            let first = m.bus.sid.model();
+                            let mut chips = Vec::new();
+                            for v in list {
+                                let t = v
+                                    .as_str()
+                                    .ok_or("extra_sids: strings like \"d420\" or \"d500:8580\"")?;
+                                let (addr, model) = match t.split_once(':') {
+                                    Some((a, m)) => (
+                                        a,
+                                        badline_core::c64::sid::SidModel::parse(m)
+                                            .ok_or_else(|| format!("unknown sid model: {m}"))?,
+                                    ),
+                                    None => (t, first),
+                                };
+                                let base = badline_core::c64::sids::parse_base(addr).ok_or_else(|| {
+                                    format!("SID address {addr}: use $D420-$D7E0 or $DE00-$DFE0 in steps of $20")
+                                })?;
+                                chips.push((base, model));
+                            }
+                            m.set_extra_sids(&chips)?;
+                            let names: Vec<String> = chips
+                                .iter()
+                                .map(|(b, m)| format!("${b:04X} {}", m.name()))
+                                .collect();
+                            out.push_str(&format!(
+                                "extra SIDs: {}\n",
+                                if names.is_empty() {
+                                    "none".into()
+                                } else {
+                                    names.join(", ")
+                                }
+                            ));
+                        }
+                        if let Some(on) = a.get("sid_stereo").and_then(Value::as_bool) {
+                            self.m.c64()?.sid_stereo = on;
                         }
                         if power_on {
                         } else {
@@ -2246,7 +2286,7 @@ fn all_tools() -> Value {
         json!({"type": ["string", "integer"], "description": "Address: $C000, 0xC000 or decimal"});
     json!([
         {"name":"machine_reset","description":"Reset or switch the machine (breakpoints are kept). machine: 'c64' (default if ROMs present) or 'bare'. C64: reset button (RAM kept), power_on=true for a cold start, boot=true runs to READY. and returns the screen. Bare: CPU registers cleared, PC=$0000; clear_memory; hardware_reset runs the 7-cycle reset sequence via $FFFC.",
-         "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"sid":{"type":"string","enum":["6581","8580"],"description":"SID chip revision: 6581 (default at power-on) or 8580"},"preset":{"type":"string","enum":["c64","c64c","c64c-early","ntsc","ntsc-old","c64c-ntsc"],"description":"Machine preset: c64 = PAL 6569 (default at power-on), c64c = PAL 8565, c64c-early = early 8565 without grey dot, ntsc = 6567R8 (65 cycles × 263 lines, 1.0227 MHz, 60 Hz TOD), ntsc-old = 6567R56A (64 × 262), c64c-ntsc = 8562. Sets VIC-II, system clock and mains frequency; use with power_on (+ boot) for a clean start"},"vic":{"type":"string","enum":["6569","8565","8565early","6567R8","6567R56A","8562"],"description":"VIC-II chip (same effect as the matching preset): 8565/8562 show the grey dot on color writes and latch the light pen X one lower"},"board":{"type":"string","enum":["auto","250407","250469","off"],"description":"Board audio output stage: auto (default; 6581 → 250407, 8580 → 250469) or off (chip output, AC coupled only)"},"digiboost":{"type":"boolean","description":"8580 digi boost (mixer DC hardware mod: $D418 sample playback audible); default off"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
+         "inputSchema":{"type":"object","properties":{"machine":{"type":"string","enum":["c64","bare"]},"cia":{"type":"string","enum":["old","new"],"description":"C64 CIA revision: old 6526 (default) or new 6526A/8521"},"sid":{"type":"string","enum":["6581","8580"],"description":"SID chip revision: 6581 (default at power-on) or 8580"},"preset":{"type":"string","enum":["c64","c64c","c64c-early","ntsc","ntsc-old","c64c-ntsc"],"description":"Machine preset: c64 = PAL 6569 (default at power-on), c64c = PAL 8565, c64c-early = early 8565 without grey dot, ntsc = 6567R8 (65 cycles × 263 lines, 1.0227 MHz, 60 Hz TOD), ntsc-old = 6567R56A (64 × 262), c64c-ntsc = 8562. Sets VIC-II, system clock and mains frequency; use with power_on (+ boot) for a clean start"},"vic":{"type":"string","enum":["6569","8565","8565early","6567R8","6567R56A","8562"],"description":"VIC-II chip (same effect as the matching preset): 8565/8562 show the grey dot on color writes and latch the light pen X one lower"},"board":{"type":"string","enum":["auto","250407","250469","off"],"description":"Board audio output stage: auto (default; 6581 → 250407, 8580 → 250469) or off (chip output, AC coupled only)"},"digiboost":{"type":"boolean","description":"8580 digi boost (mixer DC hardware mod: $D418 sample playback audible); default off"},"extra_sids":{"type":"array","items":{"type":"string"},"description":"Second/third SID chip (dual/triple SID): addresses like \"d420\", \"d500:8580\" or \"de00\" ($D420-$D7E0 or $DE00-$DFE0, steps of $20; model defaults to the first SID's); [] removes them. SID tunes set their own"},"sid_stereo":{"type":"boolean","description":"With extra SIDs: first SID left, second right (default) instead of a mono sum (audio output only)"},"power_on":{"type":"boolean"},"boot":{"type":"boolean"},"clear_memory":{"type":"boolean"},"hardware_reset":{"type":"boolean"}}}},
         {"name":"load_file","description":"Load a binary, .prg, .t64, .tap, .crt, .sid, .d64, .g64, .scp, .p64, .nib or .nbz from the local filesystem. A .tap goes into the datasette at its start; run=true types LOAD, presses PLAY and returns once the load runs (turbo loaders included; plain KERNAL tapes get RUN typed) – tool tape for keys/state. A .crt cartridge is plugged in and the machine switched off and on (same chips, RAM power-on pattern, drives empty; power_on=false only resets with RAM kept); it stays in across machine_reset power_on; tool cart shows/ejects it. A .t64 entry (`entry`, 0-based, default 0; the listing is returned) is injected like a .prg, run=true types RUN or SYS. On the C64 a .prg without address is loaded like LOAD\"…\",8,1 into RAM with BASIC pointers set; run=true then types RUN (BASIC must be at READY.). A .d64/.g64/.scp/.p64 goes into drive `device` (default 8, attached on demand); run=true loads the first file with LOAD\"*\",8,1 over the serial bus and types RUN. A .sid (PSID/RSID) is loaded and started with a small player driver (song = 1-based, default the file's start song; machine booted to READY.; a tune flagged NTSC-only switches a PAL machine to the ntsc preset and resets it). A zip/7z holding exactly one medium, or `archive.zip/member` for one of several, is extracted first. Optionally set PC.",
          "inputSchema":{"type":"object","properties":{"path":{"type":"string"},"address":addr,"pc":addr,"run":{"type":"boolean"},"song":{"type":"integer"},"entry":{"type":"integer"},"device":{"type":"integer","enum":[8,9]},"power_on":{"type":"boolean","description":".crt only: switch off and on (default true)"}},"required":["path"]}},
         {"name":"cart","description":"C64 expansion-port cartridge: shows the plugged cartridge (type, banks, current bank, GAME/EXROM lines, unsaved flash changes); save=path writes EasyFlash/Retro Replay flash contents as a CRT (overwrite=true to replace an existing file, e.g. the loaded image); eject=true pulls it out and resets; freeze=true presses the freeze button (Retro Replay, Nordic Replay, Action Replay, Final Cartridge III – run cycles afterwards to see the freezer menu). Plug one in with load_file(.crt).",

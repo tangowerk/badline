@@ -529,6 +529,11 @@ pub enum Cmd {
     /// Board audio output stage (takes effect at once).
     Board(Board),
     Digiboost(bool),
+    /// Second SID chip: address and model (`None` = same as the first); `None` =
+    /// none (takes effect at once).
+    Sid2(Option<(u16, Option<SidModel>)>),
+    /// Extra SIDs in stereo (first left, second right) or summed.
+    SidStereo(bool),
     PortDevice(usize, badline_core::c64::input::PotDevice),
     /// Pad 2nd/3rd fire on the POT lines of a port (only while no paddles, mouse
     /// or Koala Pad is plugged in there).
@@ -662,6 +667,10 @@ pub struct Setup {
     pub vic: badline_core::c64::vic::VicModel,
     pub board: Board,
     pub digiboost: bool,
+    /// Second SID chip (address, model; `None` model = same as the first).
+    pub sid2: Option<(u16, Option<SidModel>)>,
+    /// Extra SIDs in stereo.
+    pub sid_stereo: bool,
     pub ports: [badline_core::c64::input::PotDevice; 2],
     /// Pitch-preserving speed adjustment (WSOLA).
     pub keep_pitch: bool,
@@ -897,6 +906,8 @@ impl Emu {
                 c.set_vic_model(setup.vic);
                 c.set_sid_board(setup.board);
                 c.set_sid_digiboost(setup.digiboost);
+                c.set_extra_sids(&extra_sids(&setup, setup.sid)).ok();
+                c.sid_stereo = setup.sid_stereo;
                 for (i, d) in setup.ports.into_iter().enumerate() {
                     c.set_port_device(i, d);
                 }
@@ -1131,6 +1142,8 @@ impl Emu {
         self.tape_path = m.tape.clone().filter(|_| self.c64.bus.tape.inserted());
         self.t64 = None;
         self.program = Some(meta.program.clone()).filter(|p| !p.is_empty());
+        // The SID chips fitted are the user's hardware setup, like the board.
+        self.apply_extra_sids().ok();
         self.c64
             .set_audio_rate(if self.warp { 0 } else { self.audio.rate });
         self.rate = self.audio.rate;
@@ -1148,6 +1161,13 @@ impl Emu {
         self.update_warp();
         self.rebase();
         Ok(meta.program)
+    }
+
+    /// Fit the configured extra SID chips to the machine (keeps chips already there).
+    fn apply_extra_sids(&mut self) -> Result<(), String> {
+        let first = self.c64.bus.sid.model();
+        self.c64.sid_stereo = self.setup.sid_stereo;
+        self.c64.set_extra_sids(&extra_sids(&self.setup, first))
     }
 
     /// Frames per second of the machine's video standard.
@@ -2464,6 +2484,15 @@ impl Emu {
                 self.c64.set_sid_digiboost(on);
                 Ok(())
             }
+            Cmd::Sid2(chip) => {
+                self.setup.sid2 = chip;
+                self.apply_extra_sids()
+            }
+            Cmd::SidStereo(on) => {
+                self.setup.sid_stereo = on;
+                self.c64.sid_stereo = on;
+                Ok(())
+            }
             Cmd::Traps(on) => {
                 self.setup.traps = on;
                 for dev in 8..=9 {
@@ -2988,6 +3017,7 @@ impl Emu {
         self.c64.set_vic_model(self.wanted_model());
         self.c64.set_sid_board(self.setup.board);
         self.c64.set_sid_digiboost(self.setup.digiboost);
+        self.apply_extra_sids().ok();
         for (i, d) in self.setup.ports.into_iter().enumerate() {
             self.c64.set_port_device(i, d);
         }
@@ -4147,6 +4177,15 @@ pub fn frames_text(n: u32) -> String {
         1 => "1 frame".into(),
         n => format!("{n} frames"),
     }
+}
+
+/// The extra SID chips of a setup: the second SID, its model defaulting to `first`.
+fn extra_sids(setup: &Setup, first: SidModel) -> Vec<(u16, SidModel)> {
+    setup
+        .sid2
+        .map(|(a, m)| (a, m.unwrap_or(first)))
+        .into_iter()
+        .collect()
 }
 
 #[cfg(test)]

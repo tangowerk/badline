@@ -177,6 +177,8 @@ pub struct AudioConfig {
     pub spectrum: bool,
     /// Voice panorama (#40): stereo output with each voice at its place.
     pub stereo: bool,
+    /// Extra SID chips in stereo (first SID left, second right); off: summed.
+    pub sid_stereo: bool,
     /// Place per voice in percent, −100 (left) … 100 (right).
     pub pan: [i8; 3],
 }
@@ -198,6 +200,7 @@ impl Default for AudioConfig {
             scope: false,
             spectrum: false,
             stereo: false,
+            sid_stereo: true,
             pan: [-60, 0, 60],
         }
     }
@@ -316,6 +319,11 @@ impl InputConfig {
 pub struct MachineConfig {
     /// SID chip: "6581" or "8580" (applied at the next power cycle).
     pub sid: String,
+    /// Second SID chip: "off" or its address ("d420", "d500", "de00", "df00" …),
+    /// fitted at once.
+    pub sid2: String,
+    /// Second SID's model: "same" (as the first), "6581" or "8580".
+    pub sid2_model: String,
     /// VIC-II chip = machine preset: "6569" (C64 PAL), "8565" (C64C PAL), "6567R8"
     /// (NTSC), "6567R56A" (NTSC old), "8562" (C64C NTSC); applied at the next power
     /// cycle (the GUI remembers the last preset).
@@ -347,6 +355,8 @@ impl Default for MachineConfig {
     fn default() -> Self {
         MachineConfig {
             sid: "6581".into(),
+            sid2: "off".into(),
+            sid2_model: "same".into(),
             vic: "6569".into(),
             resume: true,
             auto_warp: true,
@@ -388,6 +398,15 @@ impl MachineConfig {
 
     pub fn sid_model(&self) -> badline_core::c64::sid::SidModel {
         badline_core::c64::sid::SidModel::parse(&self.sid).unwrap_or_default()
+    }
+
+    /// Second SID: address and model (`None` = same as the first); `None` = none.
+    pub fn sid2(&self) -> Option<(u16, Option<badline_core::c64::sid::SidModel>)> {
+        let base = badline_core::c64::sids::parse_base(&self.sid2)?;
+        Some((
+            base,
+            badline_core::c64::sid::SidModel::parse(&self.sid2_model),
+        ))
     }
 
     pub fn vic_model(&self) -> badline_core::c64::vic::VicModel {

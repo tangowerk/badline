@@ -5,6 +5,22 @@
 //! install their own interrupts. The driver is generated here – no third-party code.
 
 use super::C64;
+use super::sid::SidModel;
+
+/// A PSID v3/v4 SID address byte ($xx → $Dxx0): even, $42-$7E or $E0-$FE.
+fn sid_address(b: u8) -> Option<u16> {
+    (b & 1 == 0 && ((0x42..=0x7E).contains(&b) || (0xE0..=0xFE).contains(&b)))
+        .then_some(0xD000 | (b as u16) << 4)
+}
+
+/// A PSID model field (2 bits): 1 = 6581, 2 = 8580, else unknown/both.
+fn sid_model(bits: u16) -> Option<SidModel> {
+    match bits & 3 {
+        1 => Some(SidModel::Mos6581),
+        2 => Some(SidModel::Mos8580),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct SidTune {
@@ -22,6 +38,9 @@ pub struct SidTune {
     pub flags: u16,
     pub start_page: u8,
     pub page_length: u8,
+    /// Second and third SID (PSID v3/v4): address and the model the header asks for
+    /// (`None` = unknown or any – use the first SID's).
+    pub extra_sids: Vec<(u16, Option<SidModel>)>,
     /// C64 data (without the load address).
     pub data: Vec<u8>,
 }
@@ -62,6 +81,20 @@ impl SidTune {
             return Err("tune does not fit into memory".into());
         }
         let v2 = version >= 2 && file.len() >= 0x7C;
+        let flags = if v2 { be16(0x76) } else { 0 };
+        let mut extra_sids = Vec::new();
+        for (n, off, shift) in [(3, 0x7A, 6), (4, 0x7B, 8)] {
+            if version >= n
+                && v2
+                && let Some(addr) = sid_address(file[off])
+                && !extra_sids.iter().any(|&(a, _)| a == addr)
+            {
+                extra_sids.push((addr, sid_model(flags >> shift)));
+            } else if version >= n {
+                // No third SID without a second one.
+                break;
+            }
+        }
         let mut init = be16(0x0A);
         if init == 0 {
             init = load;
@@ -78,9 +111,10 @@ impl SidTune {
             name: text(&file[0x16..0x36]),
             author: text(&file[0x36..0x56]),
             released: text(&file[0x56..0x76]),
-            flags: if v2 { be16(0x76) } else { 0 },
+            flags,
             start_page: if v2 { file[0x78] } else { 0 },
             page_length: if v2 { file[0x79] } else { 0 },
+            extra_sids,
             data: data.to_vec(),
         })
     }
@@ -176,6 +210,15 @@ impl C64 {
         if song > tune.songs {
             return Err(format!("song {song} of {}", tune.songs));
         }
+        // The SID chips the tune is written for (a stereo tune gets its second chip,
+        // a mono tune none).
+        let first = self.bus.sid.model();
+        let chips: Vec<_> = tune
+            .extra_sids
+            .iter()
+            .map(|&(a, m)| (a, m.unwrap_or(first)))
+            .collect();
+        self.set_extra_sids(&chips)?;
         let start = tune.load as usize;
         self.bus.ram[start..start + tune.data.len()].copy_from_slice(&tune.data);
         let base = tune.driver_address(0x60)?;
@@ -321,6 +364,31 @@ mod tests {
         t.speed = 0b10;
         assert!(!t.uses_cia(1));
         assert!(t.uses_cia(2));
+    }
+
+    #[test]
+    fn extra_sid_addresses() {
+        let mut f = header(b"PSID", 0x1000, 0, 0, &[0x60]);
+        f[5] = 4;
+        f[0x7A] = 0x42;
+        f[0x7B] = 0xE0;
+        // Second SID 8580 (bits 6-7 = 2), third unknown.
+        f[0x77] = 0b1000_0000;
+        let t = SidTune::parse(&f).unwrap();
+        assert_eq!(
+            t.extra_sids,
+            vec![(0xD420, Some(SidModel::Mos8580)), (0xDE00, None)]
+        );
+        // v3 ignores the third byte; odd or out-of-range addresses mean none.
+        f[5] = 3;
+        assert_eq!(SidTune::parse(&f).unwrap().extra_sids.len(), 1);
+        f[0x7A] = 0x43;
+        assert!(SidTune::parse(&f).unwrap().extra_sids.is_empty());
+        f[0x7A] = 0x80;
+        assert!(SidTune::parse(&f).unwrap().extra_sids.is_empty());
+        f[5] = 2;
+        f[0x7A] = 0x42;
+        assert!(SidTune::parse(&f).unwrap().extra_sids.is_empty());
     }
 
     #[test]

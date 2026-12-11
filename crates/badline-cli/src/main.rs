@@ -145,6 +145,14 @@ enum Cmd {
         /// 8580 digi boost (mixer DC hardware mod: $D418 digis audible).
         #[arg(long)]
         digiboost: bool,
+        /// Second SID chip: address ($D420-$D7E0 or $DE00-$DFE0, steps of $20) and
+        /// optionally its model, e.g. `d420` or `d500:8580` (default: same as --sid).
+        /// The WAV is the mono sum of all chips.
+        #[arg(long, value_parser = parse_extra_sid)]
+        sid2: Option<(u16, Option<SidModel>)>,
+        /// Third SID chip, like --sid2.
+        #[arg(long, value_parser = parse_extra_sid, requires = "sid2")]
+        sid3: Option<(u16, Option<SidModel>)>,
         /// Device in control port 1 / 2 besides the joystick: none, paddles (both at
         /// 128), mouse (1351) or koala (pen centred).
         #[arg(long, default_value = "none", value_parser = parse_port_device)]
@@ -225,7 +233,7 @@ enum Cmd {
         /// are refused. --prg/--type/--cycles and the --save-* options work as usual
         /// (--drive picks the device for --save-disk).
         #[arg(long, conflicts_with_all = [
-            "cart", "roms", "sid", "vic", "board", "digiboost", "port1", "port2", "disk",
+            "cart", "roms", "sid", "vic", "board", "digiboost", "sid2", "sid3", "port1", "port2", "disk",
             "vdrive", "no_traps", "autoload", "dos", "write_protect", "rpm", "ideal_drive",
             "drive_seed", "tap", "ideal_tape",
         ])]
@@ -569,6 +577,8 @@ fn main() -> ExitCode {
             vic,
             board,
             digiboost,
+            sid2,
+            sid3,
             port1,
             port2,
             wav,
@@ -623,7 +633,15 @@ fn main() -> ExitCode {
                 text.as_deref(),
                 cycles,
                 roms.as_deref(),
-                ((sid, board, digiboost), [port1, port2]),
+                (
+                    (sid, board, digiboost),
+                    [sid2, sid3]
+                        .into_iter()
+                        .flatten()
+                        .map(|(a, m)| (a, m.unwrap_or(sid)))
+                        .collect(),
+                    [port1, port2],
+                ),
                 wav.as_deref().map(|p| (p, rate)),
                 &DiskOpts {
                     disk,
@@ -956,7 +974,7 @@ fn c64(
     text: Option<&str>,
     cycles: u64,
     roms_dir: Option<&std::path::Path>,
-    sid_ports: ((SidModel, Board, bool), [PotDevice; 2]),
+    sid_ports: SidSetup,
     wav: Option<(&std::path::Path, u32)>,
     disk: &DiskOpts,
 ) -> Result<Box<C64>, String> {
@@ -1167,7 +1185,7 @@ fn c64(
 fn boot_c64(
     cart: Option<&std::path::Path>,
     roms_dir: Option<&std::path::Path>,
-    ((model, board, digiboost), ports): ((SidModel, Board, bool), [PotDevice; 2]),
+    ((model, board, digiboost), extra_sids, ports): SidSetup,
     disk: &DiskOpts,
 ) -> Result<(Box<C64>, u8, bool), String> {
     let dir = roms::resolve_dir(roms_dir);
@@ -1177,6 +1195,9 @@ fn boot_c64(
     m.set_vic_model(disk.vic);
     m.set_sid_board(board);
     m.set_sid_digiboost(digiboost);
+    m.set_extra_sids(&extra_sids)?;
+    // The WAV is mono: sum the chips.
+    m.sid_stereo = false;
     for (i, d) in ports.into_iter().enumerate() {
         m.set_port_device(i, d);
     }
@@ -1301,6 +1322,8 @@ fn sid(
     m.set_sid_model(model);
     m.set_sid_board(board);
     m.set_sid_digiboost(digiboost);
+    // A stereo tune's chips go into the mono WAV together.
+    m.sid_stereo = false;
     let vic = vic.unwrap_or(if tune.ntsc_only() {
         VicModel::Mos6567R8
     } else {
@@ -2131,6 +2154,25 @@ fn parse_vic(s: &str) -> Result<VicModel, String> {
             "unknown machine {s} (presets c64, c64c, c64c-early, ntsc, ntsc-old, c64c-ntsc or VIC-II chips 6569, 8565, 8565early, 6567R8, 6567R56A, 8562)"
         )
     })
+}
+
+/// SID chip setup of `badline c64`: models/board/digiboost, extra chips, port devices.
+type SidSetup = (
+    (SidModel, Board, bool),
+    Vec<(u16, SidModel)>,
+    [PotDevice; 2],
+);
+
+/// `d420` or `d420:8580`.
+fn parse_extra_sid(s: &str) -> Result<(u16, Option<SidModel>), String> {
+    let (addr, model) = match s.split_once(':') {
+        Some((a, m)) => (a, Some(parse_sid(m)?)),
+        None => (s, None),
+    };
+    let base = badline_core::c64::sids::parse_base(addr).ok_or_else(|| {
+        format!("SID address {addr}: use $D420-$D7E0 or $DE00-$DFE0 in steps of $20")
+    })?;
+    Ok((base, model))
 }
 
 fn parse_sid(s: &str) -> Result<SidModel, String> {

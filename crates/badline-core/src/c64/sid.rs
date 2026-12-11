@@ -1124,6 +1124,16 @@ impl Sid {
         }
     }
 
+    /// Take over `other`'s time base and sample grid (rate, phase): from here on both
+    /// chips emit their samples in the same cycles (an extra SID next to the first).
+    pub fn follow_timing(&mut self, other: &Sid) {
+        self.set_clock(other.clock.0);
+        self.set_sample_rate(other.rate);
+        self.time = other.time;
+        self.phase = other.phase;
+        self.pot_t = other.time;
+    }
+
     /// Collected samples (mono, -1..1); the host drains them regularly.
     pub fn take_samples(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.samples)

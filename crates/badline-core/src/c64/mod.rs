@@ -21,6 +21,7 @@ pub mod roms;
 pub mod sid;
 pub mod sid_filter;
 pub mod sid_output;
+pub mod sids;
 mod traps;
 pub mod vic;
 pub mod wic64;
@@ -64,6 +65,10 @@ pub struct C64Bus {
     vic2_open: bool,
     pub vic: Vic,
     pub sid: Sid,
+    /// More SID chips at their own addresses (dual/triple SID; empty = the stock
+    /// machine). Each one answers its 32-byte window; the first SID keeps the rest of
+    /// $D400-$D7FF.
+    pub extra_sids: Vec<sids::ExtraSid>,
     pub cia1: Cia,
     pub cia2: Cia,
     pub input: Input,
@@ -139,6 +144,7 @@ impl C64Bus {
             vic2_open: false,
             vic: Vic::new(),
             sid: Sid::new(),
+            extra_sids: Vec::new(),
             cia1: Cia::new(CiaModel::Old),
             cia2: Cia::new(CiaModel::Old),
             input: Input::default(),
@@ -224,6 +230,15 @@ impl C64Bus {
             w.strobe(self.now, pins, pa2);
             self.tape_sync();
         }
+    }
+
+    /// The extra SID answering `addr` (an I/O address), if any.
+    #[inline]
+    fn extra_sid(&self, addr: u16) -> Option<usize> {
+        if self.extra_sids.is_empty() {
+            return None;
+        }
+        self.extra_sids.iter().position(|x| x.base == addr & 0xFFE0)
     }
 
     /// The modem's ACIA, if it answers at `addr` (I/O1/I/O2, mirrored every 4 bytes).
@@ -472,6 +487,9 @@ impl C64Bus {
 
     fn io_read(&self, addr: u16) -> u8 {
         let reg = addr as u8;
+        if let Some(i) = self.extra_sid(addr) {
+            return self.extra_sids[i].sid.peek(reg, self.now);
+        }
         match (addr >> 8) & 0x0F {
             0x0..=0x3 => self.vic.peek(reg),
             0x4..=0x7 => self.sid.peek(reg, self.now),
@@ -493,6 +511,11 @@ impl C64Bus {
         if addr == 0xD7FF {
             // Last SID mirror byte; VICE's debug cartridge listens here.
             self.exit_code = Some(value);
+        }
+        if let Some(i) = self.extra_sid(addr) {
+            let now = self.now;
+            self.extra_sids[i].sid.write(reg, value, now);
+            return;
         }
         match (addr >> 8) & 0x0F {
             0x0..=0x3 => self.vic.write(reg, value),
@@ -613,7 +636,11 @@ impl Bus for C64Bus {
         // SID: catch the real chip up instead of `Sid::peek`'s clone (same value; the
         // main loop of a tune polling OSC3 hits this in every DMA stall).
         if addr & 0xFC00 == 0xD400 && self.map.read[0xD] == Target::Io {
-            self.cpu_data = self.sid.peek_mut(addr as u8, self.now);
+            let now = self.now;
+            self.cpu_data = match self.extra_sid(addr) {
+                Some(i) => self.extra_sids[i].sid.peek_mut(addr as u8, now),
+                None => self.sid.peek_mut(addr as u8, now),
+            };
             return;
         }
         self.cpu_data = self.peek(addr);
@@ -644,6 +671,9 @@ impl C64Bus {
             return self.vic.read(addr as u8);
         }
         if (0xD400..0xD800).contains(&addr) && self.map.read[0xD] == Target::Io {
+            if let Some(i) = self.extra_sid(addr) {
+                return self.extra_sids[i].sid.read(addr as u8, self.now);
+            }
             return self.sid.read(addr as u8, self.now);
         }
         if (0xDC00..0xDE00).contains(&addr) && self.map.read[(addr >> 12) as usize] == Target::Io {
@@ -665,6 +695,12 @@ impl C64Bus {
                 self.cia2.sync(self.now);
                 self.cia2.read(reg)
             };
+        }
+        if addr >= 0xDE00
+            && self.map.read[0xD] == Target::Io
+            && let Some(i) = self.extra_sid(addr)
+        {
+            return self.extra_sids[i].sid.read(addr as u8, self.now);
         }
         if addr >= 0xDE00 && self.acia_at(addr) && self.map.read[0xD] == Target::Io {
             let now = self.now;
@@ -809,6 +845,9 @@ pub struct C64 {
     lightpen: Option<input::LightPen>,
     /// A virtual drive is attached: look for KERNAL LOAD/SAVE traps.
     trap_check: bool,
+    /// Host audio: spread extra SIDs in stereo (first SID left, second right) instead
+    /// of summing them. Not machine state, not saved.
+    pub sid_stereo: bool,
 }
 
 impl C64 {
@@ -826,6 +865,7 @@ impl C64 {
             mains_hz: PAL_TOD_HZ,
             lightpen: None,
             trap_check: false,
+            sid_stereo: true,
         }
     }
 
@@ -850,6 +890,14 @@ impl C64 {
                 self.bus.sid.clock_to(now);
             }
             self.bus.sid.set_clock(t.clock_hz as u64);
+        }
+        for x in &mut self.bus.extra_sids {
+            if x.sid.clock_hz() != t.clock_hz as u64 {
+                if switch {
+                    x.sid.clock_to(self.bus.now);
+                }
+                x.sid.set_clock(t.clock_hz as u64);
+            }
         }
         self.bus.tape.set_clock(t.clock_hz as u64, switch);
         if let Some(m) = &mut self.bus.modem {
@@ -969,6 +1017,48 @@ impl C64 {
     /// Select the board audio output stage (`Board::Auto` follows the SID model).
     pub fn set_sid_board(&mut self, board: sid::Board) {
         self.bus.sid.set_board(board);
+        for x in &mut self.bus.extra_sids {
+            x.sid.set_board(board);
+        }
+    }
+
+    /// Fit extra SID chips (dual/triple SID): `(address, model)` each, see
+    /// [`sids::valid_base`]; empty = the stock machine. Chips already at an address
+    /// with the same model stay as they are (a running tune keeps playing).
+    pub fn set_extra_sids(&mut self, chips: &[(u16, sid::SidModel)]) -> Result<(), String> {
+        for (i, &(base, _)) in chips.iter().enumerate() {
+            if !sids::valid_base(base) {
+                return Err(format!(
+                    "SID address ${base:04X}: use $D420-$D7E0 or $DE00-$DFE0 in steps of $20"
+                ));
+            }
+            if chips[..i].iter().any(|&(b, _)| b == base) {
+                return Err(format!("SID address ${base:04X} given twice"));
+            }
+        }
+        let now = self.cpu.cycles;
+        self.bus.sid.clock_to(now);
+        let old = std::mem::take(&mut self.bus.extra_sids);
+        for &(base, model) in chips {
+            let chip = match old
+                .iter()
+                .find(|x| x.base == base && x.sid.model() == model)
+            {
+                Some(x) => x.clone(),
+                None => sids::ExtraSid::new(base, model, &self.bus.sid),
+            };
+            self.bus.extra_sids.push(chip);
+        }
+        Ok(())
+    }
+
+    /// The extra SID chips fitted: `(address, model)` each.
+    pub fn extra_sids(&self) -> Vec<(u16, sid::SidModel)> {
+        self.bus
+            .extra_sids
+            .iter()
+            .map(|x| (x.base, x.sid.model()))
+            .collect()
     }
 
     /// 8580 digi boost (mixer DC hardware mod) on or off.
@@ -987,6 +1077,10 @@ impl C64 {
         let now = self.bus.now;
         self.bus.sid.clock_to(now);
         self.bus.sid.set_digiboost(on);
+        for x in &mut self.bus.extra_sids {
+            x.sid.clock_to(now);
+            x.sid.set_digiboost(on);
+        }
     }
 
     /// Select the CIA revision of both chips (their register state is kept).
@@ -1069,6 +1163,9 @@ impl C64 {
         self.bus.cia1 = Cia::new(self.bus.cia1.model);
         self.bus.cia2 = Cia::new(self.bus.cia2.model);
         self.bus.sid.reset();
+        for x in &mut self.bus.extra_sids {
+            x.sid.reset();
+        }
         self.bus.reset_cart();
         // The reset line is on the IEC bus too.
         self.sync_drives();
@@ -1259,14 +1356,24 @@ impl C64 {
 
     /// Start (rate > 0) or stop (0) collecting SID output samples at `rate` Hz.
     pub fn set_audio_rate(&mut self, rate: u32) {
-        self.bus.sid.clock_to(self.cpu.cycles);
+        let now = self.cpu.cycles;
+        self.bus.sid.clock_to(now);
         self.bus.sid.set_sample_rate(rate);
+        for x in &mut self.bus.extra_sids {
+            x.sid.clock_to(now);
+            x.sid.follow_timing(&self.bus.sid);
+        }
     }
 
     /// Nudge a running sample rate (host drift control; no filter reset, no click).
     pub fn retune_audio_rate(&mut self, rate: u32) {
-        self.bus.sid.clock_to(self.cpu.cycles);
+        let now = self.cpu.cycles;
+        self.bus.sid.clock_to(now);
         self.bus.sid.retune_sample_rate(rate);
+        for x in &mut self.bus.extra_sids {
+            x.sid.clock_to(now);
+            x.sid.retune_sample_rate(rate);
+        }
     }
 
     /// SID output samples (mono, -1..1) produced up to now; call regularly (per frame).
@@ -1276,15 +1383,31 @@ impl C64 {
 
     /// Like [`C64::take_audio`], plus the voice panorama's side signal (#40; empty
     /// while mono): left = sample + side, right = sample − side.
+    /// Extra SIDs are mixed in (see [`sids::mix`]; stereo while `sid_stereo`).
     pub fn take_audio_stereo(&mut self) -> (Vec<f32>, Vec<f32>) {
-        self.bus.sid.clock_to(self.cpu.cycles);
-        (self.bus.sid.take_samples(), self.bus.sid.take_side())
+        let now = self.cpu.cycles;
+        self.bus.sid.clock_to(now);
+        let first = (self.bus.sid.take_samples(), self.bus.sid.take_side());
+        if self.bus.extra_sids.is_empty() {
+            return first;
+        }
+        let mut chips = vec![first];
+        for x in &mut self.bus.extra_sids {
+            x.sid.clock_to(now);
+            chips.push((x.sid.take_samples(), x.sid.take_side()));
+        }
+        sids::mix(&mut chips, self.sid_stereo)
     }
 
     /// The host's voice mixer (#40: mute/solo, panorama) – not machine state.
     pub fn set_mixer(&mut self, m: crate::c64::sid::Mixer) {
-        self.bus.sid.clock_to(self.cpu.cycles);
+        let now = self.cpu.cycles;
+        self.bus.sid.clock_to(now);
         self.bus.sid.set_mixer(m);
+        for x in &mut self.bus.extra_sids {
+            x.sid.clock_to(now);
+            x.sid.set_mixer(m);
+        }
     }
 
     /// Oscilloscope tap (#39): per-voice output alongside the audio samples while
@@ -1385,6 +1508,7 @@ impl C64 {
             mains_hz: _,
             lightpen,
             trap_check,
+            sid_stereo: _,
         } = self;
         let C64Bus {
             ram,
@@ -1401,6 +1525,7 @@ impl C64 {
             vic2_open,
             vic,
             sid,
+            extra_sids,
             cia1,
             cia2,
             input,
@@ -1465,6 +1590,11 @@ impl C64 {
         if s.format() >= 9 {
             s.chunk(*b"WIC6", |s| wic64.field(s));
         }
+        if s.format() >= 10 {
+            s.chunk(*b"SIDX", |s| extra_sids.field(s));
+        } else if s.loading() {
+            extra_sids.clear();
+        }
     }
 }
 
@@ -1485,6 +1615,85 @@ mod tests {
         assert_eq!(m.peek(0xFFFD), 0xE0);
         // $D020 border color register (upper nibble unused, reads 1).
         assert_eq!(m.peek(0xD020) & 0xF0, 0xF0);
+    }
+
+    /// A second SID answers its 32-byte window only; the first keeps the rest of
+    /// $D400-$D7FF (mirrors included). Writes reach the chip, reads of its OSC3 too.
+    #[test]
+    fn extra_sid_takes_its_window() {
+        let mut m = c64();
+        m.set_extra_sids(&[
+            (0xD420, sid::SidModel::Mos8580),
+            (0xDE00, sid::SidModel::Mos6581),
+        ])
+        .unwrap();
+        m.poke(0xD420, 0x34);
+        m.poke(0xD421, 0x12);
+        m.poke(0xD440, 0x78); // mirror of the first SID's $D400
+        m.poke(0xDE01, 0x56);
+        assert_eq!(m.bus.extra_sids[0].sid.voices[0].freq, 0x1234);
+        assert_eq!(m.bus.extra_sids[1].sid.voices[0].freq, 0x5600);
+        assert_eq!(m.bus.sid.voices[0].freq, 0x0078);
+        assert_eq!(m.extra_sids()[0], (0xD420, sid::SidModel::Mos8580));
+        assert!(
+            m.set_extra_sids(&[(0xD400, sid::SidModel::Mos6581)])
+                .is_err()
+        );
+        assert!(
+            m.set_extra_sids(&[(0xD430, sid::SidModel::Mos6581)])
+                .is_err()
+        );
+        // Saved and loaded with the machine.
+        let state = m.save_state();
+        let back = C64::from_state(&state).unwrap();
+        assert_eq!(back.extra_sids(), m.extra_sids());
+        assert_eq!(back.bus.extra_sids[0].sid.voices[0].freq, 0x1234);
+        m.set_extra_sids(&[]).unwrap();
+        m.poke(0xD420, 0x9A);
+        assert_eq!(m.bus.sid.voices[0].freq, 0x009A);
+    }
+
+    /// Extra SIDs emit their samples in the same cycles as the first: a silent second
+    /// chip adds nothing to the mono mix, and in stereo the first SID is the left side.
+    #[test]
+    fn extra_sid_streams_line_up() {
+        let mut m = c64();
+        m.set_audio_rate(48_000);
+        m.run_cycles(12_345);
+        m.set_extra_sids(&[(0xD420, sid::SidModel::Mos6581)])
+            .unwrap();
+        let mut probe = m.clone();
+        probe.set_extra_sids(&[]).unwrap();
+        for c in [&mut m, &mut probe] {
+            c.poke(0xD418, 0x0F);
+            c.poke(0xD401, 0x20);
+            c.poke(0xD406, 0xF0);
+            c.poke(0xD404, 0x21);
+        }
+        for _ in 0..5 {
+            m.run_cycles(20_000);
+            probe.run_cycles(20_000);
+            m.sid_stereo = false;
+            let (mono, _) = m.take_audio_stereo();
+            let (alone, _) = probe.take_audio_stereo();
+            assert_eq!(mono.len(), alone.len());
+            // The idle second chip only adds its (high-passed, decaying) DC.
+            let d = mono
+                .iter()
+                .zip(&alone)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f32::max);
+            assert!(d < 0.05, "{d}");
+        }
+        m.sid_stereo = true;
+        m.run_cycles(20_000);
+        probe.run_cycles(20_000);
+        let (mid, side) = m.take_audio_stereo();
+        let (alone, _) = probe.take_audio_stereo();
+        assert_eq!(side.len(), mid.len());
+        for k in 0..mid.len() {
+            assert!((mid[k] + side[k] - alone[k]).abs() < 1e-5);
+        }
     }
 
     #[test]

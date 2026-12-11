@@ -646,6 +646,8 @@ impl App {
                     vic: self.cfg.machine.vic_model(),
                     board: self.cfg.audio.board(),
                     digiboost: self.cfg.audio.digiboost,
+                    sid2: self.cfg.machine.sid2(),
+                    sid_stereo: self.cfg.audio.sid_stereo,
                     keep_pitch: self.cfg.audio.keep_pitch,
                     roms_dir: dir.clone(),
                     states_dir: states::Store::default_dir(),
