@@ -576,6 +576,8 @@ pub enum Cmd {
     /// Snapshot cartridge (#58): the machine as a startable EasyFlash CRT in this
     /// folder.
     SnapCart(PathBuf),
+    /// The same snapshot as a startable program (.prg, LOAD + RUN) in this folder.
+    SnapPrg(PathBuf),
     /// Run-ahead frames (#35, 0 = off).
     /// Run-ahead frames; `None` = automatic (#148).
     RunAhead(Option<u32>),
@@ -2698,6 +2700,21 @@ impl Emu {
                     .map(|()| {
                         self.shared
                             .notice(format!("cartridge saved: {}", super::show_path(&path)));
+                    })
+            }
+            Cmd::SnapPrg(dir) => {
+                let mut m = self.c64.clone();
+                crate::snapcart::settle(&mut m);
+                let path = recording_path(&dir, &self.program_name(), "").with_extension("prg");
+                crate::snapcart::build_prg(&m)
+                    .and_then(|prg| {
+                        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                        std::fs::write(&path, prg)
+                            .map_err(|e| format!("{}: {e}", super::show_path(&path)))
+                    })
+                    .map(|()| {
+                        self.shared
+                            .notice(format!("program saved: {}", super::show_path(&path)));
                     })
             }
             Cmd::SaveState => self.save_state(false).map(|p| {

@@ -682,6 +682,15 @@ impl Ui {
         ) {
             self.emu(Cmd::SnapCart(cfg.video.screenshot_dir()));
         }
+        if r.action(
+            "Save as a program",
+            "Writes the same snapshot as a program (.prg) into the screenshot folder: \
+             LOAD and RUN it on any C64 and it continues here. Needs a little memory \
+             the program does not use; drives, tape and cartridges are not part of it.",
+            "",
+        ) {
+            self.emu(Cmd::SnapPrg(cfg.video.screenshot_dir()));
+        }
         if let Some(on) = r.toggle(
             "Continue where I left off",
             "Saves the machine when badline quits and resumes it at the next start.",

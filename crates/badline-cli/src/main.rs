@@ -246,6 +246,10 @@ enum Cmd {
         /// cartridge (.crt) that continues the program on any C64 (#58).
         #[arg(long)]
         save_snapshot_crt: Option<PathBuf>,
+        /// After the run, save the same snapshot as a program (.prg, LOAD + RUN)
+        /// that restores memory, chips and CPU and continues (#58).
+        #[arg(long)]
+        save_snapshot_prg: Option<PathBuf>,
         /// After the run, watch the machine for --rip-frames more frames and rip what
         /// it shows and plays into this directory: character sets, bitmaps (Koala /
         /// hires), sprites (PNG + raw blocks) and the music as a PSID (`music.sid`).
@@ -604,6 +608,7 @@ fn main() -> ExitCode {
             load_state,
             save_state,
             save_snapshot_crt,
+            save_snapshot_prg,
             rip,
             rip_frames,
         } => (|| {
@@ -666,6 +671,7 @@ fn main() -> ExitCode {
                     load_state,
                     save_state,
                     save_snapshot_crt,
+                    save_snapshot_prg,
                     vic,
                     video: video.map(|p| (p, crop.clone())),
                 },
@@ -964,6 +970,7 @@ struct DiskOpts {
     load_state: Option<PathBuf>,
     save_state: Option<PathBuf>,
     save_snapshot_crt: Option<PathBuf>,
+    save_snapshot_prg: Option<PathBuf>,
     vic: VicModel,
     /// `--video` file and the crop it records.
     video: Option<(PathBuf, String)>,
@@ -1125,6 +1132,17 @@ fn c64(
         let crt = badline_cli::snapcart::build(&s, &name)?;
         std::fs::write(path, &crt).map_err(|e| format!("{}: {e}", path.display()))?;
         eprintln!("snapshot cartridge saved: {}", path.display());
+    }
+    if let Some(path) = &disk.save_snapshot_prg {
+        let mut s = m.clone();
+        badline_cli::snapcart::settle(&mut s);
+        let prg = badline_cli::snapcart::build_prg(&s)?;
+        std::fs::write(path, &prg).map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!(
+            "snapshot program saved: {} ({} KB)",
+            path.display(),
+            prg.len().div_ceil(1024)
+        );
     }
     if let Some(path) = &disk.save_state {
         let data = m.save_state();
