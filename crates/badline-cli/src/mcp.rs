@@ -178,6 +178,8 @@ pub struct State {
     /// it stays a C64, and the `display` tool reports the display telemetry.
     telemetry: Option<TelemetryFn>,
     gui: Option<GuiFn>,
+    /// Embedded: real disks the GUI's emulation thread puts in after the call.
+    real_disk_requests: Vec<u8>,
     /// Network side of the modem (headless only; the GUI pumps its own).
     net: crate::modem_net::NetModem,
     /// Network side of the WiC64 (headless only).
@@ -210,6 +212,7 @@ impl State {
             slots: std::collections::BTreeMap::new(),
             telemetry: None,
             gui: None,
+            real_disk_requests: Vec::new(),
             net: crate::modem_net::NetModem::new(Vec::new()),
             wic: crate::wic64_net::NetWic64::new(crate::wic64_net::Settings::generate()),
             dbg: Default::default(),
@@ -227,6 +230,11 @@ impl State {
     }
 
     /// The window's actions for the `gui` tool.
+    /// Embedded: the drives whose real disk a call asked for (taken once).
+    pub fn take_real_disk_requests(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.real_disk_requests)
+    }
+
     pub fn set_gui(&mut self, f: GuiFn) {
         self.gui = Some(f);
     }
@@ -559,8 +567,10 @@ impl State {
     /// the call reads all of it (~10-15 s) and inserts it; in the GUI the window
     /// does that in the background (the emulation must never wait for the drive).
     fn insert_real_disk(&mut self, device: u8) -> Result<String, String> {
-        if let Some(gui) = &self.gui {
-            gui(json!({ "real_disk": device }))?;
+        if self.gui.is_some() {
+            // The GUI's emulation thread starts it right after this call – not via
+            // the window, which may not draw (hidden) and would hold the call.
+            self.real_disk_requests.push(device);
             return Ok(format!(
                 "drive {device}: reading the real disk in the background – it goes into \
                  the drive when complete (~15 s, see the MEDIA tab)\n"

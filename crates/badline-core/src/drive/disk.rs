@@ -442,12 +442,16 @@ impl Mechanics {
 
     /// Splice the arc written so far into the track; writing continues from here.
     fn flush(&mut self) {
+        // The arc is taken up to and including the current angle: a transition
+        // written in this cycle's last step sits exactly there, and the next arc
+        // starts one step behind it – starting it at the angle itself replaced (lost)
+        // that transition when the disk was looked at in the middle of a write.
         let (start, end) = (self.wstart, self.angle);
         if let Some(d) = self.disk.as_deref_mut()
-            && end > start
+            && end >= start
         {
             let t = &mut d.tracks[self.half_track as usize];
-            t.replace(start, end, &self.wflux);
+            t.replace(start, end + 1, &self.wflux);
             t.cells = REV / (4 * self.wperiod as u32);
             d.dirty = true;
             if let Some(live) = d.live.as_mut() {
@@ -455,7 +459,7 @@ impl Mechanics {
             }
         }
         self.wflux.clear();
-        self.wstart = self.angle;
+        self.wstart = self.angle + 1;
         self.retrack();
     }
 
@@ -793,7 +797,14 @@ impl Mechanics {
 
     /// Turn the disk to `angle` (a disk just put in: its angle is arbitrary).
     pub fn set_angle(&mut self, angle: u32) {
+        // A write in progress keeps what it wrote up to here (`flush` only takes
+        // the stretch from `wstart` forward – a jump back would drop it all) and
+        // goes on at the new angle.
+        if self.writing {
+            self.flush();
+        }
         self.angle = angle % crate::media::REV;
+        self.wstart = self.angle;
         self.reseek();
     }
 
@@ -1151,6 +1162,145 @@ mod tests {
             prev_ready = m.byte_ready;
         }
         assert_eq!(got, enc.data);
+    }
+
+    /// The live disk's phase lock sets the angle; a write in progress must keep what
+    /// it wrote before the jump (it was dropped: `flush` takes wstart..angle only).
+    #[test]
+    fn angle_jump_keeps_a_write_in_progress() {
+        let mut m = Mechanics::new();
+        m.set_config(MechConfig {
+            inertia: false,
+            ..MechConfig::ideal()
+        });
+        m.attach(Some(Disk::blank()));
+        let pb = 0x04 | 0x40;
+        // Far enough from angle 0 that the jump back does not wrap.
+        for _ in 0..40_000 {
+            m.tick(pb, true, 0);
+        }
+        let start = m.angle();
+        assert!(start > 500_000);
+        for _ in 0..50_000 {
+            m.tick(pb, false, 0x55);
+        }
+        let before = m.angle();
+        m.set_angle(start.wrapping_sub(400_000) % REV);
+        for _ in 0..20_000 {
+            m.tick(pb, false, 0x55);
+        }
+        m.tick(pb, true, 0);
+        let t = &m.disk().unwrap().tracks[34];
+        let first = t.flux.iter().filter(|&&a| a >= start && a < before).count();
+        // 50 000 cycles of $55 = one transition per two bit cells (~3.5 µs each).
+        assert!(first > 5000, "the stretch before the jump is gone: {first}");
+        let second = t
+            .flux
+            .iter()
+            .filter(|&&a| a + 400_000 >= start && a < start)
+            .count();
+        assert!(second > 1000, "the stretch after the jump: {second}");
+    }
+
+    /// Looking at the disk while the head writes (`disk()` flushes the written arc –
+    /// the live disk does it for other tracks at any time) must not change what
+    /// ends up on the track.
+    #[test]
+    fn flushing_during_a_write_changes_nothing() {
+        let run = |every: u32| {
+            let mut m = Mechanics::new();
+            m.set_config(MechConfig {
+                inertia: false,
+                rpm_centi: 30050,
+                ..MechConfig::ideal()
+            });
+            m.attach(Some(Disk::blank()));
+            let pb = 0x04 | 0x40;
+            for _ in 0..37_000 {
+                m.tick(pb, true, 0);
+            }
+            let mut x = 0x1234_5678u32;
+            let mut byte = 0u8;
+            // A bit more than a revolution (wraps at angle 0), new byte every 26
+            // cycles like the 1541's write loop.
+            for i in 0..240_000u32 {
+                if i % 26 == 0 {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    byte = x as u8;
+                }
+                m.tick(pb, false, byte);
+                if every > 0 && i % every == every / 2 {
+                    m.disk();
+                }
+            }
+            m.tick(pb, true, 0);
+            m.disk().unwrap().tracks[34].flux.to_vec()
+        };
+        let plain = run(0);
+        assert!(plain.len() > 10_000);
+        for every in [1, 3, 997, 4_001, 20_011] {
+            let f = run(every);
+            let diff = f.iter().zip(&plain).position(|(a, b)| a != b);
+            assert!(
+                f == plain,
+                "flush every {every}: {} vs {} transitions, first difference at {diff:?}",
+                f.len(),
+                plain.len()
+            );
+        }
+    }
+
+    /// Like a sector writer: short writes between reads over several revolutions on
+    /// a formatted track, the disk looked at (flushed) now and then.
+    #[test]
+    fn flushing_between_short_writes_changes_nothing() {
+        let run = |every: u32| {
+            let mut m = Mechanics::new();
+            m.set_config(MechConfig {
+                inertia: false,
+                rpm_centi: 30054,
+                ..MechConfig::ideal()
+            });
+            let mut d = Disk::blank();
+            d.tracks[34] = FluxTrack {
+                flux: std::sync::Arc::new(
+                    (0..20_000u32).map(|k| 77 + k * (REV / 20_000)).collect(),
+                ),
+                cells: 57_142,
+            };
+            m.attach(Some(d));
+            let pb = 0x04 | 0x40;
+            let mut x = 0x2468_ace1u32;
+            let mut byte = 0u8;
+            for i in 0..700_000u32 {
+                let writing = i % 3_500 >= 2_000;
+                if i % 26 == 0 {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    byte = x as u8;
+                }
+                m.tick(pb, !writing, byte);
+                if every > 0 && i % every == every / 2 {
+                    m.disk();
+                }
+            }
+            m.tick(pb, true, 0);
+            m.disk().unwrap().tracks[34].flux.to_vec()
+        };
+        let plain = run(0);
+        for every in [1, 7, 101, 3_001] {
+            let f = run(every);
+            let diff = f.iter().zip(&plain).position(|(a, b)| a != b);
+            assert!(
+                f == plain,
+                "flush every {every}: {} vs {} transitions, first difference at {diff:?}",
+                f.len(),
+                plain.len()
+            );
+        }
     }
 
     #[test]

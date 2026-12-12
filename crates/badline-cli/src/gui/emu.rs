@@ -789,6 +789,9 @@ pub struct Emu {
     streaming: bool,
     /// A released real disk still writing back (the next one waits for it).
     live_finish: Option<std::thread::JoinHandle<()>>,
+    /// Drive mechanics before a real disk went in: the phase lock changes speed
+    /// and wobble while it is in, an image inserted afterwards gets these back.
+    live_mech: [Option<badline_core::drive::MechConfig>; 2],
     /// Disk set of drive 8 (#74): its images in order (empty = no set).
     disk_set: Vec<PathBuf>,
     set_watch: crate::diskset::Watcher,
@@ -968,6 +971,7 @@ impl Emu {
             live: [None, None],
             streaming: false,
             live_finish: None,
+            live_mech: [None, None],
             disk_set: Vec::new(),
             set_watch: Default::default(),
             pen: None,
@@ -2205,13 +2209,25 @@ impl Emu {
         // MCP tools may change or replace the machine.
         self.auto_ahead.cancel();
         self.ensure_mcp();
+        // A call that puts another disk in, takes one out or replaces the machine
+        // ends the real disk's link first (writes go back, mechanics restored) – like
+        // the drive page does.
+        for dev in mcp_drops_real_disk(body) {
+            self.release_live(dev, false);
+        }
         let (mut state, spare) = self.mcp.take().expect("made");
         let real = std::mem::replace(&mut self.c64, spare);
         state.lend(real);
         let resp = state.handle_http(body);
         let back = state.give_back().expect("the GUI's machine stays a C64");
         let spare = std::mem::replace(&mut self.c64, back);
+        let real = state.take_real_disk_requests();
         self.mcp = Some((state, spare));
+        for dev in real {
+            if let Err(e) = self.insert_live(dev) {
+                self.shared.notice(format!("drive {dev}: {e}"));
+            }
+        }
         self.c64.set_audio_rate(self.audio.rate);
         self.c64.retune_audio_rate(self.rate);
         self.rebase();
@@ -3251,6 +3267,7 @@ impl Emu {
         {
             self.c64.insert_disk(dev, None);
         }
+        self.live_mech[i] = self.c64.drive(dev).map(|d| d.bus.mech.config());
         let sel = crate::gw::DriveSel::parse("A")?;
         self.live[i] = Some(crate::gw::live::LiveDisk::open(
             None,
@@ -3350,6 +3367,16 @@ impl Emu {
         } else {
             0
         };
+        if let Some(mut cfg) = self.live_mech[i].take() {
+            // The emulated 1541 keeps the real drive's speed – one motor for every
+            // disk, like a real drive: a single-drive copier measures a track on
+            // the source and writes it with the same speed onto the target (0.2 %
+            // difference let one moved its sector 0 behind the wrong header).
+            if let Some(rpm) = live.rpm() {
+                cfg.rpm_centi = (rpm * 100.0).round() as u32;
+            }
+            self.c64.set_drive_config(dev, cfg);
+        }
         if wait {
             if let Some(t) = self.live_finish.take() {
                 let _ = t.join();
@@ -4446,5 +4473,83 @@ mod tests {
         assert_eq!(&t[..5], &ascii_to_petscii("LOAD\"")[..]);
         assert_eq!(&t[5..8], &[0x41, 0xC1, 0x42]);
         assert_eq!(&t[8..], &ascii_to_petscii("\",8,1")[..]);
+    }
+}
+
+/// The drives whose real disk (Greaseweazle) an MCP request takes away: another disk
+/// or none in that drive, the drive removed, a power-on or a loaded state (both
+/// replace the machine).
+fn mcp_drops_real_disk(body: &str) -> Vec<u8> {
+    use serde_json::Value;
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    if v.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return Vec::new();
+    }
+    let p = &v["params"];
+    let a = &p["arguments"];
+    let flag = |k: &str| a.get(k).and_then(Value::as_bool) == Some(true);
+    let device = a
+        .get("device")
+        .and_then(Value::as_u64)
+        .map_or(8, |d| d.clamp(8, 9) as u8);
+    let path = a.get("path").and_then(Value::as_str);
+    match p.get("name").and_then(Value::as_str) {
+        Some("disk")
+            if flag("eject")
+                || flag("remove_drive")
+                || flag("vdrive")
+                || path.is_some_and(|p| p != "gw") =>
+        {
+            vec![device]
+        }
+        Some("load_file")
+            if path.is_some_and(|p| {
+                let p = p.to_ascii_lowercase();
+                [".d64", ".g64", ".p64", ".scp", ".nib", ".nbz"]
+                    .iter()
+                    .any(|e| p.ends_with(e))
+            }) =>
+        {
+            vec![device]
+        }
+        Some("machine_reset") if flag("power_on") => {
+            vec![8, 9]
+        }
+        Some("state") if a.get("action").and_then(Value::as_str) == Some("load") => vec![8, 9],
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod mcp_real_disk_tests {
+    use super::mcp_drops_real_disk as drops;
+
+    fn call(name: &str, args: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"{name}","arguments":{args}}}}}"#
+        )
+    }
+
+    #[test]
+    fn other_disks_and_new_machines_end_the_real_disk() {
+        assert_eq!(drops(&call("disk", r#"{"eject":true}"#)), [8]);
+        assert_eq!(drops(&call("disk", r#"{"device":9,"path":"x.d64"}"#)), [9]);
+        assert_eq!(drops(&call("load_file", r#"{"path":"A.G64"}"#)), [8]);
+        assert_eq!(
+            drops(&call("machine_reset", r#"{"power_on":true}"#)),
+            [8, 9]
+        );
+        assert!(drops(&call("machine_reset", r#"{"boot":true}"#)).is_empty());
+        assert_eq!(
+            drops(&call("state", r#"{"action":"load","slot":"a"}"#)),
+            [8, 9]
+        );
+        assert!(drops(&call("disk", r#"{"path":"gw"}"#)).is_empty());
+        assert!(drops(&call("disk", "{}")).is_empty());
+        assert!(drops(&call("load_file", r#"{"path":"x.prg"}"#)).is_empty());
+        assert!(drops(&call("machine_reset", r#"{"power_on":false}"#)).is_empty());
+        assert!(drops(&call("state", r#"{"action":"save","slot":"a"}"#)).is_empty());
     }
 }

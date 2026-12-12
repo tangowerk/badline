@@ -380,6 +380,10 @@ struct Host {
     /// Positions the emulated drive wrote before their real track was complete:
     /// the write goes out merged once it is.
     owned: u128,
+    /// Positions the emulated drive wrote since the disk went in: its version is
+    /// what the real disk gets, so streamed tracks (maybe read before the write
+    /// reached the real disk) never replace it again.
+    mine: u128,
     /// Last rotation adjustment.
     locked_at: Option<Instant>,
     /// The angle was set from the real rotation since the disk went in.
@@ -393,9 +397,10 @@ struct Host {
 /// The emulated disk runs this far behind the real one: what the emulated head
 /// reads has passed the real head that long ago (USB, emulation chunks).
 const LAG: Duration = Duration::from_millis(4);
-/// Rotation adjustment interval and limit while streaming.
+/// Rotation adjustment interval and limit while streaming (0.05 %: a real motor
+/// drifts that much, a copier measuring a track does not notice it).
 const LOCK_EVERY: Duration = Duration::from_millis(50);
-const LOCK_MAX: f64 = 0.02;
+const LOCK_MAX: f64 = 0.0005;
 /// A phase error above this (in revolutions, 6 ms) is set right at once.
 const JUMP_OVER: f64 = 0.03;
 
@@ -561,6 +566,12 @@ impl LiveDisk {
     pub fn streaming(&self) -> bool {
         let st = self.shared.lock();
         st.live && st.taken && st.present && !st.complete()
+    }
+
+    /// The real disk's speed once a revolution was measured (rpm).
+    pub fn rpm(&self) -> Option<f64> {
+        let st = self.shared.lock();
+        st.phase.map(|(_, rev)| 60.0 / rev.as_secs_f64().max(0.01))
     }
 
     pub fn status(&self) -> Status {
@@ -859,7 +870,7 @@ fn stream(
         if t_cmd.elapsed() > limit {
             return Err("Greaseweazle: flux stream stalled".to_string().into());
         }
-        {
+        let head = {
             let st = sh.lock();
             let elsewhere = st.want.is_some_and(|w| {
                 w != half && reachable_pos(&st, w).is_some_and(|w| st.cache[w].is_none())
@@ -869,7 +880,10 @@ fn stream(
                 d.abort_stream()?;
                 return Ok(None);
             }
-        }
+            // A prefetch the emulated head stepped onto: its pieces go out from now
+            // on too (else the head saw an empty track until the stream ended).
+            head || st.want == Some(half)
+        };
         if r_fixed.is_none()
             && let Some(&i0) = dec.index.first()
         {
@@ -1001,6 +1015,55 @@ fn reference(index: &[u64], phase: Option<(Instant, Duration)>, tick0: Instant, 
 }
 
 /// `t` turned by `by` angle units (an angle a becomes a + by).
+/// Angle of the middle of the longest stretch of a track that holds no sector part
+/// (header: sync + 10 GCR bytes, data block: sync + 325) – where a write seam does
+/// no harm. None without syncs (non-standard data: written as it is).
+fn splice_gap(t: &FluxTrack) -> Option<u32> {
+    let bits = t.to_bits(0, false);
+    let n = bits.bits as usize;
+    if n < 1000 {
+        return None;
+    }
+    let bit = |i: usize| bits.bit((i % n) as u32);
+    // Start of a busy stretch (the sync's first 1) and its end, in bits.
+    let mut busy: Vec<(usize, usize)> = Vec::new();
+    // Start in a 0 so a sync crossing the end of the stream is seen whole.
+    let z = (0..n).find(|&i| !bit(i))?;
+    let mut ones = 0;
+    for i in z + 1..=z + n {
+        if bit(i) {
+            ones += 1;
+            continue;
+        }
+        if ones >= 10 {
+            let first = (0..10).fold(0u32, |v, j| v << 1 | bit(i + j) as u32);
+            // GCR of $08 (header) starts 01010 01001…, of $07 (data) 01010 10111.
+            let len = if first >> 5 == 0b01010 && first & 31 == 0b01001 {
+                10
+            } else {
+                325
+            };
+            busy.push((i - ones, i + len * 8));
+        }
+        ones = 0;
+    }
+    if busy.is_empty() {
+        return None;
+    }
+    let mut best = (0usize, 0usize);
+    for (k, &(_, end)) in busy.iter().enumerate() {
+        let next = busy.get(k + 1).map_or(busy[0].0 + n, |b| b.0);
+        if next > end && next - end > best.1 {
+            best = (end, next - end);
+        }
+    }
+    if best.1 == 0 {
+        return None;
+    }
+    let mid = (best.0 + best.1 / 2) % n;
+    Some((mid as u64 * badline_core::media::REV as u64 / n as u64) as u32)
+}
+
 fn rotate(t: &FluxTrack, by: u32) -> FluxTrack {
     let rev = badline_core::media::REV;
     let mut a: Vec<u32> = t.flux.iter().map(|&x| (x + by % rev) % rev).collect();
@@ -1079,9 +1142,15 @@ fn merge(real: &FluxTrack, supplied: &FluxTrack, emu: &FluxTrack) -> FluxTrack {
             _ => spans.push((d, d)),
         }
     }
+    // The track is a ring: a stretch written across angle 0 (a whole-track write
+    // always is) shows up as one span at the start and one at the end, with a
+    // sliver at 0 between them that must not take old transitions.
+    let rev = badline_core::media::REV;
+    let (first, last) = (spans[0], spans[spans.len() - 1]);
+    let wraps = first.0 + (rev - last.1) <= JOIN;
     let inside = |a: u32| {
         let k = spans.partition_point(|sp| sp.1 < a);
-        spans.get(k).is_some_and(|sp| sp.0 <= a)
+        spans.get(k).is_some_and(|sp| sp.0 <= a) || wraps && (a < first.0 || a > last.1)
     };
     let mut out: Vec<u32> = real
         .flux
@@ -1192,11 +1261,41 @@ fn write(
     half: usize,
     t: &FluxTrack,
 ) -> Result<FluxTrack, Error> {
+    // A write that does not read back is written again (dust, a weak spot passing
+    // under the head) – twice more, then it is reported.
+    let mut tries = 0;
+    loop {
+        match write_once(d, sh, half, t) {
+            Err(e) if e.ack == 0 && e.msg.starts_with("verify") && tries < 2 => tries += 1,
+            r => return r,
+        }
+    }
+}
+
+fn write_once(
+    d: &mut super::Drive,
+    sh: &Shared,
+    half: usize,
+    t: &FluxTrack,
+) -> Result<FluxTrack, Error> {
     let (rev, cyl) = {
         let st = sh.lock();
         (st.rev, st.cyl(half))
     };
     d.seek(cyl, 0)?;
+    // The write runs from the index pulse to the next one, so its seam (where the
+    // write current goes off on what it wrote first) is at the index. A 1541 has no
+    // index sensor and puts the sectors of a whole-track write anywhere – one of them
+    // would be cut. So the track is turned to put the seam into its longest gap
+    // between sectors (the 1541 does not see the absolute angle).
+    let turned;
+    let t = match splice_gap(t) {
+        Some(mid) => {
+            turned = rotate(t, badline_core::media::REV - mid);
+            &turned
+        }
+        None => t,
+    };
     match track_intervals(t, rev) {
         Some(iv) => d.write_flux(&iv)?,
         None => d.erase((rev + rev / 10) as u32)?,
@@ -1247,6 +1346,7 @@ impl LiveDisk {
             let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
             h.supplied.iter_mut().for_each(|s| *s = None);
             h.owned = 0;
+            h.mine = 0;
             return Some(Change::Removed);
         }
         if live {
@@ -1267,6 +1367,7 @@ impl LiveDisk {
                         (!t.flux.is_empty()).then(|| (t.clone(), st.cache[i].is_some()));
                 }
                 h.owned = 0;
+                h.mine = 0;
                 h.locked_at = None;
                 h.jumped = false;
             }
@@ -1313,22 +1414,28 @@ impl LiveDisk {
         self.lock_rotation(m, device, false);
         let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
         for u in updates {
-            if h.owned >> u.half & 1 != 0 {
+            if (h.owned | h.mine) >> u.half & 1 != 0 {
                 continue;
             }
-            if m.set_live_track(device, u.half, u.track.clone()) {
+            let ok = m.set_live_track(device, u.half, u.track.clone());
+            if ok {
                 h.supplied[u.half] = Some((u.track, u.complete));
             }
         }
         // Writes: a track whose real contents went in whole goes back as it is; one
         // written before that waits for the real track and goes back merged.
-        let writing = m.drive(device).is_some_and(|d| d.bus.mech.writing());
+        // The track under the head is taken only once the motor stands (or the head
+        // left): taking it reaches into the drive (`disk_mut` = a host change), and the
+        // DOS format measures a track over several writes and reads in a row.
+        let busy = m
+            .drive(device)
+            .is_some_and(|d| d.bus.mech.writing() || d.bus.mech.rpm() > 0.0);
         let mask = m
             .drive(device)
             .and_then(|d| d.bus.mech.disk.as_ref())
             .and_then(|d| d.live.as_ref())
             .map_or(0, |l| l.written)
-            & !if writing { 1u128 << head } else { 0 };
+            & !if busy { 1u128 << head } else { 0 };
         if mask != 0 || h.owned != 0 {
             let complete: Vec<Option<FluxTrack>> = {
                 let st = self.shared.lock();
@@ -1341,6 +1448,7 @@ impl LiveDisk {
                     l.written &= !mask;
                 }
                 disk.dirty = false;
+                h.mine |= mask;
                 for i in (0..HALF_TRACKS).filter(|i| mask >> i & 1 != 0) {
                     let t = disk.tracks[i].clone();
                     if h.supplied[i].as_ref().is_some_and(|s| s.1) && h.owned >> i & 1 == 0 {
@@ -1360,6 +1468,12 @@ impl LiveDisk {
                 };
                 if disk.live.as_ref().is_some_and(|l| l.written >> i & 1 != 0) {
                     continue; // still being written: next time
+                }
+                // Not under the head: the drive may be reading back what it just
+                // wrote (copiers verify every track) – swapping the track there
+                // restarts its read logic mid-byte. It goes in once the head moved.
+                if i == head {
+                    continue;
                 }
                 let empty = FluxTrack::default();
                 let s = h.supplied[i].as_ref().map_or(&empty, |s| &s.0);
@@ -1386,12 +1500,32 @@ impl LiveDisk {
         let rev_s = rev.as_secs_f64().max(0.01);
         let rpm = 60.0 / rev_s;
         let real_centi = (rpm * 100.0).round() as u32;
-        let Some((mut cfg, speed)) = m
-            .drive(device)
-            .map(|d| (d.bus.mech.config(), d.bus.mech.rpm()))
-        else {
+        let Some((mut cfg, speed, writing, head, written)) = m.drive(device).map(|d| {
+            let mech = &d.bus.mech;
+            let written = mech
+                .disk
+                .as_ref()
+                .and_then(|d| d.live.as_ref())
+                .map_or(0, |l| l.written);
+            (
+                mech.config(),
+                mech.rpm(),
+                mech.writing(),
+                mech.half_track as usize,
+                written,
+            )
+        }) else {
             return;
         };
+        // No jump while the drive writes (a jump tears the written data, a sector
+        // across it breaks) or while the head is on a track the emulation wrote (a
+        // format or a copier lays out a track over several revolutions). The speed
+        // is nudged all the time instead, but only within a real motor's drift:
+        // pausing it there let the phase error pile up, and the large nudge that
+        // followed changed the speed by 0.4 % while a copier measured the next
+        // track (sectors written behind the wrong headers).
+        let mine = self.host.lock().unwrap_or_else(|e| e.into_inner()).mine;
+        let no_jump = writing || head < HALF_TRACKS && (written | mine) >> head & 1 != 0;
         {
             let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
             // The real rotation became known: one jump, then only speed nudges.
@@ -1434,7 +1568,7 @@ impl LiveDisk {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .lock_err_ms = Some(e * rev_s * 1000.0);
-        if jump || e.abs() > JUMP_OVER {
+        if (jump || e.abs() > JUMP_OVER) && !no_jump {
             m.set_disk_angle(device, (target * badline_core::media::REV as f64) as u32);
             cfg.rpm_centi = real_centi;
             m.set_drive_config(device, cfg);
@@ -1479,6 +1613,49 @@ impl LiveDisk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A whole-track write from index to index damages what lies at the index (the
+    /// seam): `splice_gap` turns every sector away from it, at any start angle.
+    #[test]
+    fn write_seam_lands_between_sectors() {
+        let payload: Vec<u8> = (0..9000u32).map(|i| (i * 13 % 253) as u8).collect();
+        let img = d64::build("SEAM", b"01", &[("DATA", &payload)]).unwrap();
+        let disk = badline_core::media::Disk::from_image(&img).unwrap();
+        let rev = badline_core::media::REV;
+        // The seam: no flux within ±40 µs of angle 0 (write current off/on).
+        let seam = |t: &FluxTrack| FluxTrack {
+            flux: Arc::new(
+                t.flux
+                    .iter()
+                    .copied()
+                    .filter(|&a| a > 640 && a < rev - 640)
+                    .collect(),
+            ),
+            cells: t.cells,
+        };
+        for half in [0usize, 34, 48, 68] {
+            let track = (half / 2 + 1) as u8;
+            let full = d64::sectors(track) as usize;
+            let mut cut_without = 0;
+            for k in 0..24u32 {
+                let t = rotate(&disk.tracks[half], k * (rev / 24));
+                let ok = |t: &FluxTrack| {
+                    d64::read_sectors(t, track)
+                        .iter()
+                        .filter(|s| s.is_some())
+                        .count()
+                };
+                assert_eq!(ok(&t), full);
+                if ok(&seam(&t)) < full {
+                    cut_without += 1;
+                }
+                let mid = splice_gap(&t).expect("a standard track has gaps");
+                let turned = rotate(&t, rev - mid);
+                assert_eq!(ok(&seam(&turned)), full, "track {track}, start {k}/24");
+            }
+            assert!(cut_without > 12, "the seam should usually hit a sector");
+        }
+    }
 
     /// Feed a level timeline (start ms, blocked) sampled every 50 ms up to `end_ms`.
     fn run(s: &mut Sensor, steps: &[(u64, bool)], end_ms: u64) -> Vec<(u64, SensorEvent)> {
@@ -1604,6 +1781,21 @@ mod tests {
         );
         // Nothing written: the real track.
         assert_eq!(*merge(&real, &supplied, &supplied).flux, *real.flux);
+    }
+
+    /// A whole-track write (DOS format, copiers) covers angle 0: the sliver between
+    /// its last and first transition is written too – no old transitions there (one
+    /// went in and broke the sector across 0, a random sector per formatted track).
+    #[test]
+    fn merge_of_a_whole_track_write_keeps_nothing_old_at_angle_0() {
+        let rev = badline_core::media::REV;
+        let real = track(&[100, 50_000, 1_000_000, rev - 100]);
+        // Transitions every 1000 units all round (16 µs at most in real data).
+        let emu_flux: Vec<u32> = (0..3200).map(|k| 500 + k * 1000).collect();
+        let emu = track(&emu_flux);
+        let m = merge(&real, &FluxTrack::default(), &emu);
+        assert!(!m.flux.contains(&100) && !m.flux.contains(&(rev - 100)));
+        assert!(*m.flux == emu_flux, "old transitions went in");
     }
 
     #[test]
