@@ -411,8 +411,10 @@ fn sectors(t: &FluxTrack, half: usize) -> usize {
         .count()
 }
 
-/// Read a position: one revolution; when a standard track comes back with sectors
-/// missing, two more and the best one is kept (the first one when none decodes).
+/// Read a position: a revolution spliced from a window that starts at once (no
+/// wait for the index – the head comes from the previous read right behind it);
+/// index to index when the splice is not clear, and two more revolutions when a
+/// standard track misses sectors (the best one is kept).
 fn read(
     d: &mut super::Drive,
     sh: &Shared,
@@ -421,7 +423,25 @@ fn read(
 ) -> Result<Option<FluxTrack>, Error> {
     d.seek(cyl, 0)?;
     let zone = speed_zone((half / 2 + 1) as u8);
+    let (rev_est, freq) = {
+        let st = sh.lock();
+        (st.rev, d.freq())
+    };
+    let want = if half.is_multiple_of(2) && half / 2 < 42 {
+        d64::sectors((half / 2 + 1) as u8) as usize
+    } else {
+        usize::MAX
+    };
     let mut best: Option<FluxTrack> = None;
+    let w = d.read_window(super::splice_window(rev_est, freq))?;
+    if let Some((times, rev)) = w.spliced(rev_est) {
+        sh.lock().rev = rev;
+        let t = FluxTrack::from_times(times, rev, zone);
+        if want == usize::MAX || sectors(&t, half) >= want {
+            return Ok(Some(t).filter(|t| !t.flux.is_empty()));
+        }
+        best = Some(t);
+    }
     for revs in [1, 2] {
         let flux = d.read_flux(revs)?;
         if let Some((_, rev)) = flux.revolution(0) {
@@ -436,10 +456,7 @@ fn read(
             }
         }
         let got = best.as_ref().map_or(0, |b| sectors(b, half));
-        let full = half.is_multiple_of(2)
-            && half / 2 < 42
-            && got >= d64::sectors((half / 2 + 1) as u8) as usize;
-        if got == 0 || full {
+        if got == 0 || got >= want {
             break;
         }
     }

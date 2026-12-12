@@ -290,6 +290,11 @@ impl Drive<'_> {
         Ok(v[0] != 0)
     }
 
+    /// Sample clock of the unit (ticks per second).
+    pub fn freq(&self) -> u32 {
+        self.unit.info.sample_freq
+    }
+
     /// Write-protect tab present (the drive reports /WRPROT low).
     pub fn write_protected(&mut self) -> Result<bool, Error> {
         Ok(!self.pin(28)?)
@@ -342,10 +347,27 @@ impl Drive<'_> {
         self.unit.cmd(&[cmd::GET_FLUX_STATUS, 2])
     }
 
+    /// Sample the current track for `ticks` sample ticks, starting at once (no
+    /// index cue) – see [`Flux::spliced`].
+    pub fn read_window(&mut self, ticks: u32) -> Result<Flux, Error> {
+        let mut tries = 0;
+        loop {
+            match self.read_stream(ticks, 0) {
+                Err(e) if e.ack == ACK_FLUX_OVERFLOW && tries < 5 => tries += 1,
+                r => return r,
+            }
+        }
+    }
+
     fn read_flux_once(&mut self, revs: u16) -> Result<Flux, Error> {
+        // ticks 0 = until the index count
+        self.read_stream(0, revs + 1)
+    }
+
+    fn read_stream(&mut self, ticks: u32, max_index: u16) -> Result<Flux, Error> {
         let mut c = vec![cmd::READ_FLUX, 8];
-        c.extend_from_slice(&0u32.to_le_bytes()); // ticks: 0 = until the index count
-        c.extend_from_slice(&(revs + 1).to_le_bytes());
+        c.extend_from_slice(&ticks.to_le_bytes());
+        c.extend_from_slice(&max_index.to_le_bytes());
         self.unit.cmd(&c)?;
         let mut data = Vec::with_capacity(1 << 20);
         let mut buf = vec![0u8; 1 << 16];
@@ -367,6 +389,18 @@ impl Drive<'_> {
             freq: self.unit.info.sample_freq,
         })
     }
+}
+
+/// Length of the flux pattern matched one revolution later ([`Flux::spliced`]), µs:
+/// longer than a sector (11.8 ms in zone 0), so it always holds a sector header –
+/// blank formatted sectors are periodic over shorter spans.
+const SPLICE_MATCH: u64 = 14_000;
+/// How far the revolution may differ from the estimate, µs (±1 %).
+const SPLICE_SLACK: u64 = 2000;
+/// Window to read for a spliced revolution: estimate + slack + match + margin.
+pub fn splice_window(rev_est: u64, freq: u32) -> u32 {
+    let us = freq as u64 / 1_000_000;
+    (rev_est + (SPLICE_SLACK + SPLICE_MATCH + 500) * us) as u32
 }
 
 /// Decoded flux: absolute times of transitions and index pulses in sample ticks
@@ -396,6 +430,65 @@ impl Flux {
     pub fn track(&self, k: usize, zone: u8) -> Option<FluxTrack> {
         let (times, rev) = self.revolution(k)?;
         Some(FluxTrack::from_times(times, rev, zone))
+    }
+
+    /// One revolution from a window that started anywhere ([`Drive::read_window`]
+    /// of a bit more than a revolution): the exact revolution length comes from
+    /// matching the first `SPLICE_MATCH` of the window with the same flux one turn
+    /// later, then every transition gets its angle from the index pulse in the
+    /// window (wrapping at the revolution). `None` when that match is not clear
+    /// (blank, unformatted or periodic flux) – read index to index then. Returns
+    /// the transition times from the index and the revolution length.
+    pub fn spliced(&self, rev_est: u64) -> Option<(Vec<u64>, u64)> {
+        let f = &self.flux;
+        let &index = self.index.first()?;
+        let ms = self.freq as u64 / 1000;
+        let (window, slack) = (SPLICE_MATCH * ms / 1000, SPLICE_SLACK * ms / 1000);
+        let tol = self.freq as u64 / 2_500_000; // 0.4 µs
+        let a0 = *f.first()?;
+        let a: Vec<u64> = f.iter().copied().take_while(|&t| t < a0 + window).collect();
+        if a.len() < 200 {
+            return None;
+        }
+        let lo = f.partition_point(|&t| t < a0 + rev_est - slack);
+        let hi = f.partition_point(|&t| t <= a0 + rev_est + slack);
+        // Candidate k: how many intervals in a row equal the window's intervals
+        // (intervals, not times – a slow speed drift cancels out).
+        let run = |k: usize| {
+            (1..a.len())
+                .take_while(|&i| {
+                    f.get(k + i)
+                        .is_some_and(|&x| (x - f[k + i - 1]).abs_diff(a[i] - a[i - 1]) <= tol)
+                })
+                .count()
+        };
+        let (mut best, mut second) = ((0usize, 0usize), 0usize);
+        for k in lo..hi {
+            let n = run(k);
+            if n > best.0 {
+                second = second.max(best.0);
+                best = (n, k);
+            } else {
+                second = second.max(n);
+            }
+        }
+        let (n, k) = best;
+        // The whole window must match in sequence, and nothing else may come close.
+        if n + 1 < a.len() || second * 10 > a.len() * 9 {
+            return None;
+        }
+        // Cut at a matched transition: its second pass is exactly one revolution
+        // later, so the intervals across the cut are the real ones (a mean over the
+        // window would be off by the speed drift inside it).
+        let m = 16;
+        let (cut, rev) = (a[m], f[k + m] - a[m]);
+        let mut times: Vec<u64> = f
+            .iter()
+            .filter(|&&t| t >= cut && t < cut + rev)
+            .map(|&t| (t + rev - index % rev) % rev)
+            .collect();
+        times.sort_unstable();
+        Some((times, rev))
     }
 
     /// Rotation speed of revolution `k` in RPM.
@@ -784,5 +877,70 @@ mod tests {
             }
         );
         assert!(DriveSel::parse("C").is_err());
+    }
+
+    /// A track pattern (GCR-like: intervals of 1-3 cells, a header-like marker
+    /// per "sector"), sampled from an arbitrary phase with the speed drifting.
+    #[test]
+    fn spliced_revolution_matches_the_track() {
+        let freq = 72_000_000u32;
+        let cell = 230u64; // ~3.2 µs
+        let mut seed = 12345u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 16
+        };
+        // One revolution of angles (ticks at nominal speed).
+        let rev0 = freq as u64 / 5;
+        let mut track = Vec::new();
+        let mut t = 0;
+        while t < rev0 - 4 * cell {
+            t += cell * (1 + (rnd() % 3) as u64);
+            track.push(t);
+        }
+        for start_frac in [0.13, 0.5, 0.97] {
+            // Stream: from `start` for a splice window; revolution k lasts
+            // rev0 + 700·k ticks (drift).
+            let start = (rev0 as f64 * start_frac) as u64;
+            let window = splice_window(rev0, freq) as u64;
+            let (mut flux, mut index) = (Vec::new(), Vec::new());
+            for k in 0..3u64 {
+                let base = k * rev0 + 700 * k * k / 2;
+                let scale = (rev0 + 700 * k) as f64 / rev0 as f64;
+                let to_stream = |a: u64| (base + (a as f64 * scale) as u64).checked_sub(start);
+                if let Some(i) = to_stream(0).filter(|&i| i < window) {
+                    index.push(i);
+                }
+                for &a in &track {
+                    if let Some(x) = to_stream(a).filter(|&x| x < window) {
+                        flux.push(x);
+                    }
+                }
+            }
+            let f = Flux { flux, index, freq };
+            let (times, rev) = f.spliced(rev0).expect("splice found");
+            // Every transition back at its angle (scaled to the measured turn).
+            assert_eq!(times.len(), track.len(), "start {start_frac}");
+            for (got, want) in times.iter().zip(&track) {
+                let want = (*want as f64 * rev as f64 / rev0 as f64) as u64;
+                assert!(
+                    got.abs_diff(want) < 800,
+                    "start {start_frac}: {got} vs {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn periodic_flux_is_not_spliced() {
+        let freq = 72_000_000u32;
+        let window = splice_window(freq as u64 / 5, freq) as u64;
+        let flux: Vec<u64> = (1..window / 460).map(|i| i * 460).collect();
+        let f = Flux {
+            flux,
+            index: vec![5000],
+            freq,
+        };
+        assert!(f.spliced(freq as u64 / 5).is_none());
     }
 }
