@@ -635,6 +635,18 @@ fn gw_cmd(action: GwCmd, device: Option<&Path>, drive: &str) -> Result<(), Strin
                         bad += 1;
                     }
                 }
+                // Sectors of another track here: the disk's layout differs from the
+                // expected one (packed disk, misplaced write).
+                let ok_as = |t: u8| d64::read_sectors(r.track, t).iter().flatten().count();
+                let expected = if r.half % 2 == 0 { ok_as(track) } else { 0 };
+                if let Some((t, n)) = (1..=42u8)
+                    .filter(|&t| r.half % 2 == 1 || t != track)
+                    .map(|t| (t, ok_as(t)))
+                    .filter(|&(_, n)| n > expected)
+                    .max_by_key(|&(_, n)| n)
+                {
+                    line += &format!(", holds {n} sectors of track {t}");
+                }
                 println!("{line}");
             })?;
             drop(d);
