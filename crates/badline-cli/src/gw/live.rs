@@ -24,9 +24,6 @@ use std::time::{Duration, Instant};
 
 /// Motor off after this long without work.
 const IDLE_MOTOR_OFF: Duration = Duration::from_secs(3);
-/// Live streaming (#70 S2c): a stream lasts one revolution plus this (it then
-/// holds an index pulse – exact angles – and the whole track).
-const STREAM_SLACK: Duration = Duration::from_millis(6);
 /// Partial tracks go to the host every this much of new stream.
 const PUSH_EVERY: Duration = Duration::from_millis(2);
 /// From sending the read command to the unit's first sample (estimated angles
@@ -477,7 +474,15 @@ impl LiveDisk {
     pub fn take_disk(&self) -> Option<Disk> {
         let mut st = self.shared.lock();
         let ready = if st.live {
-            st.present && st.tpi96.is_some()
+            // In once the track under the emulated head is whole: a DOS command
+            // typed right away must find data there (a blank start track = the
+            // DOS's initialisation fails and LOAD"*" says FILE NOT FOUND).
+            st.present
+                && st.tpi96.is_some()
+                && st
+                    .want
+                    .and_then(|w| reachable_pos(&st, w))
+                    .is_none_or(|w| st.cache[w].is_some())
         } else {
             st.complete()
         };
@@ -613,6 +618,8 @@ fn start(
     sh: &Shared,
 ) -> Result<Unit, String> {
     let mut unit = Unit::open(device.as_deref())?;
+    // The head may be anywhere (another program, lost steps): find track 0 again.
+    unit.reset()?;
     let rev = unit.info.sample_freq as u64 / 5;
     let (tpi, wp) = {
         let mut d = unit.drive(sel).map_err(String::from)?;
@@ -684,6 +691,7 @@ fn reachable_pos(st: &State, h: usize) -> Option<usize> {
 
 fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
     let t0 = Instant::now();
+    let mut recal_at = 0;
     let mut sensor = {
         let st = sh.lock();
         Sensor::new(true, st.write_protect)
@@ -720,6 +728,12 @@ fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
             }
         }
         let result = (|| -> Result<(), Error> {
+            // A new disk: find track 0 again (cheap – the motor starts anyway).
+            let changes = sh.lock().changes;
+            if changes != recal_at {
+                recal_at = changes;
+                unit.reset()?;
+            }
             let mut d = unit.drive(sel)?;
             let mut idle_since = Instant::now();
             loop {
@@ -824,12 +838,19 @@ fn stream(
     let ticks_of = |t: Duration| (t.as_nanos() as u64 * freq / 1_000_000_000).max(1);
     let zone = speed_zone((half / 2 + 1) as u8);
     let t_cmd = Instant::now();
-    d.begin_stream((rev + ticks_of(STREAM_SLACK)) as u32, 0)?;
+    // One revolution plus enough to find the seam by matching (see `Flux::spliced`).
+    d.begin_stream(super::splice_window(rev, freq as u32), 0)?;
     let tick0 = t_cmd + STREAM_LAT;
     let mut dec = super::FluxDecoder::default();
     let mut buf = vec![0u8; 1 << 16];
     let mut pushed = 0;
     let limit = Duration::from_nanos(rev * 1_000_000_000 / freq) + Duration::from_millis(500);
+    // Angle 0 of this stream, fixed once and kept for every piece and the finished
+    // track: pieces that moved under an emulated head reading them would hand it
+    // another sector's data block (with a good checksum). From the predicted real
+    // rotation; on the very first stream (rotation unknown) from its first index
+    // pulse – nothing goes out before it.
+    let mut r_fixed = phase.map(|p| reference(&[], Some(p), tick0, freq));
     loop {
         let n = d.stream_read(&mut buf, Duration::from_millis(5))?;
         if n > 0 && dec.feed(&buf[..n])? {
@@ -849,9 +870,23 @@ fn stream(
                 return Ok(None);
             }
         }
-        if head && dec.time() >= pushed + ticks_of(PUSH_EVERY) && !dec.flux.is_empty() {
+        if r_fixed.is_none()
+            && let Some(&i0) = dec.index.first()
+        {
+            // The real rotation is known from now on (the host sets the emulated
+            // disk's angle before the first data go in).
+            r_fixed = Some(i0);
+            sh.lock().phase = Some((
+                tick0 + Duration::from_nanos(i0 * 1_000_000_000 / freq),
+                Duration::from_nanos(rev * 1_000_000_000 / freq),
+            ));
+        }
+        if head
+            && let Some(r) = r_fixed
+            && dec.time() >= pushed + ticks_of(PUSH_EVERY)
+            && !dec.flux.is_empty()
+        {
             pushed = dec.time();
-            let r = reference(&dec.index, phase, tick0, freq);
             let t = to_track(&dec.flux, r, rev, zone);
             let mut st = sh.lock();
             if st.changes == changes && st.present {
@@ -865,7 +900,7 @@ fn stream(
         }
     }
     d.end_stream()?;
-    // The real rotation, from the index pulses.
+    // The real rotation, from the index pulses (for the next streams' prediction).
     let mut rev_now = rev;
     if let Some(&i0) = dec.index.first() {
         if let Some(&i1) = dec.index.get(1) {
@@ -888,22 +923,63 @@ fn stream(
             st.phase_err_us = Some(e * 1_000_000 / freq as i64);
         }
     }
-    let r = reference(&dec.index, phase, tick0, freq);
-    let t = to_track(&dec.flux, r, rev_now, zone);
+    let r = r_fixed.unwrap_or_else(|| reference(&dec.index, phase, tick0, freq));
+    // Index-referenced tracks turned into this stream's angles (the pieces that
+    // already went out were placed by `r`).
+    let skew = dec.index.first().map_or(0, |&i0| {
+        let d = (i0 as i128 - r as i128).rem_euclid(rev as i128) as u128;
+        (d * badline_core::media::REV as u128 / rev as u128) as u32
+    });
+    // The whole revolution cut at a transition matched one turn later: exact
+    // length, no seam. Cutting it by a predicted revolution time instead left a few
+    // bits doubled or missing at the cut – a data block there failed its checksum
+    // in the 1541 (23 READ ERROR) while our sector decoder still read it.
+    let flux = super::Flux {
+        flux: dec.flux.clone(),
+        index: dec.index.clone(),
+        freq: freq as u32,
+    };
+    let t = match flux.spliced(rev) {
+        Some((times, rev_true)) => {
+            sh.lock().rev = rev_true;
+            rotate(&super::track_of(times, rev_true, zone), skew)
+        }
+        None => to_track(&dec.flux, r, rev_now, zone),
+    };
     let want = if half.is_multiple_of(2) && half / 2 < 42 {
         d64::sectors((half / 2 + 1) as u8) as usize
     } else {
         0
     };
+    if misplaced(d, &t, half)? {
+        return Ok(None);
+    }
     let got = sectors(&t, half);
     if got > 0 && got < want {
         // A sector read badly in this revolution: the careful reads.
         let best = read(d, sh, cyl, half)?.unwrap_or_default();
         if sectors(&best, half) > got {
-            return Ok(Some((best, true)));
+            return Ok(Some((rotate(&best, skew), true)));
         }
     }
     Ok(Some((t, true)))
+}
+
+/// The head is not where the unit thinks (lost steps somewhere in the middle of
+/// the disk, where the track-0 sensor can't tell): no sector of the expected track,
+/// but sectors of a neighbour. Then recalibrate; true = the read must be redone.
+fn misplaced(d: &mut super::Drive, t: &FluxTrack, half: usize) -> Result<bool, Error> {
+    if half % 2 == 1 || half / 2 + 1 > 40 || sectors(t, half) > 0 {
+        return Ok(false);
+    }
+    let track = half / 2 + 1;
+    let other = (track.saturating_sub(3).max(1)..=(track + 3).min(42))
+        .filter(|&o| o != track)
+        .any(|o| d64::read_sectors(t, o as u8).iter().flatten().count() > 0);
+    if other {
+        d.recalibrate()?;
+    }
+    Ok(other)
 }
 
 /// Stream tick of angle 0: the stream's first index pulse, else the one predicted
@@ -924,6 +1000,18 @@ fn reference(index: &[u64], phase: Option<(Instant, Duration)>, tick0: Instant, 
     (d.rem_euclid(rev_ns) as u64) * freq / 1_000_000_000
 }
 
+/// `t` turned by `by` angle units (an angle a becomes a + by).
+fn rotate(t: &FluxTrack, by: u32) -> FluxTrack {
+    let rev = badline_core::media::REV;
+    let mut a: Vec<u32> = t.flux.iter().map(|&x| (x + by % rev) % rev).collect();
+    a.sort_unstable();
+    a.dedup();
+    FluxTrack {
+        flux: Arc::new(a),
+        cells: t.cells,
+    }
+}
+
 /// One revolution of stream transitions (from the first) as a track: angles from
 /// the index reference `r` with `rev` ticks per turn.
 fn to_track(flux: &[u64], r: u64, rev: u64, zone: u8) -> FluxTrack {
@@ -941,10 +1029,10 @@ fn to_track(flux: &[u64], r: u64, rev: u64, zone: u8) -> FluxTrack {
         .collect();
     a.sort_unstable();
     a.dedup();
-    FluxTrack {
+    super::equalize(&FluxTrack {
         flux: Arc::new(a),
         cells: badline_core::media::REV / (4 * (16 - zone as u32)),
-    }
+    })
 }
 
 /// A track the emulated drive wrote before its real contents were all known:
@@ -1039,6 +1127,21 @@ fn read(
     cyl: i16,
     half: usize,
 ) -> Result<Option<FluxTrack>, Error> {
+    let t = read_once(d, sh, cyl, half)?;
+    if let Some(t) = &t
+        && misplaced(d, t, half)?
+    {
+        return read_once(d, sh, cyl, half);
+    }
+    Ok(t)
+}
+
+fn read_once(
+    d: &mut super::Drive,
+    sh: &Shared,
+    cyl: i16,
+    half: usize,
+) -> Result<Option<FluxTrack>, Error> {
     d.seek(cyl, 0)?;
     let zone = speed_zone((half / 2 + 1) as u8);
     let (rev_est, freq) = {
@@ -1054,7 +1157,7 @@ fn read(
     let w = d.read_window(super::splice_window(rev_est, freq))?;
     if let Some((times, rev)) = w.spliced(rev_est) {
         sh.lock().rev = rev;
-        let t = FluxTrack::from_times(times, rev, zone);
+        let t = super::track_of(times, rev, zone);
         if want == usize::MAX || sectors(&t, half) >= want {
             return Ok(Some(t).filter(|t| !t.flux.is_empty()));
         }
@@ -1146,6 +1249,15 @@ impl LiveDisk {
             h.owned = 0;
             return Some(Change::Removed);
         }
+        if live {
+            // Not in yet: the worker reads the track under the emulated head first.
+            let head = m.drive(device).map(|d| d.bus.mech.half_track as usize);
+            let mut st = self.shared.lock();
+            if !st.taken && st.want != head {
+                st.want = head;
+                self.shared.cv.notify_all();
+            }
+        }
         if let Some(disk) = self.take_disk() {
             if live {
                 let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
@@ -1196,6 +1308,9 @@ impl LiveDisk {
             }
             std::mem::take(&mut st.updates)
         };
+        // The rotation first: the very first data come with the first known phase,
+        // and the emulated disk must stand at the real angle before they go in.
+        self.lock_rotation(m, device, false);
         let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
         for u in updates {
             if h.owned >> u.half & 1 != 0 {
@@ -1257,7 +1372,6 @@ impl LiveDisk {
             }
         }
         drop(h);
-        self.lock_rotation(m, device, false);
     }
 
     /// Keep the emulated disk's rotation `LAG` behind the real one while tracks are

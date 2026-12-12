@@ -14,6 +14,7 @@ pub mod port;
 use badline_core::media::{Disk, FluxTrack, HALF_TRACKS, d64, speed_zone};
 use port::Port;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Command answers that take longer than this mean the unit hangs.
@@ -22,6 +23,8 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 mod cmd {
     pub const GET_INFO: u8 = 0;
     pub const SEEK: u8 = 2;
+    pub const SET_PARAMS: u8 = 4;
+    pub const GET_PARAMS: u8 = 5;
     pub const HEAD: u8 = 3;
     pub const MOTOR: u8 = 6;
     pub const READ_FLUX: u8 = 7;
@@ -31,6 +34,7 @@ mod cmd {
     pub const DESELECT: u8 = 13;
     pub const SET_BUS_TYPE: u8 = 14;
     pub const ERASE_FLUX: u8 = 17;
+    pub const RESET: u8 = 16;
     pub const GET_PIN: u8 = 20;
 }
 
@@ -182,6 +186,8 @@ pub struct Unit {
     port: Port,
     pub path: PathBuf,
     pub info: Info,
+    /// GET_INFO's answer as read at open (resync pattern after a stream abort).
+    info_raw: [u8; 32],
 }
 
 impl Unit {
@@ -200,11 +206,13 @@ impl Unit {
             port,
             path,
             info: Info::parse(&[0; 32]),
+            info_raw: [0; 32],
         };
         unit.cmd(&[cmd::GET_INFO, 3, 0])?;
         let mut r = [0u8; 32];
         unit.port.read_exact(&mut r, TIMEOUT)?;
         unit.info = Info::parse(&r);
+        unit.info_raw = r;
         if !unit.info.main_firmware {
             return Err(format!(
                 "{}: Greaseweazle is in firmware update mode",
@@ -262,13 +270,86 @@ impl Unit {
 
     /// Select a drive, set its bus and start its motor; the returned guard stops
     /// the motor and deselects when dropped.
-    pub fn drive(&mut self, sel: DriveSel) -> Result<Drive<'_>, Error> {
-        self.cmd(&[cmd::SET_BUS_TYPE, 3, if sel.shugart { 2 } else { 1 }])?;
-        self.cmd(&[cmd::SELECT, 3, sel.unit])?;
-        let d = Drive { unit: self, sel };
-        d.unit.cmd(&[cmd::MOTOR, 4, sel.unit, 1])?;
-        Ok(d)
+    /// Reset the unit: timing back to defaults, motors off, head position unknown
+    /// (the next seek recalibrates at track 0).
+    pub fn reset(&mut self) -> Result<(), Error> {
+        self.cmd(&[cmd::RESET, 2])
     }
+
+    /// The unit's drive timing (firmware RAM, back to defaults on a unit reset).
+    pub fn delays(&mut self) -> Result<Delays, Error> {
+        self.cmd(&[cmd::GET_PARAMS, 4, 0, 10])?;
+        let mut r = [0u8; 10];
+        self.port.read_exact(&mut r, TIMEOUT)?;
+        let w = |i: usize| u16::from_le_bytes([r[2 * i], r[2 * i + 1]]);
+        Ok(Delays {
+            select_us: w(0),
+            step_us: w(1),
+            settle_ms: w(2),
+            motor_ms: w(3),
+            watchdog_ms: w(4),
+        })
+    }
+
+    /// Set the drive timing (the first five fields; later firmware fields stay).
+    pub fn set_delays(&mut self, d: &Delays) -> Result<(), Error> {
+        let mut c = vec![cmd::SET_PARAMS, 13, 0];
+        for v in [
+            d.select_us,
+            d.step_us,
+            d.settle_ms,
+            d.motor_ms,
+            d.watchdog_ms,
+        ] {
+            c.extend_from_slice(&v.to_le_bytes());
+        }
+        self.cmd(&c)
+    }
+
+    /// Select drive `sel`, motor on. Call [`Unit::reset`] first when the head
+    /// position may be off (a new session, a disk change): the first seek after it
+    /// finds track 0 again – also a head that lost steps somewhere in the middle of
+    /// the disk, where the track-0 sensor can't tell.
+    pub fn drive(&mut self, sel: DriveSel) -> Result<Drive<'_>, Error> {
+        self.setup(sel)?;
+        Ok(Drive { unit: self, sel })
+    }
+
+    /// Bus type, step timing, select, motor on.
+    fn setup(&mut self, sel: DriveSel) -> Result<(), Error> {
+        self.cmd(&[cmd::SET_BUS_TYPE, 3, if sel.shugart { 2 } else { 1 }])?;
+        let mut d = self.delays()?;
+        if (d.step_us, d.settle_ms) != (STEP_US, SETTLE_MS) {
+            d.step_us = STEP_US;
+            d.settle_ms = SETTLE_MS;
+            self.set_delays(&d)?;
+        }
+        self.cmd(&[cmd::SELECT, 3, sel.unit])?;
+        self.cmd(&[cmd::MOTOR, 4, sel.unit, 1])
+    }
+}
+
+/// Head step time: the usual 5.25" drive figure (the firmware default is 10 ms).
+/// Measured on a JA-551 (100 random jumps of 1-34 tracks, sectors read right after
+/// each): 4 ms still lands every time, 3 ms loses steps.
+pub const STEP_US: u16 = 6000;
+/// Settle time after the last step (firmware default 15 ms; reads start only after
+/// it). The JA-551 reads cleanly even with 0.
+pub const SETTLE_MS: u16 = 2;
+
+/// Drive timing of the unit (GET/SET_PARAMS index 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Delays {
+    /// After asserting select, µs.
+    pub select_us: u16,
+    /// Per head step, µs.
+    pub step_us: u16,
+    /// After the last step, ms.
+    pub settle_ms: u16,
+    /// After motor on, ms.
+    pub motor_ms: u16,
+    /// Motor/select off after this long without commands, ms.
+    pub watchdog_ms: u16,
 }
 
 /// A selected drive with its motor running.
@@ -289,13 +370,51 @@ impl Drive<'_> {
         &self.unit.info
     }
 
+    pub fn delays(&mut self) -> Result<Delays, Error> {
+        self.unit.delays()
+    }
+
+    /// Find track 0 again (after a unit reset the next seek starts there).
+    pub fn recalibrate(&mut self) -> Result<(), Error> {
+        self.unit.reset()?;
+        let sel = self.sel;
+        self.unit.setup(sel)
+    }
+
+    pub fn set_delays(&mut self, d: &Delays) -> Result<(), Error> {
+        self.unit.set_delays(d)
+    }
+
     /// Move the heads to `cyl` and select side `head`.
     pub fn seek(&mut self, cyl: i16, head: u8) -> Result<(), Error> {
+        match self.seek_once(cyl, head) {
+            Err(e) if e.msg.contains("head position lost") => {
+                self.recalibrate()?;
+                self.seek_once(cyl, head)
+            }
+            r => r,
+        }
+    }
+
+    fn seek_once(&mut self, cyl: i16, head: u8) -> Result<(), Error> {
         if let Ok(c) = i8::try_from(cyl) {
             self.unit.cmd(&[cmd::SEEK, 3, c as u8])?;
         } else {
             let b = cyl.to_le_bytes();
             self.unit.cmd(&[cmd::SEEK, 4, b[0], b[1]])?;
+        }
+        // The track-0 sensor must agree at cylinder 0 (and only there): a drive that
+        // lost steps would otherwise deliver other tracks without any error.
+        if cyl >= 0 {
+            let trk0 = !self.pin(26)?;
+            if (cyl == 0) != trk0 {
+                return Err(format!(
+                    "Greaseweazle: head position lost (track-0 sensor {} at cylinder {cyl}) – \
+                     the drive missed steps",
+                    if trk0 { "on" } else { "off" }
+                )
+                .into());
+            }
         }
         self.unit.cmd(&[cmd::HEAD, 3, head])
     }
@@ -410,22 +529,40 @@ impl Drive<'_> {
     /// select the drive and start its motor again.
     pub fn abort_stream(&mut self) -> Result<(), Error> {
         self.unit.port.clear_comms()?;
-        // Stream bytes still in flight arrive after the reset: drain them until the
-        // line is quiet, or the next command reads them as its answer.
-        let mut junk = [0u8; 4096];
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
-        while std::time::Instant::now() < until
-            && self
-                .unit
-                .port
-                .read_some(&mut junk, std::time::Duration::from_millis(3))?
-                > 0
-        {}
+        // Stream bytes still in flight can arrive even after the next command (the
+        // host tools never abort a stream; it works, but a last piece of the stream
+        // sometimes comes late). Resync: ask GET_INFO and skip everything before its
+        // known answer – stream bytes never hold 00 00, the answer starts with it.
+        self.unit.port.write_all(&[cmd::GET_INFO, 3, 0])?;
+        let mut want = vec![cmd::GET_INFO, 0];
+        want.extend_from_slice(&self.unit.info_raw);
+        let mut got: Vec<u8> = Vec::new();
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(600);
+        let mut buf = [0u8; 4096];
+        loop {
+            if got.len() >= want.len() && got[got.len() - want.len()..] == want[..] {
+                break;
+            }
+            if std::time::Instant::now() > until {
+                return Err("Greaseweazle: no answer after a stream abort"
+                    .to_string()
+                    .into());
+            }
+            // Byte by byte near the end, so nothing after the answer is consumed.
+            let room = want.len().saturating_sub(
+                (1..=want.len().min(got.len()))
+                    .rev()
+                    .find(|&k| got[got.len() - k..] == want[..k])
+                    .unwrap_or(0),
+            );
+            let n = self.unit.port.read_some(
+                &mut buf[..room.max(1)],
+                std::time::Duration::from_millis(20),
+            )?;
+            got.extend_from_slice(&buf[..n]);
+        }
         let sel = self.sel;
-        self.unit
-            .cmd(&[cmd::SET_BUS_TYPE, 3, if sel.shugart { 2 } else { 1 }])?;
-        self.unit.cmd(&[cmd::SELECT, 3, sel.unit])?;
-        self.unit.cmd(&[cmd::MOTOR, 4, sel.unit, 1])
+        self.unit.setup(sel)
     }
 
     /// A flux read like [`Drive::read_window`], telling `on` the arrival time and
@@ -472,6 +609,81 @@ pub fn splice_window(rev_est: u64, freq: u32) -> u32 {
     (rev_est + (SPLICE_SLACK + SPLICE_MATCH + 500) * us) as u32
 }
 
+/// A revolution read through the Greaseweazle as a track for the emulated 1541:
+/// [`FluxTrack::from_times`] + [`equalize`].
+pub fn track_of(times: impl IntoIterator<Item = u64>, rev: u64, zone: u8) -> FluxTrack {
+    equalize(&FluxTrack::from_times(times, rev, zone))
+}
+
+/// Share of an interval's deviation from whole cells that [`equalize`] keeps.
+const EQ_KEEP: f64 = 1.0 / 3.0;
+
+/// The drive at the Greaseweazle reads with its own head and amplifier: on KC's
+/// JA-551 neighbouring transitions pull each other (peak shift), 2-cell intervals of
+/// a 1541-written disk measure 1.6-1.8 cells and 3-cell ones 2.7. That still decodes
+/// unambiguously (the 1541's threshold is at 1.5/2.5), but the 1541's BYTE READY
+/// pulse ends at the next transition: after a 0 bit closed by such a short interval
+/// it lasts under one drive cycle and the VIA/CPU miss the byte (the DOS then reads
+/// shifted data – 23 READ ERROR). A 1541 reading the disk with its own head sees its
+/// own, milder peak shift. So the intervals of up to 3 cells are pulled towards
+/// whole cells of a locally tracked cell length (keeping [`EQ_KEEP`] of the
+/// deviation); longer gaps (syncs end in 1-cell runs, unformatted noise) and the
+/// track length stay as read. Sector contents, sync lengths, density changes and
+/// the bit count do not change.
+pub fn equalize(t: &FluxTrack) -> FluxTrack {
+    let f = &t.flux;
+    let n = f.len();
+    if n < 16 || t.cells == 0 {
+        return t.clone();
+    }
+    let rev = badline_core::media::REV as f64;
+    let nominal = rev / t.cells as f64;
+    let gap = |i: usize| {
+        if i + 1 < n {
+            (f[i + 1] - f[i]) as f64
+        } else {
+            (f[0] + badline_core::media::REV - f[i]) as f64
+        }
+    };
+    // Local cell length = length / cells over a sliding stretch (two slow averages).
+    // Peak shift keeps the sum of neighbouring intervals, so this is unbiased –
+    // averaging interval / cells per interval is not (1-cell intervals measure long
+    // and pulled the estimate up until 3-cell intervals rounded to 2). Two passes, so
+    // the start sees the end's estimate (the track is a loop).
+    let (mut len, mut cells) = (nominal * 2.0, 2.0);
+    let mut out = vec![0f64; n];
+    for pass in 0..2 {
+        for (i, o) in out.iter_mut().enumerate() {
+            let g = gap(i);
+            let cell = (len / cells).clamp(nominal * 0.85, nominal * 1.15);
+            let k = (g / cell).round().max(1.0);
+            if (0.6..3.4).contains(&(g / cell)) {
+                len += (g - len) / 32.0;
+                cells += (k - cells) / 32.0;
+                if pass == 1 {
+                    *o = k * cell + (g - k * cell) * EQ_KEEP;
+                }
+            } else if pass == 1 {
+                *o = g;
+            }
+        }
+    }
+    let scale = rev / out.iter().sum::<f64>();
+    let mut flux = Vec::with_capacity(n);
+    let mut p = f[0] as f64;
+    for g in out {
+        let a = (p.round() as u64 % badline_core::media::REV as u64) as u32;
+        flux.push(a);
+        p += g * scale;
+    }
+    flux.sort_unstable();
+    flux.dedup();
+    FluxTrack {
+        flux: Arc::new(flux),
+        cells: t.cells,
+    }
+}
+
 /// Decoded flux: absolute times of transitions and index pulses in sample ticks
 /// from the start of the stream.
 #[derive(Clone, Debug, Default)]
@@ -498,7 +710,7 @@ impl Flux {
     /// Revolution `k` as a badline half-track of speed zone `zone`.
     pub fn track(&self, k: usize, zone: u8) -> Option<FluxTrack> {
         let (times, rev) = self.revolution(k)?;
-        Some(FluxTrack::from_times(times, rev, zone))
+        Some(track_of(times, rev, zone))
     }
 
     /// One revolution from a window that started anywhere ([`Drive::read_window`]
@@ -860,6 +1072,61 @@ pub fn parse_tracks(spec: &str, halves: bool) -> Result<Vec<usize>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Peak shift as the JA-551 shows it (each transition pushed away from its
+    /// closer neighbour) on a real 1541 track: `equalize` keeps every sector and the
+    /// bit count and pulls 2/3-cell intervals back towards whole cells.
+    #[test]
+    fn equalize_undoes_peak_shift_without_changing_data() {
+        let payload: Vec<u8> = (0..6000u32).map(|i| (i * 37 % 251) as u8).collect();
+        let img = d64::build("EQ", b"01", &[("DATA", &payload)]).unwrap();
+        let disk = Disk::from_image(&img).unwrap();
+        let clean = &disk.tracks[34]; // track 18
+        let cell = badline_core::media::REV as f64 / clean.cells as f64;
+        let f = &clean.flux;
+        let n = f.len();
+        let rev = badline_core::media::REV as f64;
+        let at = |i: usize| f[i % n] as f64 + if i >= n { rev } else { 0.0 };
+        let mut shifted: Vec<u32> = (0..n)
+            .map(|i| {
+                let prev = at(i + n) - at(i + n - 1);
+                let next = at(i + 1) - at(i);
+                let push = 0.2 * cell * cell * (1.0 / prev - 1.0 / next);
+                ((f[i] as f64 + push).rem_euclid(rev)) as u32
+            })
+            .collect();
+        shifted.sort_unstable();
+        let raw = FluxTrack {
+            flux: Arc::new(shifted),
+            cells: clean.cells,
+        };
+        let eq = equalize(&raw);
+        // Worst distance from whole cells of intervals between 1.5 and 3.5 cells.
+        let worst = |t: &FluxTrack| {
+            t.flux
+                .windows(2)
+                .map(|w| (w[1] - w[0]) as f64 / cell)
+                .filter(|c| (1.5..3.5).contains(c))
+                .map(|c| (c - c.round()).abs())
+                .fold(0.0, f64::max)
+        };
+        assert!(
+            worst(&raw) > 0.2,
+            "the test shift is too weak: {}",
+            worst(&raw)
+        );
+        assert!(
+            worst(&eq) < worst(&raw) * 0.5,
+            "{} -> {}",
+            worst(&raw),
+            worst(&eq)
+        );
+        assert_eq!(eq.flux.len(), raw.flux.len());
+        assert_eq!(eq.to_bits(0, false).bits, clean.to_bits(0, false).bits);
+        let sectors = |t: &FluxTrack| d64::read_sectors(t, 18);
+        assert_eq!(sectors(&eq), sectors(clean));
+        assert_eq!(sectors(&raw), sectors(clean));
+    }
 
     /// Encode intervals the way the firmware does (and the host tools' writer).
     fn encode(intervals: &[u64], index_after: &[(usize, u64)]) -> Vec<u8> {
