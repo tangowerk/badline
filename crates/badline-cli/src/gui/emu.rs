@@ -3265,17 +3265,20 @@ impl Emu {
     /// Real disks: into the drive once read completely, written tracks to their
     /// writers. Never waits for the real drive.
     fn pump_live(&mut self) {
+        const LIVE_OUT: &str = "no disk (real disk taken out)";
         for i in 0..2 {
             let dev = 8 + i as u8;
             let Some(live) = &self.live[i] else { continue };
             let st = live.status();
-            if !st.inserted {
-                if let Some(e) = st.error {
-                    self.shared.notice(format!("drive {dev}: real disk – {e}"));
-                    self.release_live(dev, false);
-                    self.listings[i] = None;
-                } else if let Some(disk) = live.take_disk() {
-                    self.c64.insert_disk(dev, Some(disk));
+            if let Some(e) = st.error {
+                self.shared.notice(format!("drive {dev}: real disk – {e}"));
+                self.release_live(dev, false);
+                self.listings[i] = None;
+                continue;
+            }
+            match live.pump(&mut self.c64, dev) {
+                Some(crate::gw::live::Change::Inserted) => {
+                    let st = live.status();
                     self.shared.notice(format!(
                         "drive {dev}: real disk in ({} TPI drive{})",
                         if st.tpi96 == Some(true) { 96 } else { 48 },
@@ -3287,19 +3290,26 @@ impl Emu {
                     ));
                     self.list(dev);
                 }
-                continue;
-            }
-            let written = self
-                .c64
-                .drive(dev)
-                .and_then(|d| d.bus.mech.disk.as_ref())
-                .and_then(|d| d.live.as_ref())
-                .is_some_and(|l| l.written != 0);
-            if written
-                && live.collect(&mut self.c64, dev, false) > 0
-                && let Some(d) = self.c64.disk_mut(dev)
-            {
-                d.dirty = false;
+                Some(crate::gw::live::Change::Removed) => {
+                    self.shared
+                        .notice(format!("drive {dev}: real disk taken out"));
+                    self.listings[i] = Some(Listing {
+                        note: Some(LIVE_OUT.into()),
+                        ..Listing::default()
+                    });
+                }
+                None => {
+                    // A new disk went into the real drive: it is being read.
+                    let out = self.listings[i]
+                        .as_ref()
+                        .is_some_and(|l| l.note.as_deref() == Some(LIVE_OUT));
+                    if out && live.status().present {
+                        self.listings[i] = Some(Listing {
+                            note: Some("reading the real disk …".into()),
+                            ..Listing::default()
+                        });
+                    }
+                }
             }
         }
     }

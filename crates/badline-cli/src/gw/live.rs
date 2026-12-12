@@ -6,6 +6,13 @@
 //! bit under the head, the Greaseweazle needs index + a revolution per position –
 //! reading on demand would stall the emulation, so the disk is only "inserted" once
 //! every position is in memory.
+//!
+//! Disk changes are seen like a 1541 sees them: by the write-protect light barrier
+//! (pin 28), which the jacket blocks while it slides out or in. The worker polls it
+//! also with the motor off (the drive is selected only for the reading; on KC's
+//! JA-551 that needs strap A cut and the motor jumper on MM). A removal takes the
+//! disk out of the emulated drive at once (its own light barrier sees the jacket),
+//! an insertion starts a new complete read; the new disk goes in when it is done.
 
 use super::{DriveSel, Error, FluxTrack, Unit, track_intervals};
 use badline_core::media::{Disk, HALF_TRACKS, TrackSource, d64, speed_zone};
@@ -17,6 +24,165 @@ use std::time::{Duration, Instant};
 
 /// Motor off after this long without work.
 const IDLE_MOTOR_OFF: Duration = Duration::from_secs(3);
+/// Light barrier polling interval (a jacket blocks it for 0.4-2 s).
+const SENSE_EVERY: Duration = Duration::from_millis(50);
+/// A level must hold this long to count (two polls).
+const DEBOUNCE: Duration = Duration::from_millis(40);
+/// Blocked this long after a jacket came in: the disk is write protected (no notch).
+const STEADY: Duration = Duration::from_secs(3);
+/// Light again this soon after STEADY: it was a slow insertion, not a protected disk.
+const GRACE: Duration = Duration::from_secs(3);
+/// Blocked this long after a removal: a protected disk went in without a gap.
+const LEAVE_MAX: Duration = Duration::from_secs(5);
+
+/// What the light barrier says happened.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SensorEvent {
+    Removed,
+    Inserted {
+        protected: bool,
+    },
+    /// The disk taken for write protected has a notch after all (slow insertion).
+    Unprotected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// A disk is in; `protected` = no notch (the barrier stays blocked).
+    Present {
+        protected: bool,
+        grace_until: Option<Duration>,
+    },
+    /// The removed disk's jacket is still passing.
+    Leaving { since: Duration },
+    /// No disk (light passes).
+    Empty,
+    /// A jacket is coming in.
+    Entering { since: Duration },
+}
+
+/// The write-protect light barrier as a disk-change detector (pure: fed with the
+/// pin level and the time).
+#[derive(Clone, Debug)]
+struct Sensor {
+    phase: Phase,
+    /// Accepted (debounced) level: true = blocked (pin 28 low).
+    blocked: bool,
+    /// A level change waiting for the debounce: (level, first seen).
+    cand: Option<(bool, Duration)>,
+}
+
+impl Sensor {
+    /// Start with a disk in (`blocked` = it is write protected) or none.
+    fn new(present: bool, blocked: bool) -> Sensor {
+        Sensor {
+            phase: if present {
+                Phase::Present {
+                    protected: blocked,
+                    grace_until: None,
+                }
+            } else {
+                Phase::Empty
+            },
+            blocked,
+            cand: None,
+        }
+    }
+
+    fn feed(&mut self, blocked: bool, t: Duration) -> Option<SensorEvent> {
+        if blocked == self.blocked {
+            self.cand = None;
+        } else {
+            match self.cand {
+                Some((l, t0)) if l == blocked && t.saturating_sub(t0) >= DEBOUNCE => {
+                    self.cand = None;
+                    self.blocked = blocked;
+                    if let Some(e) = self.edge(t0) {
+                        return Some(e);
+                    }
+                }
+                Some((l, _)) if l == blocked => {}
+                _ => self.cand = Some((blocked, t)),
+            }
+        }
+        self.timeout(t)
+    }
+
+    /// The accepted level changed at `t`.
+    fn edge(&mut self, t: Duration) -> Option<SensorEvent> {
+        let (phase, ev) = match (self.phase, self.blocked) {
+            (
+                Phase::Present {
+                    protected: false, ..
+                },
+                true,
+            ) => (Phase::Leaving { since: t }, Some(SensorEvent::Removed)),
+            (
+                Phase::Present {
+                    protected: true,
+                    grace_until: Some(g),
+                },
+                false,
+            ) if t <= g => (
+                Phase::Present {
+                    protected: false,
+                    grace_until: None,
+                },
+                Some(SensorEvent::Unprotected),
+            ),
+            (
+                Phase::Present {
+                    protected: true, ..
+                },
+                false,
+            ) => (Phase::Empty, Some(SensorEvent::Removed)),
+            (Phase::Leaving { .. }, false) => (Phase::Empty, None),
+            (Phase::Empty, true) => (Phase::Entering { since: t }, None),
+            (Phase::Entering { .. }, false) => (
+                Phase::Present {
+                    protected: false,
+                    grace_until: None,
+                },
+                Some(SensorEvent::Inserted { protected: false }),
+            ),
+            (p, _) => (p, None),
+        };
+        self.phase = phase;
+        ev
+    }
+
+    /// Long blocked phases decide by themselves.
+    fn timeout(&mut self, t: Duration) -> Option<SensorEvent> {
+        match self.phase {
+            Phase::Entering { since } | Phase::Leaving { since }
+                if self.blocked
+                    && t.saturating_sub(since)
+                        >= if matches!(self.phase, Phase::Entering { .. }) {
+                            STEADY
+                        } else {
+                            LEAVE_MAX
+                        } =>
+            {
+                self.phase = Phase::Present {
+                    protected: true,
+                    grace_until: Some(t + GRACE),
+                };
+                Some(SensorEvent::Inserted { protected: true })
+            }
+            Phase::Present {
+                protected: true,
+                grace_until: Some(g),
+            } if t > g => {
+                self.phase = Phase::Present {
+                    protected: true,
+                    grace_until: None,
+                };
+                None
+            }
+            _ => None,
+        }
+    }
+}
 
 struct State {
     /// Track pitch of the drive, once known.
@@ -39,10 +205,42 @@ struct State {
     /// Write problems (verify failures, write protect), newest last.
     write_errors: Vec<String>,
     writes_done: usize,
+    /// A disk is in the real drive (as the light barrier says).
+    present: bool,
+    /// A removal the host has not seen yet.
+    removed: bool,
+    /// Disk changes seen so far.
+    changes: usize,
     stop: bool,
 }
 
 impl State {
+    fn sensed(&mut self, ev: SensorEvent) {
+        match ev {
+            SensorEvent::Removed => {
+                self.present = false;
+                self.removed = true;
+                self.changes += 1;
+                self.taken = false;
+                self.cache.iter_mut().for_each(|c| *c = None);
+                if !self.writes.is_empty() {
+                    let n = self.writes.len();
+                    self.writes.clear();
+                    self.write_errors
+                        .push(format!("disk taken out: {n} track(s) were not written"));
+                }
+            }
+            SensorEvent::Inserted { protected } => {
+                self.present = true;
+                self.write_protect = protected;
+                self.changes += 1;
+                self.taken = false;
+                self.cache.iter_mut().for_each(|c| *c = None);
+            }
+            SensorEvent::Unprotected => self.write_protect = false,
+        }
+    }
+
     /// Positions the drive can reach: all on a 96 TPI drive, whole tracks 1-42 on
     /// a 48 TPI one (none while the pitch is unknown).
     fn reachable(&self, half: usize) -> bool {
@@ -72,7 +270,7 @@ impl State {
     }
 
     fn complete(&self) -> bool {
-        self.tpi96.is_some() && self.read() == self.total()
+        self.present && self.tpi96.is_some() && self.read() == self.total()
     }
 }
 
@@ -111,6 +309,19 @@ pub struct Status {
     pub writes_done: usize,
     pub error: Option<String>,
     pub write_errors: Vec<String>,
+    /// A disk is in the real drive.
+    pub present: bool,
+    /// Disk changes seen so far.
+    pub changes: usize,
+}
+
+/// What [`LiveDisk::pump`] did to the emulated drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// The disk is complete and went into the emulated drive.
+    Inserted,
+    /// The real disk was taken out, the emulated drive is empty now.
+    Removed,
 }
 
 /// A real disk in a Greaseweazle drive, served to the emulation.
@@ -143,6 +354,9 @@ impl LiveDisk {
                 error: None,
                 write_errors: Vec::new(),
                 writes_done: 0,
+                present: true,
+                removed: false,
+                changes: 0,
                 stop: false,
             }),
             cv: Condvar::new(),
@@ -242,6 +456,8 @@ impl LiveDisk {
             writes_done: st.writes_done,
             error: st.error.clone(),
             write_errors: st.write_errors.clone(),
+            present: st.present,
+            changes: st.changes,
         }
     }
 
@@ -310,7 +526,7 @@ enum Job {
 /// Next job: the nearest unread position until the disk is complete, then writes.
 fn next_job(st: &mut State) -> Option<Job> {
     if let Some(h) = (0..HALF_TRACKS)
-        .filter(|&h| st.reachable(h) && st.cache[h].is_none())
+        .filter(|&h| st.present && st.reachable(h) && st.cache[h].is_none())
         .min_by_key(|&h| h.abs_diff(st.head))
     {
         return Some(Job::Read(h));
@@ -321,24 +537,48 @@ fn next_job(st: &mut State) -> Option<Job> {
 }
 
 fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
+    let t0 = Instant::now();
+    let mut sensor = {
+        let st = sh.lock();
+        Sensor::new(true, st.write_protect)
+    };
+    let mut sense = |sh: &Shared, blocked: bool| {
+        if let Some(ev) = sensor.feed(blocked, t0.elapsed()) {
+            sh.lock().sensed(ev);
+            sh.cv.notify_all();
+        }
+    };
     loop {
-        // Idle with the motor off until there is work.
-        {
-            let mut st = sh.lock();
-            loop {
+        // Idle with the motor off until there is work, watching the light barrier.
+        loop {
+            {
+                let st = sh.lock();
                 if st.stop {
                     return;
                 }
-                if st.error.is_none() && (!st.writes.is_empty() || !st.complete()) {
+                if st.error.is_some() {
+                    drop(sh.cv.wait(st));
+                    continue;
+                }
+                if !st.writes.is_empty() || (st.present && !st.complete()) {
                     break;
                 }
-                st = sh.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                let _ = sh.cv.wait_timeout(st, SENSE_EVERY);
+            }
+            match unit.sense(sel) {
+                Ok((p28, _)) => sense(sh, !p28),
+                Err(e) => {
+                    sh.lock().error = Some(e.msg);
+                    sh.cv.notify_all();
+                }
             }
         }
         let result = (|| -> Result<(), Error> {
             let mut d = unit.drive(sel)?;
             let mut idle_since = Instant::now();
             loop {
+                let blocked = !d.pin(28)?;
+                sense(sh, blocked);
                 let job = {
                     let mut st = sh.lock();
                     if st.stop {
@@ -350,17 +590,23 @@ fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
                             if idle_since.elapsed() > IDLE_MOTOR_OFF {
                                 return Ok(());
                             }
-                            let _ = sh.cv.wait_timeout(st, Duration::from_millis(200));
+                            let _ = sh.cv.wait_timeout(st, SENSE_EVERY);
                             continue;
                         }
                     }
                 };
                 match job {
                     Job::Read(h) => {
-                        let cyl = sh.lock().cyl(h);
+                        let (cyl, changes) = {
+                            let st = sh.lock();
+                            (st.cyl(h), st.changes)
+                        };
                         let t = read(&mut d, sh, cyl, h)?;
                         let mut st = sh.lock();
-                        st.cache[h] = Some(t);
+                        // Never cache a read across a disk change.
+                        if st.changes == changes && st.present {
+                            st.cache[h] = Some(t);
+                        }
                         st.head = h;
                     }
                     Job::Write(h, t) => {
@@ -505,6 +751,41 @@ fn write(
 }
 
 impl LiveDisk {
+    /// Bring the emulated drive in line with the real one: a removal takes the disk
+    /// out (timed, the emulated light barrier sees the jacket), a disk that is read
+    /// completely goes in, and written tracks are queued for the real disk. Call it
+    /// regularly from the thread that owns the machine; it never waits for the unit.
+    pub fn pump(&self, m: &mut badline_core::c64::C64, device: u8) -> Option<Change> {
+        let ours = |m: &mut badline_core::c64::C64| {
+            m.drive(device)
+                .and_then(|d| d.bus.mech.disk.as_ref())
+                .is_some_and(|d| d.live.is_some())
+        };
+        let removed = std::mem::take(&mut self.shared.lock().removed);
+        if removed {
+            if ours(m) {
+                m.insert_disk(device, None);
+            }
+            return Some(Change::Removed);
+        }
+        if let Some(disk) = self.take_disk() {
+            m.insert_disk(device, Some(disk));
+            return Some(Change::Inserted);
+        }
+        let written = m
+            .drive(device)
+            .and_then(|d| d.bus.mech.disk.as_ref())
+            .and_then(|d| d.live.as_ref())
+            .is_some_and(|l| l.written != 0);
+        if written
+            && self.collect(m, device, false) > 0
+            && let Some(d) = m.disk_mut(device)
+        {
+            d.dirty = false;
+        }
+        None
+    }
+
     /// Queue the tracks the emulated drive wrote since the last call. With `all`
     /// false the track the head is still writing stays until the head leaves it or
     /// the write ends (a later call picks it up). Returns the number queued.
@@ -530,5 +811,141 @@ impl LiveDisk {
             n += 1;
         }
         n
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Feed a level timeline (start ms, blocked) sampled every 50 ms up to `end_ms`.
+    fn run(s: &mut Sensor, steps: &[(u64, bool)], end_ms: u64) -> Vec<(u64, SensorEvent)> {
+        let mut out = Vec::new();
+        let mut t = 0;
+        while t <= end_ms {
+            let level = steps
+                .iter()
+                .rev()
+                .find(|(at, _)| *at <= t)
+                .is_some_and(|s| s.1);
+            if let Some(e) = s.feed(level, Duration::from_millis(t)) {
+                out.push((t, e));
+            }
+            t += 50;
+        }
+        out
+    }
+
+    fn kinds(ev: &[(u64, SensorEvent)]) -> Vec<SensorEvent> {
+        ev.iter().map(|e| e.1).collect()
+    }
+
+    #[test]
+    fn swap_of_unprotected_disks_like_measured() {
+        // KC's JA-551, motor off: jacket out 29.03-29.47 s, in 31.73-32.92 s.
+        let mut s = Sensor::new(true, false);
+        let ev = run(
+            &mut s,
+            &[
+                (0, false),
+                (29_034, true),
+                (29_466, false),
+                (31_726, true),
+                (32_921, false),
+            ],
+            40_000,
+        );
+        assert_eq!(
+            kinds(&ev),
+            [
+                SensorEvent::Removed,
+                SensorEvent::Inserted { protected: false }
+            ]
+        );
+        // Removal reported while the jacket passes, insertion once the notch is there.
+        assert!(ev[0].0 < 29_466 && ev[1].0 >= 32_921, "{ev:?}");
+    }
+
+    #[test]
+    fn slow_two_second_jackets_still_pair_up() {
+        // Motor on, before the strap was cut: 2.1 s and 1.6 s jacket passes.
+        let mut s = Sensor::new(true, false);
+        let ev = run(
+            &mut s,
+            &[
+                (0, false),
+                (18_523, true),
+                (20_591, false),
+                (23_374, true),
+                (24_992, false),
+            ],
+            30_000,
+        );
+        assert_eq!(
+            kinds(&ev),
+            [
+                SensorEvent::Removed,
+                SensorEvent::Inserted { protected: false }
+            ]
+        );
+    }
+
+    #[test]
+    fn protected_disks_in_and_out() {
+        let mut s = Sensor::new(false, false);
+        // A protected disk goes in: blocked for good.
+        let ev = run(&mut s, &[(0, false), (1_000, true)], 10_000);
+        assert_eq!(kinds(&ev), [SensorEvent::Inserted { protected: true }]);
+        // Still blocked = still in; then taken out: light again.
+        let mut ev = Vec::new();
+        for t in (10_050..13_000).step_by(50) {
+            if let Some(e) = s.feed(t < 11_000, Duration::from_millis(t)) {
+                ev.push(e);
+            }
+        }
+        assert_eq!(ev, [SensorEvent::Removed]);
+    }
+
+    #[test]
+    fn very_slow_insertion_is_corrected_to_unprotected() {
+        let mut s = Sensor::new(false, false);
+        let ev = run(&mut s, &[(0, false), (1_000, true), (5_000, false)], 8_000);
+        assert_eq!(
+            kinds(&ev),
+            [
+                SensorEvent::Inserted { protected: true },
+                SensorEvent::Unprotected
+            ]
+        );
+    }
+
+    #[test]
+    fn glitches_shorter_than_the_debounce_are_ignored() {
+        let mut s = Sensor::new(true, false);
+        let mut ev = Vec::new();
+        for (t, l) in [
+            (0, false),
+            (50, true),
+            (60, false),
+            (100, false),
+            (150, false),
+        ] {
+            ev.extend(s.feed(l, Duration::from_millis(t)));
+        }
+        assert!(ev.is_empty(), "{ev:?}");
+    }
+
+    #[test]
+    fn removal_and_protected_insertion_without_a_gap() {
+        // Unprotected disk out, protected one in right away: the barrier never clears.
+        let mut s = Sensor::new(true, false);
+        let ev = run(&mut s, &[(0, false), (1_000, true)], 9_000);
+        assert_eq!(
+            kinds(&ev),
+            [
+                SensorEvent::Removed,
+                SensorEvent::Inserted { protected: true }
+            ]
+        );
     }
 }

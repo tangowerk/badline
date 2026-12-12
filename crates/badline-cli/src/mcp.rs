@@ -599,7 +599,7 @@ impl State {
         let Mach::C64(m) = &mut self.m else { return };
         for (i, l) in self.live.iter().enumerate() {
             if let Some(l) = l {
-                l.collect(m, 8 + i as u8, false);
+                l.pump(m, 8 + i as u8);
             }
         }
     }

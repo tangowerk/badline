@@ -242,6 +242,24 @@ impl Unit {
         Ok(())
     }
 
+    /// The drive's sensors with its motor off: (/WRPROT pin 28, pin 34) levels, true
+    /// = high. Selects the drive only for the reading (the LED stays dark).
+    pub fn sense(&mut self, sel: DriveSel) -> Result<(bool, bool), Error> {
+        self.cmd(&[cmd::SET_BUS_TYPE, 3, if sel.shugart { 2 } else { 1 }])?;
+        self.cmd(&[cmd::SELECT, 3, sel.unit])?;
+        let r = (|| {
+            let mut v = [0u8];
+            self.cmd(&[cmd::GET_PIN, 3, 28])?;
+            self.port.read_exact(&mut v, TIMEOUT)?;
+            let p28 = v[0] != 0;
+            self.cmd(&[cmd::GET_PIN, 3, 34])?;
+            self.port.read_exact(&mut v, TIMEOUT)?;
+            Ok((p28, v[0] != 0))
+        })();
+        let _ = self.cmd(&[cmd::DESELECT, 2]);
+        r
+    }
+
     /// Select a drive, set its bus and start its motor; the returned guard stops
     /// the motor and deselects when dropped.
     pub fn drive(&mut self, sel: DriveSel) -> Result<Drive<'_>, Error> {

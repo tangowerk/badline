@@ -1273,6 +1273,17 @@ fn c64(
                     eprintln!("{note}");
                 }
             }
+            if let Some(live) = LIVE.lock().unwrap().as_ref() {
+                match live.pump(&mut m, device) {
+                    Some(badline_cli::gw::live::Change::Removed) => {
+                        eprintln!("real disk taken out")
+                    }
+                    Some(badline_cli::gw::live::Change::Inserted) => {
+                        eprintln!("real disk in")
+                    }
+                    None => {}
+                }
+            }
             if let Some(w) = &mut wic {
                 // Network answers take real time; the run waits for them (at full
                 // speed a C64 program's timeout would expire first).

@@ -365,6 +365,7 @@ impl Ui {
         if d.mode == DriveMode::True1541 {
             let label = match &d.live {
                 Some(l) if l.inserted => "in use".to_string(),
+                Some(l) if !l.present => "no disk in it".to_string(),
                 Some(l) if l.total > 0 => format!("reading {}/{}", l.read, l.total),
                 Some(_) => "starting …".to_string(),
                 None => String::new(),
@@ -373,7 +374,8 @@ impl Ui {
                 "Real disk (Greaseweazle)",
                 "Uses the disk in a drive on a Greaseweazle USB adapter as this drive's \
                  disk: it is read completely first (the C64 keeps running), then goes \
-                 into the drive; everything the C64 writes goes back onto the disk.",
+                 into the drive; everything the C64 writes goes back onto the disk. \
+                 Changing the disk in the real drive changes it here too.",
                 &label,
             ) {
                 self.guarded(st, &[dev], false, false, Pending::Emu(Cmd::InsertLive(dev)));
@@ -381,6 +383,8 @@ impl Ui {
             if let Some(l) = &d.live {
                 let mut info = if l.inserted {
                     format!("in the drive, {} positions", l.total)
+                } else if !l.present {
+                    "taken out – put a disk into the real drive".to_string()
                 } else {
                     format!("reading {}/{} positions", l.read, l.total)
                 };
