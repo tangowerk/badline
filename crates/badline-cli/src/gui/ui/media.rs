@@ -353,10 +353,48 @@ impl Ui {
         if r.go(
             "Disk",
             "Choose a disk image (or, on the virtual drive, a folder).",
-            &disk_name(d.media.as_deref(), d.has_disk),
+            &if d.live.is_some() {
+                "real disk".to_string()
+            } else {
+                disk_name(d.media.as_deref(), d.has_disk)
+            },
         ) {
             self.browser.refresh();
             menu.open(Sub::Pick(dev));
+        }
+        if d.mode == DriveMode::True1541 {
+            let label = match &d.live {
+                Some(l) if l.inserted => "in use".to_string(),
+                Some(l) if l.total > 0 => format!("reading {}/{}", l.read, l.total),
+                Some(_) => "starting …".to_string(),
+                None => String::new(),
+            };
+            if r.action(
+                "Real disk (Greaseweazle)",
+                "Uses the disk in a drive on a Greaseweazle USB adapter as this drive's \
+                 disk: it is read completely first (the C64 keeps running), then goes \
+                 into the drive; everything the C64 writes goes back onto the disk.",
+                &label,
+            ) {
+                self.guarded(st, &[dev], false, false, Pending::Emu(Cmd::InsertLive(dev)));
+            }
+            if let Some(l) = &d.live {
+                let mut info = if l.inserted {
+                    format!("in the drive, {} positions", l.total)
+                } else {
+                    format!("reading {}/{} positions", l.read, l.total)
+                };
+                if l.writes_pending > 0 {
+                    info += &format!(", writing {}", l.writes_pending);
+                }
+                if l.writes_done > 0 {
+                    info += &format!(", {} written", l.writes_done);
+                }
+                r.info("Real disk", &info);
+                if let Some(e) = l.error.as_ref().or(l.write_errors.last()) {
+                    r.info_color("Problem", e, th::warn());
+                }
+            }
         }
         if let Some((pos, n)) = d.set
             && r.action(

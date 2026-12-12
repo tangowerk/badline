@@ -8,6 +8,7 @@
 //! cylinder n is whole track n + 1. All I/O stays here – the core only gets
 //! finished [`FluxTrack`]s.
 
+pub mod live;
 pub mod port;
 
 use badline_core::media::{Disk, FluxTrack, HALF_TRACKS, d64, speed_zone};
@@ -24,10 +25,12 @@ mod cmd {
     pub const HEAD: u8 = 3;
     pub const MOTOR: u8 = 6;
     pub const READ_FLUX: u8 = 7;
+    pub const WRITE_FLUX: u8 = 8;
     pub const GET_FLUX_STATUS: u8 = 9;
     pub const SELECT: u8 = 12;
     pub const DESELECT: u8 = 13;
     pub const SET_BUS_TYPE: u8 = 14;
+    pub const ERASE_FLUX: u8 = 17;
     pub const GET_PIN: u8 = 20;
 }
 
@@ -56,6 +59,8 @@ fn ack_str(code: u8) -> &'static str {
 }
 
 const ACK_FLUX_OVERFLOW: u8 = 4;
+const ACK_FLUX_UNDERFLOW: u8 = 5;
+pub const ACK_WRPROT: u8 = 6;
 
 /// A failed command: the firmware's answer code (0 = transport problem).
 #[derive(Debug)]
@@ -302,6 +307,41 @@ impl Drive<'_> {
         }
     }
 
+    /// Write flux intervals (sample ticks) from the index pulse to the next one.
+    pub fn write_flux(&mut self, intervals: &[u64]) -> Result<(), Error> {
+        let data = encode_flux(intervals, self.unit.info.sample_freq);
+        let mut tries = 0;
+        loop {
+            match self.write_flux_once(&data) {
+                Err(e) if e.ack == ACK_FLUX_UNDERFLOW && tries < 5 => tries += 1,
+                r => return r,
+            }
+        }
+    }
+
+    fn write_flux_once(&mut self, data: &[u8]) -> Result<(), Error> {
+        // Cue at index, terminate at index: exactly one revolution.
+        self.unit.cmd(&[cmd::WRITE_FLUX, 4, 1, 1])?;
+        self.unit.port.write_all(data)?;
+        let mut sync = [0u8];
+        self.unit
+            .port
+            .read_exact(&mut sync, Duration::from_secs(10))?;
+        self.unit.cmd(&[cmd::GET_FLUX_STATUS, 2])
+    }
+
+    /// Erase the current track for `ticks` sample ticks (a bit over one revolution).
+    pub fn erase(&mut self, ticks: u32) -> Result<(), Error> {
+        let mut c = vec![cmd::ERASE_FLUX, 6];
+        c.extend_from_slice(&ticks.to_le_bytes());
+        self.unit.cmd(&c)?;
+        let mut sync = [0u8];
+        self.unit
+            .port
+            .read_exact(&mut sync, Duration::from_secs(10))?;
+        self.unit.cmd(&[cmd::GET_FLUX_STATUS, 2])
+    }
+
     fn read_flux_once(&mut self, revs: u16) -> Result<Flux, Error> {
         let mut c = vec![cmd::READ_FLUX, 8];
         c.extend_from_slice(&0u32.to_le_bytes()); // ticks: 0 = until the index count
@@ -414,6 +454,70 @@ pub fn decode_flux(data: &[u8]) -> Result<(Vec<u64>, Vec<u64>), String> {
         }
     }
     Ok((flux, index))
+}
+
+/// Encode flux intervals for WriteFlux (the inverse of [`decode_flux`], as the host
+/// tools write it): long gaps (> 150 µs) become a Space plus an "astable" no-flux
+/// run, a sacrificial last interval makes sure the real last one is written in full.
+pub fn encode_flux(intervals: &[u64], freq: u32) -> Vec<u8> {
+    let nfa_thresh = (150e-6 * freq as f64).round() as u64;
+    let nfa_period = (1.25e-6 * freq as f64).round() as u64;
+    let dummy = (100e-6 * freq as f64).round() as u64;
+    let mut d = Vec::with_capacity(intervals.len() + 16);
+    let put28 = |d: &mut Vec<u8>, x: u64| {
+        d.push(1 | ((x << 1) & 255) as u8);
+        d.push(1 | ((x >> 6) & 255) as u8);
+        d.push(1 | ((x >> 13) & 255) as u8);
+        d.push(1 | ((x >> 20) & 255) as u8);
+    };
+    for &v in intervals.iter().chain(std::iter::once(&dummy)) {
+        if v == 0 {
+            continue;
+        } else if v < 250 {
+            d.push(v as u8);
+        } else if v > nfa_thresh {
+            d.push(255);
+            d.push(OP_SPACE);
+            put28(&mut d, v);
+            d.push(255);
+            d.push(OP_ASTABLE);
+            put28(&mut d, nfa_period);
+        } else {
+            let high = (v - 250) / 255;
+            if high < 5 {
+                d.push(250 + high as u8);
+                d.push(1 + ((v - 250) % 255) as u8);
+            } else {
+                d.push(255);
+                d.push(OP_SPACE);
+                put28(&mut d, v - 249);
+                d.push(249);
+            }
+        }
+    }
+    d.push(0);
+    d
+}
+
+/// A badline half-track as write intervals for one revolution of `rev` sample
+/// ticks (the drive's measured revolution, so the track fills the circle): the gap
+/// from the index to the first transition, between transitions, and from the last
+/// one to the end. `None` for a track without flux (erase it instead).
+pub fn track_intervals(t: &FluxTrack, rev: u64) -> Option<Vec<u64>> {
+    use badline_core::media::REV;
+    if t.flux.is_empty() {
+        return None;
+    }
+    let at = |a: u32| a as u64 * rev / REV as u64;
+    let mut out = Vec::with_capacity(t.flux.len() + 1);
+    let mut last = 0;
+    for &a in t.flux.iter() {
+        let x = at(a);
+        out.push(x - last);
+        last = x;
+    }
+    out.push(rev - last);
+    Some(out)
 }
 
 /// What to read from a C64 disk.
@@ -607,6 +711,36 @@ mod tests {
             .collect();
         assert_eq!(flux, abs);
         assert_eq!(index, vec![abs[1] + 3, abs[7]]);
+    }
+
+    #[test]
+    fn encode_is_the_inverse_of_decode() {
+        let iv = [5u64, 249, 250, 251, 1000, 1524, 1525, 9000, 7];
+        let freq = 72_000_000;
+        let (flux, _) = decode_flux(&encode_flux(&iv, freq)).unwrap();
+        let mut t = 0;
+        let abs: Vec<u64> = iv
+            .iter()
+            .chain(std::iter::once(&7200)) // the sacrificial last interval
+            .map(|v| {
+                t += v;
+                t
+            })
+            .collect();
+        assert_eq!(flux, abs);
+    }
+
+    #[test]
+    fn track_intervals_fill_the_revolution() {
+        use badline_core::media::REV;
+        let t = FluxTrack {
+            flux: vec![REV / 4, REV / 2, REV - 1].into(),
+            cells: 0,
+        };
+        let iv = track_intervals(&t, 14_400_000).unwrap();
+        assert_eq!(iv.iter().sum::<u64>(), 14_400_000);
+        assert_eq!(iv[0], 3_600_000);
+        assert!(track_intervals(&FluxTrack::default(), 1).is_none());
     }
 
     #[test]

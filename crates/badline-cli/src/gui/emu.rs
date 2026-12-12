@@ -139,6 +139,8 @@ pub struct DriveStatus {
     pub listing: Option<Listing>,
     /// Disk set (#74, drive 8): position of the disk inside and the set's size.
     pub set: Option<(usize, usize)>,
+    /// The disk is a real one in a Greaseweazle drive (#70): its progress.
+    pub live: Option<crate::gw::live::Status>,
 }
 
 impl DriveStatus {
@@ -485,6 +487,8 @@ pub enum Cmd {
     },
     /// Put an image (or, for a virtual drive, a folder) into a drive, no reset.
     Insert(u8, PathBuf),
+    /// Insert the real disk from the Greaseweazle drive (#70).
+    InsertLive(u8),
     Eject(u8),
     /// Pull the cartridge out (power cycle without it).
     EjectCart,
@@ -779,6 +783,10 @@ pub struct Emu {
     joy: [u8; 2],
     /// File behind each drive's medium (image or host folder).
     media: [Option<PathBuf>; 2],
+    /// Real disks in a Greaseweazle drive (#70) per slot.
+    live: [Option<crate::gw::live::LiveDisk>; 2],
+    /// A released real disk still writing back (the next one waits for it).
+    live_finish: Option<std::thread::JoinHandle<()>>,
     /// Disk set of drive 8 (#74): its images in order (empty = no set).
     disk_set: Vec<PathBuf>,
     set_watch: crate::diskset::Watcher,
@@ -955,6 +963,8 @@ impl Emu {
             keys: ([0; 8], false),
             joy: [0; 2],
             media: [None, None],
+            live: [None, None],
+            live_finish: None,
             disk_set: Vec::new(),
             set_watch: Default::default(),
             pen: None,
@@ -1035,8 +1045,19 @@ impl Emu {
     pub fn run(mut self, rx: Receiver<Cmd>) {
         self.run_loop(&rx);
         self.leave_setup();
-        // Host-folder writes still pending reach the disk.
+        // Host-folder writes still pending reach the disk, and so do tracks written
+        // to a real disk (#70).
         self.apply_host_changes();
+        for dev in 8..=9 {
+            if self.live[(dev - 8) as usize].is_some() {
+                self.release_live(dev, true);
+                // Not into the resume state: the disk belongs to the real drive.
+                self.c64.attach_disk(dev, None);
+            }
+        }
+        if let Some(t) = self.live_finish.take() {
+            let _ = t.join();
+        }
         if self.setup.resume {
             if let Err(e) = self.save_state(true) {
                 eprintln!("resume state: {e}");
@@ -1318,6 +1339,7 @@ impl Emu {
 
     /// Run up to `max` cycles, stopping early at the end of a frame.
     fn run_chunk(&mut self, max: u64) {
+        self.pump_live();
         if self.c64.lightpen() != self.pen {
             self.c64.set_lightpen(self.pen);
         }
@@ -1914,6 +1936,11 @@ impl Emu {
                 d.rpm = drv.bus.mech.rpm();
                 d.modified = drv.bus.mech.modified();
                 d.write_protect = drv.bus.mech.disk.as_ref().is_some_and(|d| d.write_protect);
+                if let Some(l) = &self.live[i] {
+                    // Writes go to the real disk by themselves.
+                    d.live = Some(l.status());
+                    d.modified = false;
+                }
             } else if let Some(v) = self.c64.vdrive(dev) {
                 d.vdrive = Some((v.dos.storage.describe(), v.dos.status_text()));
                 d.traps = v.traps;
@@ -2345,6 +2372,7 @@ impl Emu {
             Cmd::Insert(dev, path) => self
                 .insert(dev, &path)
                 .map_err(|e| format!("{}: {e}", super::show_path(&path))),
+            Cmd::InsertLive(dev) => self.insert_live(dev).map_err(|e| format!("real disk: {e}")),
             Cmd::Eject(dev) => {
                 self.eject(dev);
                 Ok(())
@@ -3111,6 +3139,7 @@ impl Emu {
 
     fn insert(&mut self, dev: u8, path: &Path) -> Result<(), String> {
         let i = (dev - 8) as usize;
+        self.release_live(dev, false);
         if self.c64.vdrive(dev).is_some() {
             self.apply_host_changes();
             let storage = util::vdrive_storage(path, false)?;
@@ -3198,8 +3227,129 @@ impl Emu {
         }
     }
 
+    /// The real disk from the Greaseweazle drive for the true drive `dev` (#70).
+    /// The worker reads all of it while the emulation runs on; `pump_live` puts it
+    /// into the drive once it is complete, so the emulation never waits for the
+    /// real drive.
+    fn insert_live(&mut self, dev: u8) -> Result<(), String> {
+        let i = (dev - 8) as usize;
+        if self.c64.drive(dev).is_none() {
+            return Err(format!("drive {dev} must be the 1541-II (true drive)"));
+        }
+        self.release_live(dev, false);
+        if self.live.iter().any(|l| l.is_some()) {
+            return Err("the Greaseweazle already serves the other drive".into());
+        }
+        if self
+            .c64
+            .drive(dev)
+            .is_some_and(|d| d.bus.mech.disk.is_some())
+        {
+            self.c64.insert_disk(dev, None);
+        }
+        let sel = crate::gw::DriveSel::parse("A")?;
+        self.live[i] = Some(crate::gw::live::LiveDisk::open(
+            None,
+            sel,
+            None,
+            self.live_finish.take(),
+        ));
+        self.media[i] = None;
+        self.listings[i] = Some(Listing {
+            note: Some("reading the real disk …".into()),
+            ..Listing::default()
+        });
+        Ok(())
+    }
+
+    /// Real disks: into the drive once read completely, written tracks to their
+    /// writers. Never waits for the real drive.
+    fn pump_live(&mut self) {
+        for i in 0..2 {
+            let dev = 8 + i as u8;
+            let Some(live) = &self.live[i] else { continue };
+            let st = live.status();
+            if !st.inserted {
+                if let Some(e) = st.error {
+                    self.shared.notice(format!("drive {dev}: real disk – {e}"));
+                    self.release_live(dev, false);
+                    self.listings[i] = None;
+                } else if let Some(disk) = live.take_disk() {
+                    self.c64.insert_disk(dev, Some(disk));
+                    self.shared.notice(format!(
+                        "drive {dev}: real disk in ({} TPI drive{})",
+                        if st.tpi96 == Some(true) { 96 } else { 48 },
+                        if st.write_protect {
+                            ", write protected"
+                        } else {
+                            ""
+                        }
+                    ));
+                    self.list(dev);
+                }
+                continue;
+            }
+            let written = self
+                .c64
+                .drive(dev)
+                .and_then(|d| d.bus.mech.disk.as_ref())
+                .and_then(|d| d.live.as_ref())
+                .is_some_and(|l| l.written != 0);
+            if written
+                && live.collect(&mut self.c64, dev, false) > 0
+                && let Some(d) = self.c64.disk_mut(dev)
+            {
+                d.dirty = false;
+            }
+        }
+    }
+
+    /// Take a real disk's link away (eject, other disk, quit). Everything written
+    /// goes to the disk: in the background (`wait` false – the emulation runs on),
+    /// or right here (quit).
+    fn release_live(&mut self, dev: u8, wait: bool) {
+        let i = (dev - 8) as usize;
+        let Some(live) = self.live[i].take() else {
+            return;
+        };
+        let n = if live.status().inserted {
+            live.collect(&mut self.c64, dev, true)
+        } else {
+            0
+        };
+        if wait {
+            if let Some(t) = self.live_finish.take() {
+                let _ = t.join();
+            }
+            live.flush();
+            let st = live.status();
+            if let Some(e) = st.write_errors.last().or(st.error.as_ref()) {
+                eprintln!("drive {dev}: real disk – {e}");
+            }
+            return;
+        }
+        if n > 0 || live.status().writes_pending > 0 {
+            self.shared.notice(format!(
+                "drive {dev}: real disk out – writing back in the background"
+            ));
+        }
+        let prev = self.live_finish.take();
+        self.live_finish = std::thread::Builder::new()
+            .name("greaseweazle-release".into())
+            .spawn(move || {
+                if let Some(t) = prev {
+                    let _ = t.join();
+                }
+                if let Some(t) = live.finish_in_background() {
+                    let _ = t.join();
+                }
+            })
+            .ok();
+    }
+
     fn eject(&mut self, dev: u8) {
         let i = (dev - 8) as usize;
+        self.release_live(dev, false);
         if self.c64.drive(dev).is_some() {
             self.c64.insert_disk(dev, None);
         } else if self.c64.vdrive(dev).is_some() {
@@ -3216,6 +3366,11 @@ impl Emu {
     /// protection, half tracks, bad GCR) is saved as a G64 next to it.
     fn save(&mut self, dev: u8) -> Result<(), String> {
         let i = (dev - 8) as usize;
+        if self.live[i].is_some() {
+            return Err(format!(
+                "drive {dev}: a real disk is written as the C64 writes"
+            ));
+        }
         let path = self.media[i]
             .clone()
             .ok_or(format!("drive {dev}: no file to save to"))?;

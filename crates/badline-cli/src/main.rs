@@ -1111,6 +1111,33 @@ fn run(
     Ok(())
 }
 
+/// The live Greaseweazle disk of a `c64 --disk gw` run (written tracks go back at
+/// the end).
+static LIVE: std::sync::Mutex<Option<badline_cli::gw::live::LiveDisk>> =
+    std::sync::Mutex::new(None);
+
+/// `--disk gw[:<drive>[:<tpi>]]` = the real disk in a Greaseweazle drive (drive A
+/// by default, track pitch from the disk unless 48/96 is given).
+#[allow(clippy::type_complexity)]
+fn gw_spec(p: &Path) -> Option<Result<(badline_cli::gw::DriveSel, Option<bool>), String>> {
+    let s = p.to_str()?;
+    let rest = s.strip_prefix("gw")?;
+    if !(rest.is_empty() || rest.starts_with(':')) || p.exists() {
+        return None;
+    }
+    let mut parts = rest.split(':').skip(1);
+    Some((|| {
+        let sel = badline_cli::gw::DriveSel::parse(parts.next().unwrap_or("A"))?;
+        let tpi = match parts.next() {
+            None | Some("") | Some("auto") => None,
+            Some("48") => Some(false),
+            Some("96") => Some(true),
+            Some(t) => return Err(format!("--disk gw: track pitch {t:?} (48, 96 or auto)")),
+        };
+        Ok((sel, tpi))
+    })())
+}
+
 struct DiskOpts {
     disk: Option<PathBuf>,
     vdrive: bool,
@@ -1316,6 +1343,22 @@ fn c64(
             data.len().div_ceil(1024)
         );
     }
+    if let Some(live) = LIVE.lock().unwrap().take() {
+        m.run_cycles(3_000_000); // let the drive finish writing and stop
+        let n = live.collect(&mut m, device, true);
+        if n > 0 {
+            eprintln!("writing {n} track(s) back to the real disk …");
+        }
+        live.flush();
+        let st = live.status();
+        for e in &st.write_errors {
+            eprintln!("real disk: {e}");
+        }
+        if let Some(e) = &st.error {
+            eprintln!("real disk: {e}");
+        }
+        eprintln!("real disk: {} track(s) written", st.writes_done);
+    }
     if let Some(path) = &disk.save_disk {
         if path.exists() && disk.disk.as_deref().is_some_and(|d| d == path) {
             return Err("--save-disk must not overwrite the inserted image".into());
@@ -1437,7 +1480,23 @@ fn boot_c64(
             m.screen_text().join("\n")
         ));
     }
-    if let Some(path) = disk.disk.as_ref().filter(|_| !virtual_drive) {
+    if let Some(spec) = disk.disk.as_ref().and_then(|p| gw_spec(p)) {
+        let (sel, tpi) = spec?;
+        let live = badline_cli::gw::live::LiveDisk::open(None, sel, tpi, None);
+        let image = live.wait_disk(|n, total| eprint!("\rreading the real disk: {n}/{total}"))?;
+        let st = live.status();
+        eprintln!(
+            "\rdisk: real disk in the Greaseweazle drive (drive {device}, {} TPI{})",
+            if st.tpi96 == Some(true) { 96 } else { 48 },
+            if st.write_protect {
+                ", write protected"
+            } else {
+                ""
+            }
+        );
+        m.attach_disk(device, Some(image));
+        *LIVE.lock().unwrap() = Some(live);
+    } else if let Some(path) = disk.disk.as_ref().filter(|_| !virtual_drive) {
         let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut image = badline_core::media::Disk::from_image(&data)
             .map_err(|e| format!("{}: {e}", path.display()))?;

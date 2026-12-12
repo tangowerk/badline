@@ -419,6 +419,11 @@ impl Mechanics {
         self.writing || self.disk.as_ref().is_some_and(|d| d.dirty)
     }
 
+    /// Whether the head is writing right now (the arc so far is not spliced in yet).
+    pub fn writing(&self) -> bool {
+        self.writing
+    }
+
     /// Whether a disk change sequence is running.
     pub fn changing(&self) -> bool {
         self.change != Change::Idle
@@ -445,6 +450,9 @@ impl Mechanics {
             t.replace(start, end, &self.wflux);
             t.cells = REV / (4 * self.wperiod as u32);
             d.dirty = true;
+            if let Some(live) = d.live.as_mut() {
+                live.written |= 1u128 << self.half_track;
+            }
         }
         self.wflux.clear();
         self.wstart = self.angle;
@@ -481,7 +489,14 @@ impl Mechanics {
     }
 
     /// Track under the head changed: find the next transition after the current angle.
+    /// A live disk fetches the track first if the head lands on it for the first time.
     fn retrack(&mut self) {
+        let half = self.half_track as usize;
+        if let Some(d) = self.disk.as_deref_mut()
+            && d.pending(half)
+        {
+            d.fetch(half);
+        }
         let angle = self.angle;
         let i = self.flux().partition_point(|&a| a <= angle);
         self.seek(i);

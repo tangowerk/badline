@@ -191,6 +191,48 @@ impl FluxTrack {
     }
 }
 
+/// Where the tracks of a live disk come from (a real disk in a host drive, #70):
+/// the host implements it, the core asks for a track when the head first lands on
+/// it. `fetch` may block (the emulation waits); it must return the same data on
+/// every call for the same position, so the machine behaves exactly as if the whole
+/// disk had been there from the start (determinism).
+pub trait TrackSource: Send + Sync {
+    /// The track at half-track position `half` (`None` = nothing readable there).
+    fn fetch(&self, half: usize) -> Option<FluxTrack>;
+}
+
+/// Live link of a [`Disk`] to its [`TrackSource`]: positions not read yet and
+/// positions written since the host last collected them. Host-side only – not part
+/// of savestates (a loaded state has a plain disk with the tracks read so far).
+#[derive(Clone)]
+pub struct Live {
+    pub source: Arc<dyn TrackSource>,
+    /// Bit n: half-track n still has to be fetched.
+    pub pending: u128,
+    /// Bit n: half-track n was written (set when a written arc is spliced in).
+    pub written: u128,
+}
+
+impl std::fmt::Debug for Live {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "Live {{ pending: {:#x}, written: {:#x} }}",
+            self.pending, self.written
+        )
+    }
+}
+
+impl PartialEq for Live {
+    fn eq(&self, o: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &o.source)
+            && self.pending == o.pending
+            && self.written == o.written
+    }
+}
+
+impl Eq for Live {}
+
 /// A disk at flux level.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disk {
@@ -199,6 +241,8 @@ pub struct Disk {
     pub write_protect: bool,
     /// Written since insert (or since the flag was last cleared by the host).
     pub dirty: bool,
+    /// Live link to a real disk (tracks fetched on demand, writes collected).
+    pub live: Option<Live>,
 }
 
 impl Disk {
@@ -208,6 +252,51 @@ impl Disk {
             tracks: vec![FluxTrack::default(); HALF_TRACKS],
             write_protect: false,
             dirty: false,
+            live: None,
+        }
+    }
+
+    /// A live disk: every position in `pending` comes from `source` when the head
+    /// first lands on it.
+    pub fn live(source: Arc<dyn TrackSource>, pending: u128, write_protect: bool) -> Self {
+        Disk {
+            write_protect,
+            live: Some(Live {
+                source,
+                pending,
+                written: 0,
+            }),
+            ..Disk::blank()
+        }
+    }
+
+    /// Fetch half-track `half` from the live source if it has not been yet.
+    #[cold]
+    pub fn fetch(&mut self, half: usize) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if half >= HALF_TRACKS || live.pending >> half & 1 == 0 {
+            return;
+        }
+        live.pending &= !(1u128 << half);
+        if let Some(t) = live.source.fetch(half) {
+            self.tracks[half] = t;
+        }
+    }
+
+    /// Whether half-track `half` still waits for its live fetch.
+    #[inline]
+    pub fn pending(&self, half: usize) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|l| l.pending >> half & 1 != 0)
+    }
+
+    /// Fetch every position still pending (before export, or to finish a live disk).
+    pub fn fetch_all(&mut self) {
+        for half in 0..HALF_TRACKS {
+            self.fetch(half);
         }
     }
 
@@ -270,11 +359,25 @@ impl crate::state::Blank for FluxTrack {
     }
 }
 
-crate::fields!(Disk {
-    tracks,
-    write_protect,
-    dirty
-});
+// Hand-written: the live link is host state and never saved (a loaded disk is
+// plain), so the layout stays the one of `fields!(Disk { tracks, write_protect,
+// dirty })`.
+impl crate::state::Field for Disk {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        let Disk {
+            tracks,
+            write_protect,
+            dirty,
+            live,
+        } = self;
+        crate::state::Field::field(tracks, s);
+        crate::state::Field::field(write_protect, s);
+        crate::state::Field::field(dirty, s);
+        if s.loading() {
+            *live = None;
+        }
+    }
+}
 
 impl crate::state::Blank for Disk {
     fn blank() -> Self {
@@ -282,6 +385,7 @@ impl crate::state::Blank for Disk {
             tracks: Vec::new(),
             write_protect: false,
             dirty: false,
+            live: None,
         }
     }
 }
