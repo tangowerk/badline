@@ -184,6 +184,9 @@ pub struct State {
     wic: crate::wic64_net::NetWic64,
     /// Debug API (#134): watchpoints, raster breakpoints, conditions, history.
     dbg: badline_core::c64::debug::Debugger,
+    /// Real disks in a Greaseweazle drive per drive slot (#70, headless only –
+    /// the GUI keeps its own).
+    live: [Option<crate::gw::live::LiveDisk>; 2],
 }
 
 /// An in-memory savestate with the host directories its virtual drives write back to.
@@ -210,6 +213,7 @@ impl State {
             net: crate::modem_net::NetModem::new(Vec::new()),
             wic: crate::wic64_net::NetWic64::new(crate::wic64_net::Settings::generate()),
             dbg: Default::default(),
+            live: [None, None],
         }
     }
 
@@ -551,6 +555,55 @@ impl State {
     }
 
     /// Write pending host-directory changes of the virtual drives back to disk.
+    /// `disk path="gw"`: the real disk in the Greaseweazle drive (#70). Headless
+    /// the call reads all of it (~10-15 s) and inserts it; in the GUI the window
+    /// does that in the background (the emulation must never wait for the drive).
+    fn insert_real_disk(&mut self, device: u8) -> Result<String, String> {
+        if let Some(gui) = &self.gui {
+            gui(json!({ "real_disk": device }))?;
+            return Ok(format!(
+                "drive {device}: reading the real disk in the background – it goes into \
+                 the drive when complete (~15 s, see the MEDIA tab)\n"
+            ));
+        }
+        let slot = (device - 8) as usize;
+        if let Some(old) = self.live[slot].take() {
+            old.collect(self.m.c64()?, device, true);
+        }
+        if self.live.iter().any(|l| l.is_some()) {
+            return Err("the Greaseweazle already serves the other drive".into());
+        }
+        if self.m.c64()?.drive(device).is_none() {
+            self.attach_drive(device, None)?;
+        }
+        let sel = crate::gw::DriveSel::parse("A")?;
+        let live = crate::gw::live::LiveDisk::open(None, sel, None, None);
+        let disk = live.wait_disk(|_, _| {})?;
+        let st = live.status();
+        self.m.c64()?.insert_disk(device, Some(disk));
+        self.live[slot] = Some(live);
+        Ok(format!(
+            "drive {device}: real disk ({} positions, {} TPI drive{}) – writes go back to it\n",
+            st.total,
+            if st.tpi96 == Some(true) { 96 } else { 48 },
+            if st.write_protect {
+                ", write protected"
+            } else {
+                ""
+            }
+        ))
+    }
+
+    /// Hand tracks written to real disks to their writers (after every call).
+    fn sync_live(&mut self) {
+        let Mach::C64(m) = &mut self.m else { return };
+        for (i, l) in self.live.iter().enumerate() {
+            if let Some(l) = l {
+                l.collect(m, 8 + i as u8, false);
+            }
+        }
+    }
+
     fn sync_host_dirs(&mut self) -> Result<String, String> {
         let Mach::C64(m) = &mut self.m else {
             return Ok(String::new());
@@ -702,7 +755,9 @@ impl State {
     }
 
     fn call_tool(&mut self, name: &str, a: &Value) -> Result<String, String> {
-        self.call_tool_inner(name, a)
+        let r = self.call_tool_inner(name, a);
+        self.sync_live();
+        r
     }
 
     fn call_tool_inner(&mut self, name: &str, a: &Value) -> Result<String, String> {
@@ -1770,6 +1825,16 @@ impl State {
                     .map(|p| p.to_string_lossy().into_owned());
                 let path = resolved.as_deref();
                 let traps = a.get("traps").and_then(Value::as_bool);
+                // A real disk leaves the drive: what was written goes back first.
+                if (flag("eject") || flag("remove_drive") || path.is_some())
+                    && let Some(live) = self.live[(device - 8) as usize].take()
+                {
+                    live.collect(self.m.c64()?, device, true);
+                    live.flush();
+                    if let Some(e) = live.status().write_errors.last() {
+                        out.push_str(&format!("real disk: {e}\n"));
+                    }
+                }
                 let want_vdrive = flag("vdrive")
                     || path.is_some_and(|p| std::path::Path::new(p).is_dir())
                     || (traps.is_some() && self.m.c64()?.vdrive(device).is_some());
@@ -1794,6 +1859,8 @@ impl State {
                         v.dos.storage = badline_core::vdrive::Storage::Empty;
                     }
                     out.push_str("disk ejected\n");
+                } else if path == Some("gw") && !std::path::Path::new("gw").exists() {
+                    out.push_str(&self.insert_real_disk(device)?);
                 } else if let Some(path) = path {
                     let dos = a.get("dos").and_then(Value::as_str);
                     out.push_str(&self.insert_disk(device, path, dos, flag("write_protect"))?);
@@ -2269,7 +2336,7 @@ fn tool_list(gui: bool) -> Value {
              "inputSchema":{"type":"object","properties":{}}}
         ));
         tools.as_array_mut().unwrap().push(json!(
-            {"name":"gui","description":"The window's own actions (badline --mcp), without simulated keys – for shows and automation. Any of: hotkey = an action id as in the [hotkeys] config (e.g. cycle_crt, scope, hitboxes, inspector, fullscreen, record, save_replay, degauss, mini_player, music_visuals, next_tune, pause, warp, screenshot); menu = a tab (media, music, machine, video, audio, input, states, system) or open/close; inspector = cpu, memory, graphics, cheats or close; crt = off, 1084s, tv, pvm, soft; rewind_seconds = rewind that much emulated time (2.5× real time, runs in the background); fullscreen, scope, spectrum, hitboxes, visuals, mini_player, status_line = true/false; notice = a text shown in the picture; video = start, stop or mark (a video like the record hotkey into the screenshot folder; video_window = true records the window as shown – menus, panels, CRT look – false the C64 picture alone, default from the VIDEO tab; mark writes the current recording time and label into <video>.marks.txt). Several keys in one call run in alphabetical key order – make separate calls when the order matters.",
+            {"name":"gui","description":"The window's own actions (badline --mcp), without simulated keys – for shows and automation. Any of: hotkey = an action id as in the [hotkeys] config (e.g. cycle_crt, scope, hitboxes, inspector, fullscreen, record, save_replay, degauss, mini_player, music_visuals, next_tune, pause, warp, screenshot); menu = a tab (media, music, machine, video, audio, input, states, system) or open/close; inspector = cpu, memory, graphics, cheats or close; crt = off, 1084s, tv, pvm, soft; rewind_seconds = rewind that much emulated time (2.5× real time, runs in the background); fullscreen, scope, spectrum, hitboxes, visuals, mini_player, status_line = true/false; notice = a text shown in the picture; real_disk = 8 or 9 (the real disk in a Greaseweazle drive for that true drive, read in the background, inserted when complete); video = start, stop or mark (a video like the record hotkey into the screenshot folder; video_window = true records the window as shown – menus, panels, CRT look – false the C64 picture alone, default from the VIDEO tab; mark writes the current recording time and label into <video>.marks.txt). Several keys in one call run in alphabetical key order – make separate calls when the order matters.",
              "inputSchema":{"type":"object","properties":{
                 "hotkey":{"type":"string"},"menu":{"type":"string"},"inspector":{"type":"string"},"crt":{"type":"string"},
                 "rewind_seconds":{"type":"number"},
@@ -2327,7 +2394,7 @@ fn all_tools() -> Value {
          "inputSchema":{"type":"object","properties":{"address":addr,"hex":{"type":"string"}},"required":["address","hex"]}},
         {"name":"read_memory","description":"Hex dump of memory (VICE monitor style), up to 4096 bytes. view: 'cpu' (default, current banking incl. ROM/I/O), 'ram' (C64: underlying RAM), 'drive8'/'drive9' (1541 CPU view: RAM, VIAs, DOS ROM).",
          "inputSchema":{"type":"object","properties":{"address":addr,"length":{"type":["string","integer"]},"view":{"type":"string","enum":["cpu","ram","drive8","drive9"]}},"required":["address"]}},
-        {"name":"disk","description":"C64 disk drives (devices 8/9): true-drive 1541 emulation or a virtual drive. vdrive=true (or a directory as path) attaches a virtual drive instead: DOS simulated at IEC byte level on a D64 (G64/SCP/P64 decoded to sectors) or a host directory (PRG/SEQ/USR files, written back after every call), KERNAL LOAD/SAVE trapped (instant) unless traps=false; no fast loaders. True drive: path = insert a .d64/.g64/.scp/.p64 (attaches a drive and boots its DOS if needed; path \"blank\" = unformatted disk; write_protect=true covers the notch); save = write the disk incl. everything the drive wrote to a new file (.d64 if every sector decodes cleanly, else .g64, or .scp/.p64 for the exact flux, .nib/.nbz for raw track reads; existing files only with overwrite=true); eject=true removes the disk; remove_drive=true unplugs the drive; dos 'ii' (1541-II, default) or 'original' attaches with that ROM; autoload=true types LOAD\"*\",<device>,1, waits for it and types RUN (programs that start themselves are fine). Mechanics: rpm (250-350, default 300), wobble/noise (seeded speed wobble and read noise, both on by default), seed. Always returns the drive state (disk, head track, motor, LED, drive PC).",
+        {"name":"disk","description":"C64 disk drives (devices 8/9): true-drive 1541 emulation or a virtual drive. vdrive=true (or a directory as path) attaches a virtual drive instead: DOS simulated at IEC byte level on a D64 (G64/SCP/P64 decoded to sectors) or a host directory (PRG/SEQ/USR files, written back after every call), KERNAL LOAD/SAVE trapped (instant) unless traps=false; no fast loaders. True drive: path = insert a .d64/.g64/.scp/.p64 (attaches a drive and boots its DOS if needed; path \"blank\" = unformatted disk; path \"gw\" = the real disk in a Greaseweazle drive, read completely first (headless the call waits ~15 s; in the GUI it is read in the background and goes in when complete), everything the C64 writes goes back onto it; write_protect=true covers the notch); save = write the disk incl. everything the drive wrote to a new file (.d64 if every sector decodes cleanly, else .g64, or .scp/.p64 for the exact flux, .nib/.nbz for raw track reads; existing files only with overwrite=true); eject=true removes the disk; remove_drive=true unplugs the drive; dos 'ii' (1541-II, default) or 'original' attaches with that ROM; autoload=true types LOAD\"*\",<device>,1, waits for it and types RUN (programs that start themselves are fine). Mechanics: rpm (250-350, default 300), wobble/noise (seeded speed wobble and read noise, both on by default), seed. Always returns the drive state (disk, head track, motor, LED, drive PC).",
          "inputSchema":{"type":"object","properties":{"device":{"type":"integer","enum":[8,9]},"path":{"type":"string"},"eject":{"type":"boolean"},"remove_drive":{"type":"boolean"},"dos":{"type":"string","enum":["ii","original"]},"autoload":{"type":"boolean"},"write_protect":{"type":"boolean"},"save":{"type":"string"},"overwrite":{"type":"boolean"},"rpm":{"type":"number"},"wobble":{"type":"boolean"},"noise":{"type":"boolean"},"seed":{"type":"integer"},"vdrive":{"type":"boolean"},"traps":{"type":"boolean"}}}},
         {"name":"state","description":"Savestates: action 'save' writes the whole machine (C64 incl. ROMs, RAM, all chips, drives with their disks, cartridge incl. flash, tape, virtual drives; or the bare 6510) to a .bls file (`path`, overwrite=true to replace) or a named in-memory slot (`slot`, lost when the server stops); 'load' restores one (the machine kind comes from the state, breakpoints are kept); 'list' (default) shows the slots; 'delete' drops a slot. Saving never changes the running machine; a loaded state continues bit-identically.",
          "inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["save","load","list","delete"]},"path":{"type":"string"},"slot":{"type":"string"},"overwrite":{"type":"boolean"}}}},

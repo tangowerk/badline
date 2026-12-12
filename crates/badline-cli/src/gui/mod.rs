@@ -1109,6 +1109,15 @@ impl App {
                 }
                 "video_window" | "label" => continue,
                 "notice" => self.shared.notice(text.to_string()),
+                "real_disk" => {
+                    // The Greaseweazle disk for drive 8/9 (#70): read in the background.
+                    let dev = v
+                        .as_u64()
+                        .filter(|d| (8..=9).contains(d))
+                        .ok_or("gui: real_disk must be the drive number 8 or 9".to_string())?
+                        as u8;
+                    self.send(Cmd::InsertLive(dev));
+                }
                 other => return Err(format!("gui: unknown key {other}")),
             }
             done.push(k.clone());
