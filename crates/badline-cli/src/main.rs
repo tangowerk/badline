@@ -541,9 +541,9 @@ enum GwCmd {
         /// Only whole tracks (faster; half tracks matter for some copy protections).
         #[arg(long)]
         whole: bool,
-        /// Track pitch of the drive: 96 (1.2 MB drive, half tracks reachable), 48
-        /// (360 KB drive, whole tracks only) or auto (from the sector headers at
-        /// cylinder 2).
+        /// Cylinders per track: 96 = two (1541 disk on a 1.2 MB drive, half tracks
+        /// reachable), 48 = one (360 KB drive, or a disk written at 96 TPI spacing),
+        /// auto = from the sector headers at cylinder 2.
         #[arg(long, default_value = "auto")]
         tpi: String,
         /// Revolutions to sample per track.
@@ -582,11 +582,15 @@ fn gw_cmd(action: GwCmd, device: Option<&Path>, drive: &str) -> Result<(), Strin
             let wp = d.write_protected().map_err(String::from)?;
             println!("write protect: {}", if wp { "on" } else { "off" });
             match gw::detect_tpi(&mut d).map_err(String::from)? {
-                Some(t) => println!(
-                    "track pitch: {} TPI (from the disk)",
-                    if t { 96 } else { 48 }
+                Some(true) => {
+                    println!("disk layout: 2 cylinders per track (1541 disk, 96 TPI drive)")
+                }
+                Some(false) => println!(
+                    "disk layout: 1 cylinder per track – a 48 TPI drive, or on a 1.2 MB drive a \
+                     disk written without double stepping (gw write without --tracks step=2), \
+                     which a real 1541 cannot read"
                 ),
-                None => println!("track pitch: unknown (no standard C64 sectors at cylinder 2)"),
+                None => println!("disk layout: unknown (no standard C64 sectors at cylinder 2)"),
             }
             Ok(())
         }
@@ -641,9 +645,13 @@ fn gw_cmd(action: GwCmd, device: Option<&Path>, drive: &str) -> Result<(), Strin
                 .filter(|t| !t.flux.is_empty())
                 .count();
             println!(
-                "{}: {read} positions with flux ({} TPI drive){}{}",
+                "{}: {read} positions with flux ({}){}{}",
                 output.display(),
-                if tpi96 { 96 } else { 48 },
+                if tpi96 {
+                    "2 cylinders per track"
+                } else {
+                    "1 cylinder per track"
+                },
                 if bad > 0 {
                     format!(", {bad} of tracks 1-35 with unreadable sectors")
                 } else {

@@ -445,9 +445,12 @@ pub struct TrackRead<'a> {
     pub track: &'a FluxTrack,
 }
 
-/// Tell a 96 TPI from a 48 TPI drive by the sector headers at cylinder 2: track 2
-/// there means 96 TPI, track 3 means 48 TPI. `None` when neither decodes
-/// (unformatted or non-standard disk).
+/// The disk's track layout from the sector headers at cylinder 2: track 2 there =
+/// two cylinders per track (a 1541 disk on a 96 TPI drive), track 3 = one cylinder
+/// per track – a 48 TPI drive, *or* a disk written on a 96 TPI drive without double
+/// stepping (`gw write x.d64` without `--tracks step=2`), which no 1541 can read.
+/// This measures the disk, not the drive. `None` when neither decodes (unformatted
+/// or non-standard disk).
 pub fn detect_tpi(drive: &mut Drive) -> Result<Option<bool>, Error> {
     drive.seek(2, 0)?;
     let flux = drive.read_flux(1)?;
