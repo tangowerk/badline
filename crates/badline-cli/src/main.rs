@@ -581,6 +581,10 @@ fn gw_cmd(action: GwCmd, device: Option<&Path>, drive: &str) -> Result<(), Strin
             }
             let wp = d.write_protected().map_err(String::from)?;
             println!("write protect: {}", if wp { "on" } else { "off" });
+            // Pin 34: /DSKCHG on 1.2 MB drives (low after a door open until a step),
+            // often /READY or unconnected on 360 KB ones.
+            let p34 = d.pin(34).map_err(String::from)?;
+            println!("pin 34 (disk change): {}", if p34 { "high" } else { "low" });
             match gw::detect_tpi(&mut d).map_err(String::from)? {
                 Some(true) => {
                     println!("disk layout: 2 cylinders per track (1541 disk, 96 TPI drive)")
