@@ -577,7 +577,7 @@ impl State {
             self.attach_drive(device, None)?;
         }
         let sel = crate::gw::DriveSel::parse("A")?;
-        let live = crate::gw::live::LiveDisk::open(None, sel, None, None);
+        let live = crate::gw::live::LiveDisk::open(None, sel, None, None, false);
         let disk = live.wait_disk(|_, _| {})?;
         let st = live.status();
         self.m.c64()?.insert_disk(device, Some(disk));

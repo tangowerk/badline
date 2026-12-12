@@ -1497,7 +1497,7 @@ fn boot_c64(
     }
     if let Some(spec) = disk.disk.as_ref().and_then(|p| gw_spec(p)) {
         let (sel, tpi) = spec?;
-        let live = badline_cli::gw::live::LiveDisk::open(None, sel, tpi, None);
+        let live = badline_cli::gw::live::LiveDisk::open(None, sel, tpi, None, false);
         let image = live.wait_disk(|n, total| eprint!("\rreading the real disk: {n}/{total}"))?;
         let st = live.status();
         eprintln!(

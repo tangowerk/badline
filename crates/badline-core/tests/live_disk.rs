@@ -6,7 +6,7 @@ mod common;
 
 use badline_core::c64::C64;
 use badline_core::machine::Machine;
-use badline_core::media::{Disk, FluxTrack, HALF_TRACKS, TrackSource, d64};
+use badline_core::media::{self, Disk, FluxTrack, HALF_TRACKS, TrackSource, d64};
 use common::{load_dos_rom, load_roms};
 use std::sync::{Arc, Mutex};
 
@@ -152,4 +152,61 @@ fn savestate_of_a_live_disk_is_plain() {
     // Track 18 was fetched at attach (head starts there), the rest is empty.
     assert!(!d.tracks[34].flux.is_empty());
     assert!(d.tracks[0].flux.is_empty());
+}
+
+#[test]
+fn tracks_streamed_in_while_the_head_waits_still_load() {
+    // The real drive streams a track only once the head got there: first a part
+    // with a hole (the real head was still on its way), the whole track 30 ms later.
+    let prg = program();
+    let img = d64::build("LIVE", b"LV", &[("PROG", &prg)]).unwrap();
+    let whole = Disk::from_image(&img).unwrap();
+    let Some(mut m) = machine() else {
+        return;
+    };
+    let source = Arc::new(Source {
+        disk: Disk::blank(),
+        log: Mutex::new(Vec::new()),
+    });
+    assert!(m.attach_disk(8, Some(Disk::live(source, 0, false))));
+    assert!(m.type_text_buffered("LOAD\"*\",8,1\n", 2_000_000));
+    const HOLE: u32 = media::REV / 200 * 30; // 30 ms at 300 rpm
+    let mut seen = [false; HALF_TRACKS];
+    let mut full_at: Vec<(u64, usize)> = Vec::new();
+    let mut partial = 0;
+    for _ in 0..60_000 {
+        m.run_cycles(500);
+        let head = m.drive(8).unwrap().bus.mech.half_track as usize;
+        if head < HALF_TRACKS && !seen[head] {
+            seen[head] = true;
+            let a = m.disk_angle(8).unwrap();
+            let t = &whole.tracks[head];
+            let flux: Vec<u32> = t
+                .flux
+                .iter()
+                .copied()
+                .filter(|&x| (x + media::REV - a) % media::REV >= HOLE)
+                .collect();
+            let part = FluxTrack {
+                flux: Arc::new(flux),
+                cells: t.cells,
+            };
+            assert!(m.set_live_track(8, head, part));
+            partial += 1;
+            full_at.push((m.cpu.cycles + 30 * 985, head));
+        }
+        let now = m.cpu.cycles;
+        for (_, h) in full_at.iter().filter(|f| f.0 <= now) {
+            assert!(m.set_live_track(8, *h, whole.tracks[*h].clone()));
+        }
+        full_at.retain(|f| f.0 > now);
+        // Back in the editor's key loop after the load.
+        if m.cpu.cycles > 8_000_000 && (0xE5CD..=0xE5D6).contains(&m.cpu.pc) && m.peek(0xC6) == 0 {
+            break;
+        }
+    }
+    assert!(partial > 2, "only {partial} tracks visited");
+    assert!(m.type_text_buffered("RUN\n", 2_000_000));
+    m.run_cycles(500_000);
+    assert!(m.screen_contains("LIVE OK"), "{:#?}", m.screen_text());
 }

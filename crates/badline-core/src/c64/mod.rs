@@ -1304,6 +1304,58 @@ impl C64 {
         d.bus.mech.disk()
     }
 
+    /// A live disk's track arrived (or grew) from the real drive: put it in, also
+    /// under the head (the read position follows the angle). Refused (false) once the
+    /// emulated drive wrote that track since the host last took the writes – its
+    /// contents are the emulated drive's then.
+    pub fn set_live_track(
+        &mut self,
+        device: u8,
+        half: usize,
+        track: crate::media::FluxTrack,
+    ) -> bool {
+        self.sync_drives();
+        let Some(d) = self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut() else {
+            return false;
+        };
+        d.host_change();
+        let head = d.bus.mech.half_track as usize;
+        let Some(disk) = d.bus.mech.disk() else {
+            return false;
+        };
+        if half >= disk.tracks.len()
+            || disk
+                .live
+                .as_ref()
+                .is_some_and(|l| l.written >> half & 1 != 0)
+        {
+            return false;
+        }
+        disk.tracks[half] = track;
+        if head == half {
+            d.bus.mech.reseek();
+        }
+        true
+    }
+
+    /// Turn the disk in drive `device` to `angle` (0..`media::REV`) – a live disk is
+    /// kept in step with the real one.
+    pub fn set_disk_angle(&mut self, device: u8, angle: u32) {
+        self.sync_drives();
+        if let Some(d) = self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut() {
+            d.host_change();
+            d.bus.mech.set_angle(angle);
+        }
+    }
+
+    /// Rotation angle of the disk in drive `device` (exact at the current cycle).
+    pub fn disk_angle(&mut self, device: u8) -> Option<u32> {
+        self.sync_drives();
+        let d = self.bus.iec.drives[(device.clamp(8, 9) - 8) as usize].as_deref_mut()?;
+        d.sync_disk();
+        Some(d.bus.mech.angle())
+    }
+
     /// Catch the drives up to the current cycle (done automatically at `$DD00`
     /// accesses and at the end of [`C64::run_cycles`]; call before inspecting a drive).
     pub fn sync_drives(&mut self) {

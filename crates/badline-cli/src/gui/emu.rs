@@ -785,6 +785,8 @@ pub struct Emu {
     media: [Option<PathBuf>; 2],
     /// Real disks in a Greaseweazle drive (#70) per slot.
     live: [Option<crate::gw::live::LiveDisk>; 2],
+    /// A real disk is being streamed in: no warp meanwhile.
+    streaming: bool,
     /// A released real disk still writing back (the next one waits for it).
     live_finish: Option<std::thread::JoinHandle<()>>,
     /// Disk set of drive 8 (#74): its images in order (empty = no set).
@@ -964,6 +966,7 @@ impl Emu {
             joy: [0; 2],
             media: [None, None],
             live: [None, None],
+            streaming: false,
             live_finish: None,
             disk_set: Vec::new(),
             set_watch: Default::default(),
@@ -2981,7 +2984,8 @@ impl Emu {
 
     /// Warp = the user's choice or a running autostart. Audio is off while warping.
     fn update_warp(&mut self) {
-        let on = self.user_warp || self.autostart.is_some() || self.auto.on();
+        // A real disk still streaming in can't be read faster than it turns.
+        let on = (self.user_warp || self.autostart.is_some() || self.auto.on()) && !self.streaming;
         if on != self.warp {
             self.warp = on;
             self.shared.warp.store(on, Ordering::Relaxed);
@@ -3253,6 +3257,7 @@ impl Emu {
             sel,
             None,
             self.live_finish.take(),
+            true,
         ));
         self.media[i] = None;
         self.listings[i] = Some(Listing {
@@ -3266,17 +3271,21 @@ impl Emu {
     /// writers. Never waits for the real drive.
     fn pump_live(&mut self) {
         const LIVE_OUT: &str = "no disk (real disk taken out)";
+        const READING: &str = "reading the real disk …";
+        let mut streaming = false;
         for i in 0..2 {
             let dev = 8 + i as u8;
             let Some(live) = &self.live[i] else { continue };
-            let st = live.status();
-            if let Some(e) = st.error {
+            if let Some(e) = live.status().error.filter(|_| true) {
                 self.shared.notice(format!("drive {dev}: real disk – {e}"));
                 self.release_live(dev, false);
                 self.listings[i] = None;
                 continue;
             }
-            match live.pump(&mut self.c64, dev) {
+            let change = live.pump(&mut self.c64, dev);
+            streaming |= live.streaming();
+            let note = |l: &Option<Listing>| l.as_ref().and_then(|l| l.note.clone());
+            match change {
                 Some(crate::gw::live::Change::Inserted) => {
                     let st = live.status();
                     self.shared.notice(format!(
@@ -3288,7 +3297,14 @@ impl Emu {
                             ""
                         }
                     ));
-                    self.list(dev);
+                    if st.read < st.total {
+                        self.listings[i] = Some(Listing {
+                            note: Some(READING.into()),
+                            ..Listing::default()
+                        });
+                    } else {
+                        self.list(dev);
+                    }
                 }
                 Some(crate::gw::live::Change::Removed) => {
                     self.shared
@@ -3299,18 +3315,25 @@ impl Emu {
                     });
                 }
                 None => {
-                    // A new disk went into the real drive: it is being read.
-                    let out = self.listings[i]
-                        .as_ref()
-                        .is_some_and(|l| l.note.as_deref() == Some(LIVE_OUT));
-                    if out && live.status().present {
+                    let n = note(&self.listings[i]);
+                    if n.as_deref() == Some(LIVE_OUT) && live.status().present {
+                        // A new disk went into the real drive: it is being read.
                         self.listings[i] = Some(Listing {
-                            note: Some("reading the real disk …".into()),
+                            note: Some(READING.into()),
                             ..Listing::default()
                         });
+                    } else if n.as_deref() == Some(READING) && !live.streaming() {
+                        let st = live.status();
+                        if st.inserted && st.read == st.total {
+                            self.list(dev);
+                        }
                     }
                 }
             }
+        }
+        if streaming != self.streaming {
+            self.streaming = streaming;
+            self.update_warp();
         }
     }
 

@@ -785,6 +785,26 @@ impl Mechanics {
             && self.phase == pb & 3
     }
 
+    /// Rotation angle of the disk (0..`REV`). Call [`super::Drive::sync_disk`] first:
+    /// the mechanics may run ahead.
+    pub fn angle(&self) -> u32 {
+        self.angle
+    }
+
+    /// Turn the disk to `angle` (a disk just put in: its angle is arbitrary).
+    pub fn set_angle(&mut self, angle: u32) {
+        self.angle = angle % crate::media::REV;
+        self.reseek();
+    }
+
+    /// The flux of the track under the head was replaced from outside: find the
+    /// read position again by the angle.
+    pub fn reseek(&mut self) {
+        let angle = self.angle;
+        let i = self.flux().partition_point(|&a| a <= angle);
+        self.seek(i);
+    }
+
     /// Read shift register byte (VIA2 port A input).
     #[inline]
     pub fn byte(&self) -> u8 {

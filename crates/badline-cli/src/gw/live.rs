@@ -24,6 +24,15 @@ use std::time::{Duration, Instant};
 
 /// Motor off after this long without work.
 const IDLE_MOTOR_OFF: Duration = Duration::from_secs(3);
+/// Live streaming (#70 S2c): a stream lasts one revolution plus this (it then
+/// holds an index pulse – exact angles – and the whole track).
+const STREAM_SLACK: Duration = Duration::from_millis(6);
+/// Partial tracks go to the host every this much of new stream.
+const PUSH_EVERY: Duration = Duration::from_millis(2);
+/// From sending the read command to the unit's first sample (estimated angles
+/// before the stream's first index pulse use it).
+const STREAM_LAT: Duration = Duration::from_micros(250);
+
 /// Light barrier polling interval (a jacket blocks it for 0.4-2 s).
 const SENSE_EVERY: Duration = Duration::from_millis(50);
 /// A level must hold this long to count (two polls).
@@ -211,7 +220,31 @@ struct State {
     removed: bool,
     /// Disk changes seen so far.
     changes: usize,
+    /// Live streaming: the disk goes in at once, the real head follows the
+    /// emulated one and streams what passes under it.
+    live: bool,
+    /// Half-track the emulated head is on (live).
+    want: Option<usize>,
+    /// Positions the host needs complete soon (a write waits for them).
+    urgent: u128,
+    /// Latest partial track per position (live, not complete yet).
+    partial: Vec<Option<FluxTrack>>,
+    /// Tracks for the host to put into the emulated disk, oldest first.
+    updates: Vec<Update>,
+    /// Real rotation: wall time of an index pulse and the revolution time.
+    phase: Option<(Instant, Duration)>,
+    /// How far the predicted index was off at the last stream, µs.
+    phase_err_us: Option<i64>,
     stop: bool,
+}
+
+/// A track for the emulated disk (live streaming).
+#[derive(Clone, Debug)]
+pub struct Update {
+    pub half: usize,
+    pub track: FluxTrack,
+    /// The whole revolution (otherwise what arrived so far).
+    pub complete: bool,
 }
 
 impl State {
@@ -223,6 +256,9 @@ impl State {
                 self.changes += 1;
                 self.taken = false;
                 self.cache.iter_mut().for_each(|c| *c = None);
+                self.partial.iter_mut().for_each(|c| *c = None);
+                self.updates.clear();
+                self.urgent = 0;
                 if !self.writes.is_empty() {
                     let n = self.writes.len();
                     self.writes.clear();
@@ -236,6 +272,9 @@ impl State {
                 self.changes += 1;
                 self.taken = false;
                 self.cache.iter_mut().for_each(|c| *c = None);
+                self.partial.iter_mut().for_each(|c| *c = None);
+                self.updates.clear();
+                self.urgent = 0;
             }
             SensorEvent::Unprotected => self.write_protect = false,
         }
@@ -313,6 +352,10 @@ pub struct Status {
     pub present: bool,
     /// Disk changes seen so far.
     pub changes: usize,
+    /// Streamed live (the disk is in before it is read completely).
+    pub live: bool,
+    /// How far the predicted real rotation was off at the last stream, µs.
+    pub phase_err_us: Option<i64>,
 }
 
 /// What [`LiveDisk::pump`] did to the emulated drive.
@@ -328,18 +371,50 @@ pub enum Change {
 pub struct LiveDisk {
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+    host: Mutex<Host>,
 }
+
+/// What the emulation side knows (live streaming).
+#[derive(Default)]
+struct Host {
+    /// Per position: the track last put into the emulated disk and whether it was
+    /// the whole revolution.
+    supplied: Vec<Option<(FluxTrack, bool)>>,
+    /// Positions the emulated drive wrote before their real track was complete:
+    /// the write goes out merged once it is.
+    owned: u128,
+    /// Last rotation adjustment.
+    locked_at: Option<Instant>,
+    /// The angle was set from the real rotation since the disk went in.
+    jumped: bool,
+    /// The speed went back to the real one after streaming.
+    settled: bool,
+    /// Last measured phase error of the emulated disk, ms (+ = behind).
+    lock_err_ms: Option<f64>,
+}
+
+/// The emulated disk runs this far behind the real one: what the emulated head
+/// reads has passed the real head that long ago (USB, emulation chunks).
+const LAG: Duration = Duration::from_millis(4);
+/// Rotation adjustment interval and limit while streaming.
+const LOCK_EVERY: Duration = Duration::from_millis(50);
+const LOCK_MAX: f64 = 0.02;
+/// A phase error above this (in revolutions, 6 ms) is set right at once.
+const JUMP_OVER: f64 = 0.03;
 
 impl LiveDisk {
     /// Start the worker: it opens the unit (after `after` finished – the previous
     /// live disk still writing back), checks the disk and reads all of it. Returns
     /// at once; [`LiveDisk::take_disk`] gives the disk when it is complete, errors
-    /// show in [`LiveDisk::status`].
+    /// show in [`LiveDisk::status`]. `live` (only for an emulation paced in real
+    /// time): the disk is given at once and streamed in while the emulated head
+    /// moves – [`LiveDisk::pump`] keeps both in step.
     pub fn open(
         device: Option<PathBuf>,
         sel: DriveSel,
         tpi96: Option<bool>,
         after: Option<JoinHandle<()>>,
+        live: bool,
     ) -> LiveDisk {
         let shared = Arc::new(Shared {
             st: Mutex::new(State {
@@ -357,6 +432,13 @@ impl LiveDisk {
                 present: true,
                 removed: false,
                 changes: 0,
+                live,
+                want: None,
+                urgent: 0,
+                partial: vec![None; HALF_TRACKS],
+                updates: Vec::new(),
+                phase: None,
+                phase_err_us: None,
                 stop: false,
             }),
             cv: Condvar::new(),
@@ -381,22 +463,39 @@ impl LiveDisk {
         if thread.is_none() {
             shared.lock().error = Some("cannot start the Greaseweazle thread".into());
         }
-        LiveDisk { shared, thread }
+        LiveDisk {
+            shared,
+            thread,
+            host: Mutex::new(Host {
+                supplied: vec![None; HALF_TRACKS],
+                ..Host::default()
+            }),
+        }
     }
 
     /// The whole disk, once every position is read (only once).
     pub fn take_disk(&self) -> Option<Disk> {
         let mut st = self.shared.lock();
-        if st.taken || st.error.is_some() || !st.complete() {
+        let ready = if st.live {
+            st.present && st.tpi96.is_some()
+        } else {
+            st.complete()
+        };
+        if st.taken || st.error.is_some() || !ready {
             return None;
         }
         st.taken = true;
         let mut disk = Disk::live(Arc::new(Source(self.shared.clone())), 0, st.write_protect);
-        for (h, t) in st.cache.iter().enumerate() {
-            if let Some(Some(t)) = t {
-                disk.tracks[h] = t.clone();
+        for h in 0..HALF_TRACKS {
+            if let Some(t) = st.cache[h]
+                .clone()
+                .flatten()
+                .or_else(|| st.partial[h].clone())
+            {
+                disk.tracks[h] = t;
             }
         }
+        st.updates.clear();
         Some(disk)
     }
 
@@ -444,6 +543,21 @@ impl LiveDisk {
         }
     }
 
+    /// Last measured phase error of the emulated disk against the real one, ms.
+    pub fn lock_error_ms(&self) -> Option<f64> {
+        self.host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lock_err_ms
+    }
+
+    /// The disk is in the emulated drive but still being streamed in (the emulation
+    /// must run in real time until it is complete).
+    pub fn streaming(&self) -> bool {
+        let st = self.shared.lock();
+        st.live && st.taken && st.present && !st.complete()
+    }
+
     pub fn status(&self) -> Status {
         let st = self.shared.lock();
         Status {
@@ -458,6 +572,8 @@ impl LiveDisk {
             write_errors: st.write_errors.clone(),
             present: st.present,
             changes: st.changes,
+            live: st.live,
+            phase_err_us: st.phase_err_us,
         }
     }
 
@@ -520,13 +636,36 @@ fn start(
 
 enum Job {
     Read(usize),
+    /// Stream a position; true = the emulated head is on it (partials go out).
+    Stream(usize, bool),
     Write(usize, FluxTrack),
 }
 
-/// Next job: the nearest unread position until the disk is complete, then writes.
+/// Next job. Complete-first: the nearest unread position until the disk is
+/// complete, then writes. Live: the emulated head's position, writes, then the
+/// rest (urgent ones first, then nearest to the emulated head).
 fn next_job(st: &mut State) -> Option<Job> {
+    let unread = |st: &State, h: usize| st.present && st.reachable(h) && st.cache[h].is_none();
+    if st.live {
+        if let Some(h) = st
+            .want
+            .and_then(|h| reachable_pos(st, h))
+            .filter(|&h| unread(st, h))
+        {
+            return Some(Job::Stream(h, true));
+        }
+        if let Some((h, t)) = st.writes.pop_front() {
+            st.writing = true;
+            return Some(Job::Write(h, t));
+        }
+        let base = st.want.unwrap_or(st.head);
+        return (0..HALF_TRACKS)
+            .filter(|&h| unread(st, h))
+            .min_by_key(|&h| (st.urgent >> h & 1 == 0, h.abs_diff(base)))
+            .map(|h| Job::Stream(h, false));
+    }
     if let Some(h) = (0..HALF_TRACKS)
-        .filter(|&h| st.present && st.reachable(h) && st.cache[h].is_none())
+        .filter(|&h| unread(st, h))
         .min_by_key(|&h| h.abs_diff(st.head))
     {
         return Some(Job::Read(h));
@@ -534,6 +673,13 @@ fn next_job(st: &mut State) -> Option<Job> {
     let (h, t) = st.writes.pop_front()?;
     st.writing = true;
     Some(Job::Write(h, t))
+}
+
+/// The position the real drive serves for emulated half-track `h`: itself on a
+/// 96 TPI drive; on a 48 TPI one only whole tracks exist (a half track reads as
+/// empty there, like an unformatted one).
+fn reachable_pos(st: &State, h: usize) -> Option<usize> {
+    st.reachable(h).then_some(h)
 }
 
 fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
@@ -596,6 +742,24 @@ fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
                     }
                 };
                 match job {
+                    Job::Stream(h, head) => {
+                        let t = stream(&mut d, sh, h, head)?;
+                        let mut st = sh.lock();
+                        st.head = h;
+                        if let Some((t, complete)) = t
+                            && complete
+                            && st.present
+                        {
+                            st.partial[h] = None;
+                            st.urgent &= !(1u128 << h);
+                            st.cache[h] = Some(Some(t.clone()).filter(|t| !t.flux.is_empty()));
+                            st.updates.push(Update {
+                                half: h,
+                                track: t,
+                                complete: true,
+                            });
+                        }
+                    }
                     Job::Read(h) => {
                         let (cyl, changes) = {
                             let st = sh.lock();
@@ -639,6 +803,214 @@ fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
             st.writing = false;
             sh.cv.notify_all();
         }
+    }
+}
+
+/// Stream position `half` for one revolution: what passes under the real head goes
+/// out as it comes when `head` (the emulated head is there), the whole track at the
+/// end. None when it was cut short (the emulated head moved on, disk change, stop).
+fn stream(
+    d: &mut super::Drive,
+    sh: &Shared,
+    half: usize,
+    head: bool,
+) -> Result<Option<(FluxTrack, bool)>, Error> {
+    let (cyl, rev, phase, changes) = {
+        let st = sh.lock();
+        (st.cyl(half), st.rev, st.phase, st.changes)
+    };
+    d.seek(cyl, 0)?;
+    let freq = d.freq() as u64;
+    let ticks_of = |t: Duration| (t.as_nanos() as u64 * freq / 1_000_000_000).max(1);
+    let zone = speed_zone((half / 2 + 1) as u8);
+    let t_cmd = Instant::now();
+    d.begin_stream((rev + ticks_of(STREAM_SLACK)) as u32, 0)?;
+    let tick0 = t_cmd + STREAM_LAT;
+    let mut dec = super::FluxDecoder::default();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut pushed = 0;
+    let limit = Duration::from_nanos(rev * 1_000_000_000 / freq) + Duration::from_millis(500);
+    loop {
+        let n = d.stream_read(&mut buf, Duration::from_millis(5))?;
+        if n > 0 && dec.feed(&buf[..n])? {
+            break;
+        }
+        if t_cmd.elapsed() > limit {
+            return Err("Greaseweazle: flux stream stalled".to_string().into());
+        }
+        {
+            let st = sh.lock();
+            let elsewhere = st.want.is_some_and(|w| {
+                w != half && reachable_pos(&st, w).is_some_and(|w| st.cache[w].is_none())
+            });
+            if st.stop || st.changes != changes || elsewhere {
+                drop(st);
+                d.abort_stream()?;
+                return Ok(None);
+            }
+        }
+        if head && dec.time() >= pushed + ticks_of(PUSH_EVERY) && !dec.flux.is_empty() {
+            pushed = dec.time();
+            let r = reference(&dec.index, phase, tick0, freq);
+            let t = to_track(&dec.flux, r, rev, zone);
+            let mut st = sh.lock();
+            if st.changes == changes && st.present {
+                st.partial[half] = Some(t.clone());
+                st.updates.push(Update {
+                    half,
+                    track: t,
+                    complete: false,
+                });
+            }
+        }
+    }
+    d.end_stream()?;
+    // The real rotation, from the index pulses.
+    let mut rev_now = rev;
+    if let Some(&i0) = dec.index.first() {
+        if let Some(&i1) = dec.index.get(1) {
+            rev_now = i1 - i0;
+        }
+        let est = reference(&[], phase, tick0, freq);
+        let mut st = sh.lock();
+        st.rev = rev_now;
+        st.phase = Some((
+            tick0 + Duration::from_nanos(i0 * 1_000_000_000 / freq),
+            Duration::from_nanos(rev_now * 1_000_000_000 / freq),
+        ));
+        if phase.is_some() {
+            let e = (est as i64 - i0 as i64).rem_euclid(rev_now as i64);
+            let e = if e > rev_now as i64 / 2 {
+                e - rev_now as i64
+            } else {
+                e
+            };
+            st.phase_err_us = Some(e * 1_000_000 / freq as i64);
+        }
+    }
+    let r = reference(&dec.index, phase, tick0, freq);
+    let t = to_track(&dec.flux, r, rev_now, zone);
+    let want = if half.is_multiple_of(2) && half / 2 < 42 {
+        d64::sectors((half / 2 + 1) as u8) as usize
+    } else {
+        0
+    };
+    let got = sectors(&t, half);
+    if got > 0 && got < want {
+        // A sector read badly in this revolution: the careful reads.
+        let best = read(d, sh, cyl, half)?.unwrap_or_default();
+        if sectors(&best, half) > got {
+            return Ok(Some((best, true)));
+        }
+    }
+    Ok(Some((t, true)))
+}
+
+/// Stream tick of angle 0: the stream's first index pulse, else the one predicted
+/// from the last known rotation (wall clock), else the stream start.
+fn reference(index: &[u64], phase: Option<(Instant, Duration)>, tick0: Instant, freq: u64) -> u64 {
+    if let Some(&i) = index.first() {
+        return i;
+    }
+    let Some((at, rev)) = phase else {
+        return 0;
+    };
+    let rev_ns = rev.as_nanos().max(1) as i128;
+    let d = if at >= tick0 {
+        (at - tick0).as_nanos() as i128
+    } else {
+        -((tick0 - at).as_nanos() as i128)
+    };
+    (d.rem_euclid(rev_ns) as u64) * freq / 1_000_000_000
+}
+
+/// One revolution of stream transitions (from the first) as a track: angles from
+/// the index reference `r` with `rev` ticks per turn.
+fn to_track(flux: &[u64], r: u64, rev: u64, zone: u8) -> FluxTrack {
+    let rev = rev.max(1);
+    let Some(&first) = flux.first() else {
+        return FluxTrack::default();
+    };
+    let mut a: Vec<u32> = flux
+        .iter()
+        .take_while(|&&t| t < first + rev)
+        .map(|&t| {
+            let p = (t as i128 - r as i128).rem_euclid(rev as i128) as u128;
+            (p * badline_core::media::REV as u128 / rev as u128) as u32
+        })
+        .collect();
+    a.sort_unstable();
+    a.dedup();
+    FluxTrack {
+        flux: Arc::new(a),
+        cells: badline_core::media::REV / (4 * (16 - zone as u32)),
+    }
+}
+
+/// A track the emulated drive wrote before its real contents were all known:
+/// where its version `emu` differs from what it was given (`supplied`), it wrote –
+/// those stretches come from `emu`, everything else from the complete `real`.
+fn merge(real: &FluxTrack, supplied: &FluxTrack, emu: &FluxTrack) -> FluxTrack {
+    // Differences closer than this belong to one written stretch (~0.1 ms).
+    const JOIN: u32 = badline_core::media::REV / 2000;
+    let (s, e) = (&supplied.flux, &emu.flux);
+    let mut diff = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    while i < s.len() || j < e.len() {
+        match (s.get(i), e.get(j)) {
+            (Some(a), Some(b)) if a == b => {
+                i += 1;
+                j += 1;
+            }
+            (Some(a), Some(b)) if a < b => {
+                diff.push(*a);
+                i += 1;
+            }
+            (Some(_), Some(b)) => {
+                diff.push(*b);
+                j += 1;
+            }
+            (Some(a), None) => {
+                diff.push(*a);
+                i += 1;
+            }
+            (None, Some(b)) => {
+                diff.push(*b);
+                j += 1;
+            }
+            (None, None) => break,
+        }
+    }
+    if diff.is_empty() {
+        return real.clone();
+    }
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    for d in diff {
+        match spans.last_mut() {
+            Some(sp) if d - sp.1 <= JOIN => sp.1 = d,
+            _ => spans.push((d, d)),
+        }
+    }
+    let inside = |a: u32| {
+        let k = spans.partition_point(|sp| sp.1 < a);
+        spans.get(k).is_some_and(|sp| sp.0 <= a)
+    };
+    let mut out: Vec<u32> = real
+        .flux
+        .iter()
+        .copied()
+        .filter(|&a| !inside(a))
+        .chain(e.iter().copied().filter(|&a| inside(a)))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    FluxTrack {
+        flux: Arc::new(out),
+        cells: if real.cells != 0 {
+            real.cells
+        } else {
+            emu.cells
+        },
     }
 }
 
@@ -761,16 +1133,40 @@ impl LiveDisk {
                 .and_then(|d| d.bus.mech.disk.as_ref())
                 .is_some_and(|d| d.live.is_some())
         };
-        let removed = std::mem::take(&mut self.shared.lock().removed);
+        let (removed, live) = {
+            let mut st = self.shared.lock();
+            (std::mem::take(&mut st.removed), st.live)
+        };
         if removed {
             if ours(m) {
                 m.insert_disk(device, None);
             }
+            let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            h.supplied.iter_mut().for_each(|s| *s = None);
+            h.owned = 0;
             return Some(Change::Removed);
         }
         if let Some(disk) = self.take_disk() {
+            if live {
+                let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
+                let st = self.shared.lock();
+                for (i, t) in disk.tracks.iter().enumerate() {
+                    h.supplied[i] =
+                        (!t.flux.is_empty()).then(|| (t.clone(), st.cache[i].is_some()));
+                }
+                h.owned = 0;
+                h.locked_at = None;
+                h.jumped = false;
+            }
             m.insert_disk(device, Some(disk));
+            if live {
+                self.lock_rotation(m, device, true);
+            }
             return Some(Change::Inserted);
+        }
+        if live && ours(m) {
+            self.pump_live(m, device);
+            return None;
         }
         let written = m
             .drive(device)
@@ -784,6 +1180,158 @@ impl LiveDisk {
             d.dirty = false;
         }
         None
+    }
+
+    /// Live streaming, per emulation chunk: tell the worker where the emulated head
+    /// is, put arrived tracks in, hand over writes, keep the rotation in step.
+    fn pump_live(&self, m: &mut badline_core::c64::C64, device: u8) {
+        let Some(head) = m.drive(device).map(|d| d.bus.mech.half_track as usize) else {
+            return;
+        };
+        let updates = {
+            let mut st = self.shared.lock();
+            if st.want != Some(head) {
+                st.want = Some(head);
+                self.shared.cv.notify_all();
+            }
+            std::mem::take(&mut st.updates)
+        };
+        let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        for u in updates {
+            if h.owned >> u.half & 1 != 0 {
+                continue;
+            }
+            if m.set_live_track(device, u.half, u.track.clone()) {
+                h.supplied[u.half] = Some((u.track, u.complete));
+            }
+        }
+        // Writes: a track whose real contents went in whole goes back as it is; one
+        // written before that waits for the real track and goes back merged.
+        let writing = m.drive(device).is_some_and(|d| d.bus.mech.writing());
+        let mask = m
+            .drive(device)
+            .and_then(|d| d.bus.mech.disk.as_ref())
+            .and_then(|d| d.live.as_ref())
+            .map_or(0, |l| l.written)
+            & !if writing { 1u128 << head } else { 0 };
+        if mask != 0 || h.owned != 0 {
+            let complete: Vec<Option<FluxTrack>> = {
+                let st = self.shared.lock();
+                (0..HALF_TRACKS)
+                    .map(|i| st.cache[i].clone().map(Option::unwrap_or_default))
+                    .collect()
+            };
+            if let Some(disk) = m.disk_mut(device) {
+                if let Some(l) = disk.live.as_mut() {
+                    l.written &= !mask;
+                }
+                disk.dirty = false;
+                for i in (0..HALF_TRACKS).filter(|i| mask >> i & 1 != 0) {
+                    let t = disk.tracks[i].clone();
+                    if h.supplied[i].as_ref().is_some_and(|s| s.1) && h.owned >> i & 1 == 0 {
+                        self.write(i, t.clone());
+                        h.supplied[i] = Some((t, true));
+                    } else {
+                        h.owned |= 1u128 << i;
+                        self.shared.lock().urgent |= 1u128 << i;
+                    }
+                }
+            }
+            let owned = h.owned;
+            for i in (0..HALF_TRACKS).filter(|i| owned >> i & 1 != 0) {
+                let Some(real) = &complete[i] else { continue };
+                let Some(disk) = m.disk_mut(device) else {
+                    break;
+                };
+                if disk.live.as_ref().is_some_and(|l| l.written >> i & 1 != 0) {
+                    continue; // still being written: next time
+                }
+                let empty = FluxTrack::default();
+                let s = h.supplied[i].as_ref().map_or(&empty, |s| &s.0);
+                let merged = merge(real, s, &disk.tracks[i]);
+                if m.set_live_track(device, i, merged.clone()) {
+                    self.write(i, merged.clone());
+                    h.supplied[i] = Some((merged, true));
+                    h.owned &= !(1u128 << i);
+                }
+            }
+        }
+        drop(h);
+        self.lock_rotation(m, device, false);
+    }
+
+    /// Keep the emulated disk's rotation `LAG` behind the real one while tracks are
+    /// still streamed: set the angle (`jump`, a disk just put in) or nudge the speed.
+    fn lock_rotation(&self, m: &mut badline_core::c64::C64, device: u8, mut jump: bool) {
+        let (phase, streaming) = {
+            let st = self.shared.lock();
+            (st.phase, !st.complete())
+        };
+        let Some((at, rev)) = phase else { return };
+        let now = Instant::now();
+        let rev_s = rev.as_secs_f64().max(0.01);
+        let rpm = 60.0 / rev_s;
+        let real_centi = (rpm * 100.0).round() as u32;
+        let Some((mut cfg, speed)) = m
+            .drive(device)
+            .map(|d| (d.bus.mech.config(), d.bus.mech.rpm()))
+        else {
+            return;
+        };
+        {
+            let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            // The real rotation became known: one jump, then only speed nudges.
+            jump |= !h.jumped;
+            h.jumped = true;
+            if !jump && !streaming {
+                // Everything is in: the plain real speed from now on.
+                if cfg.rpm_centi != real_centi && !h.settled {
+                    h.settled = true;
+                    cfg.rpm_centi = real_centi;
+                    m.set_drive_config(device, cfg);
+                }
+                return;
+            }
+            h.settled = false;
+            if !jump && h.locked_at.is_some_and(|t| now - t < LOCK_EVERY) {
+                return;
+            }
+            h.locked_at = Some(now);
+        }
+        // A stopped or ramping motor: the real disk keeps turning – catch up once
+        // the emulated one runs at speed again.
+        if !jump && (speed - cfg.rpm_centi as f64 / 100.0).abs() > 0.03 * rpm {
+            return;
+        }
+        let since = if now >= at {
+            (now - at).as_secs_f64()
+        } else {
+            -(at - now).as_secs_f64()
+        };
+        let target = (since - LAG.as_secs_f64()).rem_euclid(rev_s) / rev_s;
+        cfg.wobble = false;
+        let e = match m.disk_angle(device) {
+            Some(a) => {
+                (target - a as f64 / badline_core::media::REV as f64 + 0.5).rem_euclid(1.0) - 0.5
+            }
+            None => return,
+        };
+        self.host
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lock_err_ms = Some(e * rev_s * 1000.0);
+        if jump || e.abs() > JUMP_OVER {
+            m.set_disk_angle(device, (target * badline_core::media::REV as f64) as u32);
+            cfg.rpm_centi = real_centi;
+            m.set_drive_config(device, cfg);
+            return;
+        }
+        let k = (0.4 * e).clamp(-LOCK_MAX, LOCK_MAX);
+        let centi = (rpm * (1.0 + k) * 100.0).round() as u32;
+        if centi != cfg.rpm_centi {
+            cfg.rpm_centi = centi;
+            m.set_drive_config(device, cfg);
+        }
     }
 
     /// Queue the tracks the emulated drive wrote since the last call. With `all`
@@ -917,6 +1465,31 @@ mod tests {
                 SensorEvent::Unprotected
             ]
         );
+    }
+
+    fn track(v: &[u32]) -> FluxTrack {
+        FluxTrack {
+            flux: Arc::new(v.to_vec()),
+            cells: 1,
+        }
+    }
+
+    #[test]
+    fn merge_takes_the_written_stretch_from_the_emulation() {
+        let real = track(&[100, 200, 300, 400_000, 400_100, 2_000_000, 3_000_000]);
+        // The emulated drive got a part with a hole (only 100-300 and 3 000 000)…
+        let supplied = track(&[100, 200, 300, 3_000_000]);
+        // …and wrote over 400 000-400 300 (in the hole) and replaced 3 000 000.
+        let emu = track(&[100, 200, 300, 400_000, 400_200, 400_300, 3_000_050]);
+        let m = merge(&real, &supplied, &emu);
+        assert_eq!(
+            *m.flux,
+            vec![
+                100, 200, 300, 400_000, 400_200, 400_300, 2_000_000, 3_000_050
+            ]
+        );
+        // Nothing written: the real track.
+        assert_eq!(*merge(&real, &supplied, &supplied).flux, *real.flux);
     }
 
     #[test]

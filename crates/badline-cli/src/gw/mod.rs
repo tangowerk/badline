@@ -383,10 +383,60 @@ impl Drive<'_> {
     }
 
     fn read_stream(&mut self, ticks: u32, max_index: u16) -> Result<Flux, Error> {
+        self.stream(ticks, max_index, &mut |_, _| {})
+    }
+
+    /// Send a flux read command (`ticks` long, or up to `max_index` index pulses)
+    /// without collecting the stream – with [`Drive::stream_read`] and
+    /// [`Drive::abort_stream`] (live streaming).
+    pub fn begin_stream(&mut self, ticks: u32, max_index: u16) -> Result<(), Error> {
         let mut c = vec![cmd::READ_FLUX, 8];
         c.extend_from_slice(&ticks.to_le_bytes());
         c.extend_from_slice(&max_index.to_le_bytes());
-        self.unit.cmd(&c)?;
+        self.unit.cmd(&c)
+    }
+
+    /// After a stream's end marker: the unit's verdict on it (overflow etc.).
+    pub fn end_stream(&mut self) -> Result<(), Error> {
+        self.unit.cmd(&[cmd::GET_FLUX_STATUS, 2])
+    }
+
+    /// Raw stream bytes as they come (0 = nothing within `timeout`).
+    pub fn stream_read(&mut self, buf: &mut [u8], timeout: Duration) -> Result<usize, Error> {
+        Ok(self.unit.port.read_some(buf, timeout)?)
+    }
+
+    /// Stop a running stream (clear comms resets the unit's command state), then
+    /// select the drive and start its motor again.
+    pub fn abort_stream(&mut self) -> Result<(), Error> {
+        self.unit.port.clear_comms()?;
+        // Stream bytes still in flight arrive after the reset: drain them until the
+        // line is quiet, or the next command reads them as its answer.
+        let mut junk = [0u8; 4096];
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while std::time::Instant::now() < until
+            && self
+                .unit
+                .port
+                .read_some(&mut junk, std::time::Duration::from_millis(3))?
+                > 0
+        {}
+        let sel = self.sel;
+        self.unit
+            .cmd(&[cmd::SET_BUS_TYPE, 3, if sel.shugart { 2 } else { 1 }])?;
+        self.unit.cmd(&[cmd::SELECT, 3, sel.unit])?;
+        self.unit.cmd(&[cmd::MOTOR, 4, sel.unit, 1])
+    }
+
+    /// A flux read like [`Drive::read_window`], telling `on` the arrival time and
+    /// size of every chunk of the stream.
+    pub fn stream(
+        &mut self,
+        ticks: u32,
+        max_index: u16,
+        on: &mut dyn FnMut(std::time::Instant, usize),
+    ) -> Result<Flux, Error> {
+        self.begin_stream(ticks, max_index)?;
         let mut data = Vec::with_capacity(1 << 20);
         let mut buf = vec![0u8; 1 << 16];
         loop {
@@ -394,6 +444,7 @@ impl Drive<'_> {
             if n == 0 {
                 return Err("Greaseweazle: flux stream stalled".to_string().into());
             }
+            on(std::time::Instant::now(), n);
             data.extend_from_slice(&buf[..n]);
             if data.last() == Some(&0) {
                 break;
@@ -516,55 +567,93 @@ impl Flux {
     }
 }
 
-/// Decode a flux read stream (terminated by 0): bytes 1-249 are an interval,
-/// 250-254 + a second byte an interval of 250..1524, 0xFF starts an opcode with a
-/// 28-bit operand in four bytes (bit 0 of each byte set). Index = pulse at the
-/// current time + operand; Space = operand ticks added to the next interval.
+/// Decode a whole flux stream: transition times and index pulse times in ticks.
 pub fn decode_flux(data: &[u8]) -> Result<(Vec<u64>, Vec<u64>), String> {
-    let mut flux = Vec::with_capacity(data.len());
-    let mut index = Vec::new();
-    let mut now: u64 = 0; // time of the last transition
-    let mut pending: u64 = 0; // ticks since then not yet closed by a transition
-    let mut i = 0;
-    let get28 = |i: &mut usize| -> Result<u64, String> {
-        let b = data.get(*i..*i + 4).ok_or("flux stream truncated")?;
-        *i += 4;
-        Ok(((b[0] as u64 & 0xFE) >> 1)
-            | ((b[1] as u64 & 0xFE) << 6)
-            | ((b[2] as u64 & 0xFE) << 13)
-            | ((b[3] as u64 & 0xFE) << 20))
-    };
-    loop {
-        let &b = data.get(i).ok_or("flux stream without end marker")?;
-        i += 1;
-        match b {
-            0 => break,
-            255 => {
-                let &op = data.get(i).ok_or("flux stream truncated")?;
-                i += 1;
-                let v = get28(&mut i)?;
-                match op {
-                    OP_INDEX => index.push(now + pending + v),
-                    OP_SPACE => pending += v,
-                    OP_ASTABLE => {}
-                    _ => return Err(format!("bad opcode {op} in flux stream")),
+    let mut d = FluxDecoder::default();
+    if !d.feed(data)? {
+        return Err("flux stream without end marker".into());
+    }
+    Ok((d.flux, d.index))
+}
+
+/// Flux stream decoder that takes the stream in pieces as they arrive (an
+/// opcode split between two pieces waits for the rest).
+#[derive(Clone, Debug, Default)]
+pub struct FluxDecoder {
+    /// Transition times in ticks from the stream start.
+    pub flux: Vec<u64>,
+    /// Index pulse times.
+    pub index: Vec<u64>,
+    /// Time of the last transition.
+    now: u64,
+    /// Ticks since then not yet closed by a transition.
+    pending: u64,
+    /// Bytes of an unfinished opcode.
+    rest: Vec<u8>,
+    done: bool,
+}
+
+impl FluxDecoder {
+    /// Ticks covered so far (up to the last transition or space).
+    pub fn time(&self) -> u64 {
+        self.now + self.pending
+    }
+
+    /// Take the next piece; true once the end marker was seen.
+    pub fn feed(&mut self, piece: &[u8]) -> Result<bool, String> {
+        if self.done {
+            return Ok(true);
+        }
+        let mut data = std::mem::take(&mut self.rest);
+        data.extend_from_slice(piece);
+        let get28 = |b: &[u8]| -> u64 {
+            ((b[0] as u64 & 0xFE) >> 1)
+                | ((b[1] as u64 & 0xFE) << 6)
+                | ((b[2] as u64 & 0xFE) << 13)
+                | ((b[3] as u64 & 0xFE) << 20)
+        };
+        let mut i = 0;
+        while i < data.len() {
+            let b = data[i];
+            let need = match b {
+                0..250 => 1,
+                255 => 6,
+                _ => 2,
+            };
+            if i + need > data.len() {
+                break;
+            }
+            match b {
+                0 => {
+                    self.done = true;
+                    return Ok(true);
+                }
+                255 => {
+                    let v = get28(&data[i + 2..i + 6]);
+                    match data[i + 1] {
+                        OP_INDEX => self.index.push(self.now + self.pending + v),
+                        OP_SPACE => self.pending += v,
+                        OP_ASTABLE => {}
+                        op => return Err(format!("bad opcode {op} in flux stream")),
+                    }
+                }
+                1..250 => {
+                    self.now += self.pending + b as u64;
+                    self.pending = 0;
+                    self.flux.push(self.now);
+                }
+                _ => {
+                    self.now +=
+                        self.pending + 250 + (b as u64 - 250) * 255 + data[i + 1] as u64 - 1;
+                    self.pending = 0;
+                    self.flux.push(self.now);
                 }
             }
-            1..250 => {
-                now += pending + b as u64;
-                pending = 0;
-                flux.push(now);
-            }
-            _ => {
-                let &b2 = data.get(i).ok_or("flux stream truncated")?;
-                i += 1;
-                now += pending + 250 + (b as u64 - 250) * 255 + b2 as u64 - 1;
-                pending = 0;
-                flux.push(now);
-            }
+            i += need;
         }
+        self.rest = data[i..].to_vec();
+        Ok(false)
     }
-    Ok((flux, index))
 }
 
 /// Encode flux intervals for WriteFlux (the inverse of [`decode_flux`], as the host
@@ -822,6 +911,21 @@ mod tests {
             .collect();
         assert_eq!(flux, abs);
         assert_eq!(index, vec![abs[1] + 3, abs[7]]);
+        // The same stream in pieces of every size, split anywhere.
+        for size in 1..8 {
+            let mut d = FluxDecoder::default();
+            let mut done = false;
+            for piece in data.chunks(size) {
+                assert!(!done);
+                done = d.feed(piece).unwrap();
+            }
+            assert!(done);
+            assert_eq!(
+                (d.flux, d.index),
+                (flux.clone(), index.clone()),
+                "pieces of {size}"
+            );
+        }
     }
 
     #[test]
