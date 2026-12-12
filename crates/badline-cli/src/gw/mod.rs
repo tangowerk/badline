@@ -1,0 +1,651 @@
+//! Greaseweazle (#70, M54): own driver for the USB flux reader/writer by Keir
+//! Fraser. The command protocol follows the public-domain (Unlicense) host tools:
+//! each command is `[cmd, len, args…]`, answered by `[cmd, ack]`; flux comes as a
+//! byte stream (see [`decode_flux`]) terminated by 0.
+//!
+//! C64 disks are read on a 5.25" PC drive at side 0. On a 96 TPI (1.2 MB) drive
+//! cylinder n is badline's half-track n (track 1 = cylinder 0); on a 48 TPI drive
+//! cylinder n is whole track n + 1. All I/O stays here – the core only gets
+//! finished [`FluxTrack`]s.
+
+pub mod port;
+
+use badline_core::media::{Disk, FluxTrack, HALF_TRACKS, d64, speed_zone};
+use port::Port;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Command answers that take longer than this mean the unit hangs.
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+mod cmd {
+    pub const GET_INFO: u8 = 0;
+    pub const SEEK: u8 = 2;
+    pub const HEAD: u8 = 3;
+    pub const MOTOR: u8 = 6;
+    pub const READ_FLUX: u8 = 7;
+    pub const GET_FLUX_STATUS: u8 = 9;
+    pub const SELECT: u8 = 12;
+    pub const DESELECT: u8 = 13;
+    pub const SET_BUS_TYPE: u8 = 14;
+    pub const GET_PIN: u8 = 20;
+}
+
+/// Flux stream opcodes after a 0xFF byte.
+const OP_INDEX: u8 = 1;
+const OP_SPACE: u8 = 2;
+const OP_ASTABLE: u8 = 3;
+
+fn ack_str(code: u8) -> &'static str {
+    match code {
+        1 => "bad command",
+        2 => "no index pulse (no disk in the drive?)",
+        3 => "track 0 not found",
+        4 => "flux overflow (USB too slow)",
+        5 => "flux underflow",
+        6 => "disk is write protected",
+        7 => "no drive unit selected",
+        8 => "no bus type set",
+        9 => "invalid unit number",
+        10 => "invalid pin",
+        11 => "invalid cylinder",
+        12 => "out of SRAM",
+        13 => "out of flash",
+        _ => "unknown error",
+    }
+}
+
+const ACK_FLUX_OVERFLOW: u8 = 4;
+
+/// A failed command: the firmware's answer code (0 = transport problem).
+#[derive(Debug)]
+pub struct Error {
+    pub ack: u8,
+    pub msg: String,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl From<String> for Error {
+    fn from(msg: String) -> Self {
+        Error { ack: 0, msg }
+    }
+}
+
+impl From<Error> for String {
+    fn from(e: Error) -> Self {
+        e.msg
+    }
+}
+
+/// Firmware and hardware description (GetInfo 0).
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub major: u8,
+    pub minor: u8,
+    pub main_firmware: bool,
+    pub max_cmd: u8,
+    /// Tick rate of all flux times.
+    pub sample_freq: u32,
+    pub hw_model: u8,
+    pub hw_submodel: u8,
+    pub usb_speed: u8,
+    pub mcu_id: u8,
+    pub mcu_mhz: u16,
+    pub mcu_sram_kb: u16,
+    pub usb_buf_kb: u16,
+}
+
+impl Info {
+    fn parse(r: &[u8; 32]) -> Info {
+        let u16_at = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
+        let hw_model = if r[8] == 0 { 1 } else { r[8] };
+        Info {
+            major: r[0],
+            minor: r[1],
+            main_firmware: r[2] != 0,
+            max_cmd: r[3],
+            sample_freq: u32::from_le_bytes([r[4], r[5], r[6], r[7]]),
+            hw_model,
+            hw_submodel: r[9],
+            usb_speed: r[10],
+            mcu_id: r[11],
+            mcu_mhz: u16_at(12),
+            mcu_sram_kb: u16_at(14),
+            usb_buf_kb: u16_at(16),
+        }
+    }
+
+    /// "V4.1" etc. (names as the host tools print them).
+    pub fn model(&self) -> String {
+        let name = match (self.hw_model, self.hw_submodel) {
+            (1, 0) => "F1",
+            (1, 1) => "F1 Plus",
+            (1, 2) => "F1 Plus (Unbuffered)",
+            (4, 0) => "V4",
+            (4, 1) => "V4 Slim",
+            (4, 2) => "V4.1",
+            (7, 0) => "F7 v1",
+            (7, 1) => "F7 Plus (v1)",
+            (7, 2) => "F7 Lightning",
+            (7, 3) => "F7 v2",
+            (7, 4) => "F7 Plus (v2)",
+            (7, 5) => "F7 Lightning Plus",
+            (7, 6) => "F7 Slim",
+            (7, 7) => "F7 v3",
+            (8, _) => return "Adafruit Floppy".into(),
+            (m, s) => return format!("Greaseweazle (model {m}.{s})"),
+        };
+        format!("Greaseweazle {name}")
+    }
+}
+
+/// Floppy bus and unit: PC (IBM) drives A/B, or Shugart units 0-2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DriveSel {
+    pub shugart: bool,
+    pub unit: u8,
+}
+
+impl DriveSel {
+    /// "A", "B" (PC cable, drive after/before the twist) or "0".."2" (Shugart).
+    pub fn parse(s: &str) -> Result<DriveSel, String> {
+        match s.to_ascii_uppercase().as_str() {
+            "A" => Ok(DriveSel {
+                shugart: false,
+                unit: 0,
+            }),
+            "B" => Ok(DriveSel {
+                shugart: false,
+                unit: 1,
+            }),
+            "0" | "1" | "2" => Ok(DriveSel {
+                shugart: true,
+                unit: s.parse().unwrap(),
+            }),
+            _ => Err(format!("drive {s:?}: use A, B, 0, 1 or 2")),
+        }
+    }
+}
+
+/// An open Greaseweazle.
+pub struct Unit {
+    port: Port,
+    pub path: PathBuf,
+    pub info: Info,
+}
+
+impl Unit {
+    /// Open `path`, or the first device that looks like a Greaseweazle.
+    pub fn open(path: Option<&Path>) -> Result<Unit, String> {
+        let path = match path {
+            Some(p) => p.to_path_buf(),
+            None => port::candidates()
+                .into_iter()
+                .next()
+                .ok_or("no Greaseweazle found (plugged in? pass --device)")?,
+        };
+        let mut port = Port::open(&path)?;
+        port.clear_comms()?;
+        let mut unit = Unit {
+            port,
+            path,
+            info: Info::parse(&[0; 32]),
+        };
+        unit.cmd(&[cmd::GET_INFO, 3, 0])?;
+        let mut r = [0u8; 32];
+        unit.port.read_exact(&mut r, TIMEOUT)?;
+        unit.info = Info::parse(&r);
+        if !unit.info.main_firmware {
+            return Err(format!(
+                "{}: Greaseweazle is in firmware update mode",
+                unit.path.display()
+            ));
+        }
+        if (unit.info.major, unit.info.minor) < (0, 31) {
+            return Err(format!(
+                "{}: firmware {}.{} is too old (update it with `gw update`)",
+                unit.path.display(),
+                unit.info.major,
+                unit.info.minor
+            ));
+        }
+        Ok(unit)
+    }
+
+    fn cmd(&mut self, c: &[u8]) -> Result<(), Error> {
+        self.port.write_all(c)?;
+        let mut r = [0u8; 2];
+        self.port.read_exact(&mut r, TIMEOUT)?;
+        if r[0] != c[0] {
+            return Err(format!(
+                "Greaseweazle answered garbage ({:02x} to command {:02x})",
+                r[0], c[0]
+            )
+            .into());
+        }
+        if r[1] != 0 {
+            return Err(Error {
+                ack: r[1],
+                msg: format!("Greaseweazle: {}", ack_str(r[1])),
+            });
+        }
+        Ok(())
+    }
+
+    /// Select a drive, set its bus and start its motor; the returned guard stops
+    /// the motor and deselects when dropped.
+    pub fn drive(&mut self, sel: DriveSel) -> Result<Drive<'_>, Error> {
+        self.cmd(&[cmd::SET_BUS_TYPE, 3, if sel.shugart { 2 } else { 1 }])?;
+        self.cmd(&[cmd::SELECT, 3, sel.unit])?;
+        let d = Drive { unit: self, sel };
+        d.unit.cmd(&[cmd::MOTOR, 4, sel.unit, 1])?;
+        Ok(d)
+    }
+}
+
+/// A selected drive with its motor running.
+pub struct Drive<'a> {
+    unit: &'a mut Unit,
+    sel: DriveSel,
+}
+
+impl Drop for Drive<'_> {
+    fn drop(&mut self) {
+        let _ = self.unit.cmd(&[cmd::MOTOR, 4, self.sel.unit, 0]);
+        let _ = self.unit.cmd(&[cmd::DESELECT, 2]);
+    }
+}
+
+impl Drive<'_> {
+    pub fn info(&self) -> &Info {
+        &self.unit.info
+    }
+
+    /// Move the heads to `cyl` and select side `head`.
+    pub fn seek(&mut self, cyl: i16, head: u8) -> Result<(), Error> {
+        if let Ok(c) = i8::try_from(cyl) {
+            self.unit.cmd(&[cmd::SEEK, 3, c as u8])?;
+        } else {
+            let b = cyl.to_le_bytes();
+            self.unit.cmd(&[cmd::SEEK, 4, b[0], b[1]])?;
+        }
+        self.unit.cmd(&[cmd::HEAD, 3, head])
+    }
+
+    /// Level of a floppy bus pin (26 = /TRK0, 28 = /WRPROT: false = asserted).
+    pub fn pin(&mut self, pin: u8) -> Result<bool, Error> {
+        self.unit.cmd(&[cmd::GET_PIN, 3, pin])?;
+        let mut v = [0u8];
+        self.unit.port.read_exact(&mut v, TIMEOUT)?;
+        Ok(v[0] != 0)
+    }
+
+    /// Write-protect tab present (the drive reports /WRPROT low).
+    pub fn write_protected(&mut self) -> Result<bool, Error> {
+        Ok(!self.pin(28)?)
+    }
+
+    /// Sample the current track for `revs` full revolutions (index to index); the
+    /// stream starts anywhere, so it covers revs + 1 index pulses.
+    pub fn read_flux(&mut self, revs: u16) -> Result<Flux, Error> {
+        let mut tries = 0;
+        loop {
+            match self.read_flux_once(revs) {
+                Err(e) if e.ack == ACK_FLUX_OVERFLOW && tries < 5 => tries += 1,
+                r => return r,
+            }
+        }
+    }
+
+    fn read_flux_once(&mut self, revs: u16) -> Result<Flux, Error> {
+        let mut c = vec![cmd::READ_FLUX, 8];
+        c.extend_from_slice(&0u32.to_le_bytes()); // ticks: 0 = until the index count
+        c.extend_from_slice(&(revs + 1).to_le_bytes());
+        self.unit.cmd(&c)?;
+        let mut data = Vec::with_capacity(1 << 20);
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            let n = self.unit.port.read_some(&mut buf, TIMEOUT)?;
+            if n == 0 {
+                return Err("Greaseweazle: flux stream stalled".to_string().into());
+            }
+            data.extend_from_slice(&buf[..n]);
+            if data.last() == Some(&0) {
+                break;
+            }
+        }
+        self.unit.cmd(&[cmd::GET_FLUX_STATUS, 2])?;
+        let (flux, index) = decode_flux(&data)?;
+        Ok(Flux {
+            flux,
+            index,
+            freq: self.unit.info.sample_freq,
+        })
+    }
+}
+
+/// Decoded flux: absolute times of transitions and index pulses in sample ticks
+/// from the start of the stream.
+#[derive(Clone, Debug, Default)]
+pub struct Flux {
+    pub flux: Vec<u64>,
+    pub index: Vec<u64>,
+    pub freq: u32,
+}
+
+impl Flux {
+    /// Full revolutions in the sample.
+    pub fn revolutions(&self) -> usize {
+        self.index.len().saturating_sub(1)
+    }
+
+    /// Revolution `k`: transition times from its index pulse and its length.
+    pub fn revolution(&self, k: usize) -> Option<(Vec<u64>, u64)> {
+        let (&a, &b) = (self.index.get(k)?, self.index.get(k + 1)?);
+        let lo = self.flux.partition_point(|&t| t < a);
+        let hi = self.flux.partition_point(|&t| t < b);
+        Some((self.flux[lo..hi].iter().map(|&t| t - a).collect(), b - a))
+    }
+
+    /// Revolution `k` as a badline half-track of speed zone `zone`.
+    pub fn track(&self, k: usize, zone: u8) -> Option<FluxTrack> {
+        let (times, rev) = self.revolution(k)?;
+        Some(FluxTrack::from_times(times, rev, zone))
+    }
+
+    /// Rotation speed of revolution `k` in RPM.
+    pub fn rpm(&self, k: usize) -> Option<f64> {
+        let (_, rev) = self.revolution(k)?;
+        Some(60.0 * self.freq as f64 / rev as f64)
+    }
+}
+
+/// Decode a flux read stream (terminated by 0): bytes 1-249 are an interval,
+/// 250-254 + a second byte an interval of 250..1524, 0xFF starts an opcode with a
+/// 28-bit operand in four bytes (bit 0 of each byte set). Index = pulse at the
+/// current time + operand; Space = operand ticks added to the next interval.
+pub fn decode_flux(data: &[u8]) -> Result<(Vec<u64>, Vec<u64>), String> {
+    let mut flux = Vec::with_capacity(data.len());
+    let mut index = Vec::new();
+    let mut now: u64 = 0; // time of the last transition
+    let mut pending: u64 = 0; // ticks since then not yet closed by a transition
+    let mut i = 0;
+    let get28 = |i: &mut usize| -> Result<u64, String> {
+        let b = data.get(*i..*i + 4).ok_or("flux stream truncated")?;
+        *i += 4;
+        Ok(((b[0] as u64 & 0xFE) >> 1)
+            | ((b[1] as u64 & 0xFE) << 6)
+            | ((b[2] as u64 & 0xFE) << 13)
+            | ((b[3] as u64 & 0xFE) << 20))
+    };
+    loop {
+        let &b = data.get(i).ok_or("flux stream without end marker")?;
+        i += 1;
+        match b {
+            0 => break,
+            255 => {
+                let &op = data.get(i).ok_or("flux stream truncated")?;
+                i += 1;
+                let v = get28(&mut i)?;
+                match op {
+                    OP_INDEX => index.push(now + pending + v),
+                    OP_SPACE => pending += v,
+                    OP_ASTABLE => {}
+                    _ => return Err(format!("bad opcode {op} in flux stream")),
+                }
+            }
+            1..250 => {
+                now += pending + b as u64;
+                pending = 0;
+                flux.push(now);
+            }
+            _ => {
+                let &b2 = data.get(i).ok_or("flux stream truncated")?;
+                i += 1;
+                now += pending + 250 + (b as u64 - 250) * 255 + b2 as u64 - 1;
+                pending = 0;
+                flux.push(now);
+            }
+        }
+    }
+    Ok((flux, index))
+}
+
+/// What to read from a C64 disk.
+#[derive(Clone, Debug)]
+pub struct ReadOpts {
+    /// Badline half-track positions (0 = track 1) to read.
+    pub positions: Vec<usize>,
+    /// The drive steps 96 tracks per inch (1.2 MB drive: half-tracks reachable),
+    /// 48 (360 KB drive: one cylinder per whole track); `None` = detect from the disk.
+    pub tpi96: Option<bool>,
+    /// Revolutions to sample per position.
+    pub revs: u16,
+}
+
+impl Default for ReadOpts {
+    fn default() -> Self {
+        ReadOpts {
+            positions: (0..HALF_TRACKS).collect(),
+            tpi96: None,
+            revs: 2,
+        }
+    }
+}
+
+/// Progress of [`read_disk`] per position read.
+pub struct TrackRead<'a> {
+    pub half: usize,
+    pub flux: &'a Flux,
+    pub track: &'a FluxTrack,
+}
+
+/// Tell a 96 TPI from a 48 TPI drive by the sector headers at cylinder 2: track 2
+/// there means 96 TPI, track 3 means 48 TPI. `None` when neither decodes
+/// (unformatted or non-standard disk).
+pub fn detect_tpi(drive: &mut Drive) -> Result<Option<bool>, Error> {
+    drive.seek(2, 0)?;
+    let flux = drive.read_flux(1)?;
+    let good = |track: u8| {
+        flux.track(0, speed_zone(track))
+            .map(|t| {
+                d64::read_sectors(&t, track)
+                    .iter()
+                    .filter(|s| s.is_some())
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    let (t2, t3) = (good(2), good(3));
+    Ok(match (t2, t3) {
+        (0, 0) => None,
+        _ => Some(t2 >= t3),
+    })
+}
+
+/// Read a C64 disk (side 0). Half-track positions a 48 TPI drive cannot reach are
+/// skipped; reading stops at the first cylinder the drive refuses. Returns the disk
+/// and whether the drive stepped at 96 TPI.
+pub fn read_disk(
+    drive: &mut Drive,
+    opts: &ReadOpts,
+    mut progress: impl FnMut(TrackRead),
+) -> Result<(Disk, bool), String> {
+    let tpi96 = match opts.tpi96 {
+        Some(t) => t,
+        None => detect_tpi(drive)?.ok_or(
+            "cannot tell the drive's track pitch from this disk (no standard sectors \
+             on track 2/3): pass --tpi 48 or --tpi 96",
+        )?,
+    };
+    let mut disk = Disk::blank();
+    for &half in &opts.positions {
+        if half >= HALF_TRACKS || (!tpi96 && half % 2 == 1) {
+            continue;
+        }
+        let cyl = if tpi96 { half } else { half / 2 } as i16;
+        match drive.seek(cyl, 0) {
+            Err(e) if e.ack == 11 => break, // beyond the drive's last cylinder
+            r => r?,
+        }
+        let flux = drive.read_flux(opts.revs)?;
+        if flux.revolutions() == 0 {
+            return Err(format!(
+                "track {}: no full revolution sampled",
+                half as f32 / 2.0 + 1.0
+            ));
+        }
+        let track = flux
+            .track(0, speed_zone((half / 2 + 1) as u8))
+            .expect("one revolution");
+        progress(TrackRead {
+            half,
+            flux: &flux,
+            track: &track,
+        });
+        disk.tracks[half] = track;
+    }
+    drive.seek(0, 0).map_err(String::from)?;
+    disk.write_protect = drive.write_protected().unwrap_or(false);
+    Ok((disk, tpi96))
+}
+
+/// Parse a track list like "1-35", "18", "1-40,18.5" (whole and half tracks,
+/// 1-based) into half-track positions. `halves` also adds the half-track after
+/// each whole track of a range.
+pub fn parse_tracks(spec: &str, halves: bool) -> Result<Vec<usize>, String> {
+    let pos = |s: &str| -> Result<usize, String> {
+        let t: f64 = s.trim().parse().map_err(|_| format!("bad track {s:?}"))?;
+        let h = (t - 1.0) * 2.0;
+        if h < 0.0 || h.fract() != 0.0 || h as usize >= HALF_TRACKS {
+            return Err(format!("track {s} out of range (1-42.5, steps of .5)"));
+        }
+        Ok(h as usize)
+    };
+    let mut out = Vec::new();
+    for part in spec.split(',').filter(|p| !p.trim().is_empty()) {
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b) = (pos(a)?, pos(b)?);
+                if a > b {
+                    return Err(format!("bad range {part:?}"));
+                }
+                let end = if halves {
+                    (b + 1).min(HALF_TRACKS - 1)
+                } else {
+                    b
+                };
+                out.extend((a..=end).filter(|h| halves || h % 2 == a % 2));
+            }
+            None => out.push(pos(part)?),
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encode intervals the way the firmware does (and the host tools' writer).
+    fn encode(intervals: &[u64], index_after: &[(usize, u64)]) -> Vec<u8> {
+        let mut d = Vec::new();
+        let put28 = |d: &mut Vec<u8>, x: u64| {
+            d.push(1 | ((x << 1) & 255) as u8);
+            d.push(1 | ((x >> 6) & 255) as u8);
+            d.push(1 | ((x >> 13) & 255) as u8);
+            d.push(1 | ((x >> 20) & 255) as u8);
+        };
+        for (k, &v) in intervals.iter().enumerate() {
+            for &(at, off) in index_after {
+                if at == k {
+                    d.push(255);
+                    d.push(OP_INDEX);
+                    put28(&mut d, off);
+                }
+            }
+            if v < 250 {
+                d.push(v as u8);
+            } else if v < 1525 {
+                let high = (v - 250) / 255;
+                d.push(250 + high as u8);
+                d.push(1 + ((v - 250) % 255) as u8);
+            } else {
+                d.push(255);
+                d.push(OP_SPACE);
+                put28(&mut d, v - 249);
+                d.push(249);
+            }
+        }
+        d.push(0);
+        d
+    }
+
+    #[test]
+    fn decodes_all_interval_forms_and_index_pulses() {
+        let iv = [5, 249, 250, 251, 1000, 1524, 1525, 100_000, 7];
+        // Index 3 ticks into interval 2 (after transition 1).
+        let data = encode(&iv, &[(2, 3), (8, 0)]);
+        let (flux, index) = decode_flux(&data).unwrap();
+        let mut t = 0;
+        let abs: Vec<u64> = iv
+            .iter()
+            .map(|v| {
+                t += v;
+                t
+            })
+            .collect();
+        assert_eq!(flux, abs);
+        assert_eq!(index, vec![abs[1] + 3, abs[7]]);
+    }
+
+    #[test]
+    fn revolution_cuts_at_index_pulses() {
+        let f = Flux {
+            flux: vec![10, 20, 30, 40, 50, 60],
+            index: vec![15, 45],
+            freq: 72_000_000,
+        };
+        assert_eq!(f.revolution(0), Some((vec![5, 15, 25], 30)));
+        assert_eq!(f.revolution(1), None);
+        let t = f.track(0, 3).unwrap();
+        // 5/30, 15/30, 25/30 of a revolution.
+        assert_eq!(*t.flux, vec![533_333, 1_600_000, 2_666_667]);
+    }
+
+    #[test]
+    fn track_lists() {
+        assert_eq!(parse_tracks("1-3", false).unwrap(), vec![0, 2, 4]);
+        assert_eq!(parse_tracks("1-3", true).unwrap(), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(parse_tracks("18,1.5", false).unwrap(), vec![1, 34]);
+        assert_eq!(parse_tracks("42.5", true).unwrap(), vec![83]);
+        assert!(parse_tracks("43", false).is_err());
+        assert!(parse_tracks("1.25", false).is_err());
+    }
+
+    #[test]
+    fn drive_letters() {
+        assert_eq!(
+            DriveSel::parse("a").unwrap(),
+            DriveSel {
+                shugart: false,
+                unit: 0
+            }
+        );
+        assert_eq!(
+            DriveSel::parse("2").unwrap(),
+            DriveSel {
+                shugart: true,
+                unit: 2
+            }
+        );
+        assert!(DriveSel::parse("C").is_err());
+    }
+}

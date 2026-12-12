@@ -293,6 +293,18 @@ enum Cmd {
         roms: Option<PathBuf>,
     },
     /// Show, or download, the C64 system ROMs.
+    /// Greaseweazle (USB floppy flux interface): read real C64 disks on a 5.25" PC
+    /// drive.
+    Gw {
+        #[command(subcommand)]
+        action: GwCmd,
+        /// Serial device (default: the first Greaseweazle found).
+        #[arg(long, global = true)]
+        device: Option<PathBuf>,
+        /// Drive: A or B (PC cable), 0-2 (Shugart bus).
+        #[arg(long, global = true, default_value = "A")]
+        drive: String,
+    },
     Roms {
         #[command(subcommand)]
         action: RomsCmd,
@@ -516,11 +528,136 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum GwCmd {
+    /// Show the Greaseweazle's firmware and hardware, and the drive's speed.
+    Info,
+    /// Read a C64 disk (side 0) into an image: .scp/.p64 (lossless flux), .g64,
+    /// .nib/.nbz or .d64 (only if every sector reads cleanly).
+    Read {
+        output: PathBuf,
+        /// Tracks to read (1-based, ranges and .5 half tracks: "1-35", "1-40,18.5").
+        #[arg(long, default_value = "1-42")]
+        tracks: String,
+        /// Only whole tracks (faster; half tracks matter for some copy protections).
+        #[arg(long)]
+        whole: bool,
+        /// Track pitch of the drive: 96 (1.2 MB drive, half tracks reachable), 48
+        /// (360 KB drive, whole tracks only) or auto (from the sector headers at
+        /// cylinder 2).
+        #[arg(long, default_value = "auto")]
+        tpi: String,
+        /// Revolutions to sample per track.
+        #[arg(long, default_value_t = 2)]
+        revs: u16,
+    },
+}
+
+#[derive(Subcommand)]
 enum RomsCmd {
     /// Show which ROMs are present and whether they are the stock images.
     Status,
     /// Download the stock ROMs from zimmers.net (SHA-256 verified).
     Fetch,
+}
+
+fn gw_cmd(action: GwCmd, device: Option<&Path>, drive: &str) -> Result<(), String> {
+    use badline_cli::gw;
+    use badline_core::media::{HALF_TRACKS, d64};
+    let sel = gw::DriveSel::parse(drive)?;
+    let mut unit = gw::Unit::open(device)?;
+    let i = unit.info.clone();
+    match action {
+        GwCmd::Info => {
+            println!("device:   {}", unit.path.display());
+            println!("model:    {}", i.model());
+            println!("firmware: {}.{}", i.major, i.minor);
+            println!("sampling: {} MHz", i.sample_freq as f64 / 1e6);
+            let mut d = unit.drive(sel).map_err(String::from)?;
+            d.seek(0, 0).map_err(String::from)?;
+            let f = d.read_flux(2).map_err(String::from)?;
+            match f.rpm(0) {
+                Some(rpm) => println!("drive {drive}: {rpm:.2} rpm"),
+                None => println!("drive {drive}: no index pulses (no disk?)"),
+            }
+            let wp = d.write_protected().map_err(String::from)?;
+            println!("write protect: {}", if wp { "on" } else { "off" });
+            match gw::detect_tpi(&mut d).map_err(String::from)? {
+                Some(t) => println!(
+                    "track pitch: {} TPI (from the disk)",
+                    if t { 96 } else { 48 }
+                ),
+                None => println!("track pitch: unknown (no standard C64 sectors at cylinder 2)"),
+            }
+            Ok(())
+        }
+        GwCmd::Read {
+            output,
+            tracks,
+            whole,
+            tpi,
+            revs,
+        } => {
+            let tpi96 = match tpi.as_str() {
+                "auto" => None,
+                "96" => Some(true),
+                "48" => Some(false),
+                t => return Err(format!("--tpi {t}: use auto, 48 or 96")),
+            };
+            let ext = output
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let opts = gw::ReadOpts {
+                positions: gw::parse_tracks(&tracks, !whole)?,
+                tpi96,
+                revs: revs.max(1),
+            };
+            let mut d = unit.drive(sel).map_err(String::from)?;
+            let mut bad = 0;
+            let (disk, tpi96) = gw::read_disk(&mut d, &opts, |r| {
+                let track = (r.half / 2 + 1) as u8;
+                let rpm = r.flux.rpm(0).unwrap_or(0.0);
+                let mut line = format!(
+                    "track {:>4}: {rpm:6.2} rpm, {:>6} transitions",
+                    format!("{}{}", track, if r.half % 2 == 1 { ".5" } else { "" }),
+                    r.track.flux.len()
+                );
+                if r.half % 2 == 0 && track <= 40 {
+                    let secs = d64::read_sectors(r.track, track);
+                    let ok = secs.iter().filter(|s| s.is_some()).count();
+                    line += &format!(", sectors {ok}/{}", secs.len());
+                    if ok < secs.len() && track <= 35 {
+                        bad += 1;
+                    }
+                }
+                println!("{line}");
+            })?;
+            drop(d);
+            let image = disk.to_image(&ext)?;
+            std::fs::write(&output, image).map_err(|e| format!("{}: {e}", output.display()))?;
+            let read = disk.tracks[..HALF_TRACKS]
+                .iter()
+                .filter(|t| !t.flux.is_empty())
+                .count();
+            println!(
+                "{}: {read} positions with flux ({} TPI drive){}{}",
+                output.display(),
+                if tpi96 { 96 } else { 48 },
+                if bad > 0 {
+                    format!(", {bad} of tracks 1-35 with unreadable sectors")
+                } else {
+                    String::new()
+                },
+                if disk.write_protect {
+                    ", write protected"
+                } else {
+                    ""
+                }
+            );
+            Ok(())
+        }
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -782,6 +919,11 @@ fn main() -> ExitCode {
             let _ = std::io::stdout().write_all(badline_cli::licenses::TEXT.as_bytes());
             Ok(())
         }
+        Cmd::Gw {
+            action,
+            device,
+            drive,
+        } => gw_cmd(action, device.as_deref(), &drive),
         Cmd::Roms { action, dir } => {
             let dir = roms::resolve_dir(dir.as_deref());
             match action {

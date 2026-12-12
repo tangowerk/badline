@@ -12,6 +12,7 @@ pub mod diskset;
 pub mod fastloaders;
 #[cfg(feature = "gui")]
 pub mod gui;
+pub mod gw;
 pub mod hashtest;
 pub mod hvsc;
 pub mod koala;

@@ -76,6 +76,29 @@ impl FluxTrack {
         }
     }
 
+    /// One revolution from transition times measured from the index pulse, in any
+    /// unit with `rev` units per revolution (times ≥ `rev` are dropped). Angles are
+    /// `round(t · REV / rev)`; transitions that round onto the previous one are
+    /// merged. The cell grid is the standard grid of `zone`.
+    pub fn from_times(times: impl IntoIterator<Item = u64>, rev: u64, zone: u8) -> Self {
+        let rev = rev.max(1) as u128;
+        let mut flux = Vec::new();
+        for t in times {
+            let a = (t as u128 * REV as u128 * 2 + rev) / (2 * rev);
+            if a >= REV as u128 {
+                break;
+            }
+            let a = a as u32;
+            if flux.last().is_none_or(|&l| a > l) {
+                flux.push(a);
+            }
+        }
+        FluxTrack {
+            flux: Arc::new(flux),
+            cells: REV / (4 * (16 - zone as u32)),
+        }
+    }
+
     /// Speed zone of the cell grid (`cells` = REV / (4 · (16 − zone))).
     pub fn zone(&self) -> u8 {
         if self.cells == 0 {

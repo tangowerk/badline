@@ -280,6 +280,10 @@ All hotkeys can be rebound in INPUT → Hotkeys, to other keys or to gamepad but
   with the 1541-II and the original 1541 DOS; fast loaders (Krill, Spindle,
   Bitfire, Sparkle, …) load demos as on x64sc. An idle drive is fast-forwarded
   exactly (bit-identical), so an attached 1541 costs almost nothing.
+- **Real disks via Greaseweazle** (own driver, no `gw` tools needed): `badline gw read
+  disk.scp` reads a C64 disk on a 5.25" PC drive at flux level (all tracks incl.
+  half tracks on a 1.2 MB drive; 48/96 TPI detected from the disk) into .scp/.p64
+  (lossless), .g64, .nib/.nbz or .d64; `badline gw info` shows the unit and the drive.
 - Virtual drive (`--vdrive`, or `--disk <directory>`): an IEC device without a drive
   CPU, with a DOS on top of a D64/G64 image or a host directory – files (PRG/SEQ/USR,
   REL records with side sectors), channel 15 commands (N/S/R/C/V/I, P, B-R/B-W/B-A/
@@ -331,6 +335,7 @@ badline c64 --disk ./folder --type 'LOAD"$",8\n'             # virtual drive on 
 badline c64 --cart game.crt --cycles 50000000 --save-state s.bls  # run a cartridge, save a state
 badline c64 --load-state s.bls --cycles 1000000 --screenshot out.png  # resume it
 badline sid tune.sid --song 2 --seconds 60 --wav out.wav     # play a SID tune headless
+badline gw read disk.scp                                     # read a real disk with a Greaseweazle
 badline c64 --disk demo.d64 --autoload --cycles 30000000 --rip out/  # rip graphics + music
 badline c64 --disk demo.d64 --autoload --cycles 30000000 --video demo.mp4  # record a video
 badline c64 --disk game.d64 --autoload --cycles 90000000 --save-snapshot-crt game.crt  # running program as a startable EasyFlash cartridge

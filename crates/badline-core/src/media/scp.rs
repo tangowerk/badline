@@ -8,10 +8,12 @@
 //! 16-bit gaps (0 = add 65536 to the next value). The checksum is the byte sum from
 //! offset 0x10 to the end.
 //!
-//! Track numbering for the 1541 (verify against Greaseweazle/SCP images of real
-//! C64 disks): entries are interleaved by head (index = cylinder · 2 + head), side 0
-//! only. With the 96 TPI flag a cylinder is a half-track (that is how badline
-//! writes them: all 84 half-track positions), else a whole track.
+//! Track numbering for the 1541: entries are interleaved by head (index = cylinder ·
+//! 2 + head), side 0 only. With the 96 TPI flag a cylinder is a half-track (that is
+//! how badline writes them: all 84 half-track positions), else a whole track –
+//! unless the sector headers at cylinder 2 say track 3 (a 48 TPI drive captured
+//! with the flag set, as `gw read --tracks c=0-83` does; checked with real
+//! Greaseweazle captures, M54).
 //!
 //! Angles are 16 MHz ticks (62.5 ns) at 300 RPM, SCP ticks are 25 ns: export maps the
 //! absolute angle `a` to `round(2.5·a)`, import maps back with `round(0.4·t)` scaled
@@ -19,7 +21,8 @@
 //! takes the first revolution of each track (verify for real captures: a later,
 //! better one may be preferable).
 
-use super::{Disk, FluxTrack, HALF_TRACKS, REV, speed_zone};
+use super::d64::read_sectors;
+use super::{Disk, FluxTrack, HALF_TRACKS, speed_zone};
 
 pub const SIGNATURE: &[u8] = b"SCP";
 
@@ -59,7 +62,8 @@ pub fn parse(data: &[u8]) -> Result<Disk, String> {
     // Single-sided images are usually interleaved (odd entries empty); some tools
     // number them consecutively.
     let consecutive = heads == 1 && offsets.iter().skip(1).step_by(2).any(|&o| o != 0);
-    let mut disk = Disk::blank();
+    // Revolutions per cylinder: (cylinder, transition times in ns, revolution in ns).
+    let mut revs: Vec<(usize, Vec<u64>, u64)> = Vec::new();
     for (i, &off) in offsets.iter().enumerate() {
         if off == 0 {
             continue;
@@ -71,12 +75,7 @@ pub fn parse(data: &[u8]) -> Result<Disk, String> {
         } else {
             continue; // side 1
         };
-        let half = if flags & FLAG_96TPI != 0 {
-            cyl
-        } else {
-            cyl * 2
-        };
-        if half >= HALF_TRACKS {
+        if cyl >= HALF_TRACKS {
             continue;
         }
         let off = off as usize;
@@ -89,37 +88,47 @@ pub fn parse(data: &[u8]) -> Result<Disk, String> {
         let cells = data
             .get(start..start + 2 * count)
             .ok_or("SCP: flux data out of range")?;
-        // Revolution length in 62.5 ns units: index time scaled to REV.
         let rev_ns = if index_time > 0 {
             index_time * ns_per_tick
         } else {
             TICKS_PER_REV * 25
         };
         let mut t: u64 = 0;
-        let mut flux = Vec::with_capacity(count);
-        for c in cells.as_chunks::<2>().0 {
-            let v = u16::from_be_bytes([c[0], c[1]]) as u64;
-            if v == 0 {
-                t += 65536;
-                continue;
-            }
-            t += v;
-            // Angle = round(t·ns / rev_ns · REV).
-            let a = ((t * ns_per_tick) as u128 * REV as u128 * 2 + rev_ns as u128)
-                / (2 * rev_ns as u128);
-            if a >= REV as u128 {
-                break;
-            }
-            let a = a as u32;
-            if flux.last().is_none_or(|&l| a > l) {
-                flux.push(a);
-            }
+        let times = cells
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter_map(|c| {
+                let v = u16::from_be_bytes([c[0], c[1]]) as u64;
+                if v == 0 {
+                    t += 65536;
+                    return None;
+                }
+                t += v;
+                Some(t * ns_per_tick)
+            })
+            .collect();
+        revs.push((cyl, times, rev_ns));
+    }
+    // The 96 TPI flag says what the capturing tool assumed, not what the drive did:
+    // a capture of all cylinders on a 48 TPI drive is flagged 96 TPI but holds track
+    // 3 at cylinder 2. Trust the sector headers there when they decode.
+    let mut tpi96 = flags & FLAG_96TPI != 0;
+    if tpi96 && let Some((_, times, rev)) = revs.iter().find(|r| r.0 == 2) {
+        let t = FluxTrack::from_times(times.iter().copied(), *rev, speed_zone(2));
+        let good = |track| read_sectors(&t, track).iter().flatten().count();
+        if good(3) > good(2) {
+            tpi96 = false;
+        }
+    }
+    let mut disk = Disk::blank();
+    for (cyl, times, rev) in revs {
+        let half = if tpi96 { cyl } else { cyl * 2 };
+        if half >= HALF_TRACKS {
+            continue;
         }
         let zone = speed_zone((half / 2 + 1) as u8);
-        disk.tracks[half] = FluxTrack {
-            flux: flux.into(),
-            cells: REV / (4 * (16 - zone as u32)),
-        };
+        disk.tracks[half] = FluxTrack::from_times(times, rev, zone);
     }
     Ok(disk)
 }
@@ -177,6 +186,7 @@ pub fn write(disk: &Disk) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::media::REV;
 
     #[test]
     fn round_trip_is_lossless() {
@@ -199,5 +209,33 @@ mod tests {
                 .enumerate()
                 .all(|(i, t)| (i == 0 || i == 35) != t.flux.is_empty())
         );
+    }
+
+    #[test]
+    fn flag_96tpi_from_a_48tpi_drive_is_corrected() {
+        let d64 = crate::media::d64::build("TPI", b"42", &[("A", &[1, 8, 0])]).unwrap();
+        let disk = Disk::from_image(&d64).unwrap();
+        // What a 48 TPI drive captures cylinder by cylinder, flagged 96 TPI.
+        let mut capture = Disk::blank();
+        for cyl in 0..HALF_TRACKS / 2 {
+            capture.tracks[cyl] = disk.tracks[cyl * 2].clone();
+        }
+        let back = parse(&write(&capture)).unwrap();
+        for half in (0..70).step_by(2) {
+            let track = (half / 2 + 1) as u8;
+            let n = read_sectors(&back.tracks[half], track)
+                .iter()
+                .flatten()
+                .count();
+            assert_eq!(
+                n,
+                crate::media::d64::sectors(track) as usize,
+                "track {track}"
+            );
+            assert!(back.tracks[half + 1].flux.is_empty());
+        }
+        // badline's own 96 TPI export keeps its half-track layout.
+        let own = parse(&write(&disk)).unwrap();
+        assert_eq!(read_sectors(&own.tracks[2], 2).iter().flatten().count(), 21);
     }
 }
