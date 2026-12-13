@@ -246,6 +246,10 @@ pub struct DrivesConfig {
     pub drive9: DriveMode,
     /// KERNAL LOAD/SAVE traps for virtual drives.
     pub traps: bool,
+    /// The PC drive on the Greaseweazle (#70): 48 = 360 KB (one cylinder per
+    /// track), 96 = 1.2 MB (half tracks), 0 = not set. Writing an image needs it –
+    /// a wrong pitch scrambles the disk.
+    pub gw_tpi: u16,
 }
 
 impl Default for DrivesConfig {
@@ -254,11 +258,27 @@ impl Default for DrivesConfig {
             drive8: DriveMode::True1541,
             drive9: DriveMode::Off,
             traps: true,
+            gw_tpi: 0,
         }
     }
 }
 
 impl DrivesConfig {
+    /// The Greaseweazle drive's pitch (true = 96 TPI), when set.
+    pub fn gw_tpi96(&self) -> Option<bool> {
+        match self.gw_tpi {
+            48 => Some(false),
+            96 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// How a live disk finds the pitch: from the disk, the setting for blank ones.
+    pub fn gw_pitch(&self) -> crate::gw::live::Pitch {
+        use crate::gw::live::Pitch;
+        self.gw_tpi96().map_or(Pitch::Detect, Pitch::DetectOr)
+    }
+
     pub fn mode(&self, device: u8) -> DriveMode {
         if device == 9 {
             self.drive9

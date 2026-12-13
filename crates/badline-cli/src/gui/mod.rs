@@ -980,6 +980,8 @@ impl App {
     }
 
     fn gui_call(&mut self, a: &serde_json::Value) -> Result<String, String> {
+        // Numbers may come as text from clients with an older tool schema.
+        let num = |v: &serde_json::Value| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok());
         let obj = a.as_object().ok_or("gui: arguments must be an object")?;
         if obj.is_empty() {
             return Err("gui: nothing to do (see the tool description)".into());
@@ -1111,12 +1113,32 @@ impl App {
                 "notice" => self.shared.notice(text.to_string()),
                 "real_disk" => {
                     // The Greaseweazle disk for drive 8/9 (#70): read in the background.
-                    let dev = v
-                        .as_u64()
+                    let dev = num(v)
                         .filter(|d| (8..=9).contains(d))
                         .ok_or("gui: real_disk must be the drive number 8 or 9".to_string())?
                         as u8;
-                    self.send(Cmd::InsertLive(dev));
+                    self.send(Cmd::InsertLive(dev, self.cfg.drives.gw_pitch()));
+                }
+                "gw_tpi" => {
+                    // The Greaseweazle drive type (MEDIA tab, drive page).
+                    let t = num(v).filter(|t| matches!(t, 0 | 48 | 96)).ok_or(
+                        "gui: gw_tpi must be 48 (360 KB drive), 96 (1.2 MB) or 0 (not set)"
+                            .to_string(),
+                    )?;
+                    self.cfg.drives.gw_tpi = t as u16;
+                    self.save_config();
+                }
+                "write_real_disk" => {
+                    // The drive's disk onto the Greaseweazle's disk (#70, M54 S3).
+                    let dev = num(v)
+                        .filter(|d| (8..=9).contains(d))
+                        .ok_or("gui: write_real_disk must be the drive number 8 or 9".to_string())?
+                        as u8;
+                    let tpi96 = self.cfg.drives.gw_tpi96().ok_or(
+                        "gui: set the Greaseweazle drive type first (gw_tpi = 48 or 96)"
+                            .to_string(),
+                    )?;
+                    self.send(Cmd::WriteReal(dev, tpi96));
                 }
                 other => return Err(format!("gui: unknown key {other}")),
             }

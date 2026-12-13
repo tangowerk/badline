@@ -157,6 +157,8 @@ pub struct Status {
     /// VIC-II revision (= machine preset) of the running machine.
     pub model: VicModel,
     pub drives: [DriveStatus; 2],
+    /// An image written onto the Greaseweazle's disk: running or the last one.
+    pub gw_write: Option<crate::gw::write::Progress>,
     pub dos_rom: bool,
     pub has_audio: bool,
     pub audio_rate: u32,
@@ -488,7 +490,11 @@ pub enum Cmd {
     /// Put an image (or, for a virtual drive, a folder) into a drive, no reset.
     Insert(u8, PathBuf),
     /// Insert the real disk from the Greaseweazle drive (#70).
-    InsertLive(u8),
+    /// The Greaseweazle's disk as this drive's disk (#70).
+    InsertLive(u8, crate::gw::live::Pitch),
+    /// Write this drive's disk onto the Greaseweazle's disk (#70, M54 S3); true =
+    /// 96 TPI drive.
+    WriteReal(u8, bool),
     Eject(u8),
     /// Pull the cartridge out (power cycle without it).
     EjectCart,
@@ -789,6 +795,9 @@ pub struct Emu {
     streaming: bool,
     /// A released real disk still writing back (the next one waits for it).
     live_finish: Option<std::thread::JoinHandle<()>>,
+    /// An image being written onto the Greaseweazle's disk (#70, M54 S3).
+    gw_write: Option<std::sync::Arc<std::sync::Mutex<crate::gw::write::Progress>>>,
+    gw_write_told: bool,
     /// Drive mechanics before a real disk went in: the phase lock changes speed
     /// and wobble while it is in, an image inserted afterwards gets these back.
     live_mech: [Option<badline_core::drive::MechConfig>; 2],
@@ -971,6 +980,8 @@ impl Emu {
             live: [None, None],
             streaming: false,
             live_finish: None,
+            gw_write: None,
+            gw_write_told: false,
             live_mech: [None, None],
             disk_set: Vec::new(),
             set_watch: Default::default(),
@@ -1852,7 +1863,9 @@ impl Emu {
         }
         self.track_title();
         self.watch_disk_set();
+        let gw_write = self.gw_write_status();
         let mut s = Status {
+            gw_write,
             at_prompt: (0xE5CD..=0xE5D6).contains(&self.c64.cpu.pc) && self.c64.bus.ram[0xC6] == 0,
             model: self.c64.bus.vic.model,
             dos_rom: self.setup.dos.is_some(),
@@ -2212,7 +2225,8 @@ impl Emu {
         // A call that puts another disk in, takes one out or replaces the machine
         // ends the real disk's link first (writes go back, mechanics restored) – like
         // the drive page does.
-        for dev in mcp_drops_real_disk(body) {
+        let changed = mcp_drops_real_disk(body);
+        for &dev in &changed {
             self.release_live(dev, false);
         }
         let (mut state, spare) = self.mcp.take().expect("made");
@@ -2223,8 +2237,14 @@ impl Emu {
         let spare = std::mem::replace(&mut self.c64, back);
         let real = state.take_real_disk_requests();
         self.mcp = Some((state, spare));
+        // The drive page shows the new disk's name and contents.
+        for dev in changed {
+            let i = (dev - 8) as usize;
+            self.media[i] = mcp_disk_path(body);
+            self.list(dev);
+        }
         for dev in real {
-            if let Err(e) = self.insert_live(dev) {
+            if let Err(e) = self.insert_live(dev, crate::gw::live::Pitch::Detect) {
                 self.shared.notice(format!("drive {dev}: {e}"));
             }
         }
@@ -2391,7 +2411,12 @@ impl Emu {
             Cmd::Insert(dev, path) => self
                 .insert(dev, &path)
                 .map_err(|e| format!("{}: {e}", super::show_path(&path))),
-            Cmd::InsertLive(dev) => self.insert_live(dev).map_err(|e| format!("real disk: {e}")),
+            Cmd::InsertLive(dev, pitch) => self
+                .insert_live(dev, pitch)
+                .map_err(|e| format!("real disk: {e}")),
+            Cmd::WriteReal(dev, tpi96) => self
+                .write_real(dev, tpi96)
+                .map_err(|e| format!("write to real disk: {e}")),
             Cmd::Eject(dev) => {
                 self.eject(dev);
                 Ok(())
@@ -3251,7 +3276,7 @@ impl Emu {
     /// The worker reads all of it while the emulation runs on; `pump_live` puts it
     /// into the drive once it is complete, so the emulation never waits for the
     /// real drive.
-    fn insert_live(&mut self, dev: u8) -> Result<(), String> {
+    fn insert_live(&mut self, dev: u8, pitch: crate::gw::live::Pitch) -> Result<(), String> {
         let i = (dev - 8) as usize;
         if self.c64.drive(dev).is_none() {
             return Err(format!("drive {dev} must be the 1541-II (true drive)"));
@@ -3259,6 +3284,9 @@ impl Emu {
         self.release_live(dev, false);
         if self.live.iter().any(|l| l.is_some()) {
             return Err("the Greaseweazle already serves the other drive".into());
+        }
+        if self.gw_write_busy() {
+            return Err("the Greaseweazle is still writing an image".into());
         }
         if self
             .c64
@@ -3272,7 +3300,7 @@ impl Emu {
         self.live[i] = Some(crate::gw::live::LiveDisk::open(
             None,
             sel,
-            None,
+            pitch,
             self.live_finish.take(),
             true,
         ));
@@ -3352,6 +3380,61 @@ impl Emu {
             self.streaming = streaming;
             self.update_warp();
         }
+    }
+
+    /// Write drive `dev`'s disk onto the disk in the Greaseweazle drive, in the
+    /// background (the emulation runs on; a live disk opened later waits for it).
+    fn write_real(&mut self, dev: u8, tpi96: bool) -> Result<(), String> {
+        let i = (dev - 8) as usize;
+        if self.live.iter().any(|l| l.is_some()) {
+            return Err("the Greaseweazle serves a drive as its real disk – eject it first".into());
+        }
+        if self.gw_write_busy() {
+            return Err("already writing".into());
+        }
+        let disk = self
+            .c64
+            .disk_mut(dev)
+            .map(|d| d.clone())
+            .ok_or("no disk in the drive")?;
+        let name = self.media[i]
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map_or("the disk".into(), |n| n.to_string_lossy().into_owned());
+        let sel = crate::gw::DriveSel::parse("A")?;
+        let (p, t) =
+            crate::gw::write::spawn(disk, name.clone(), sel, tpi96, self.live_finish.take());
+        self.live_finish = t;
+        self.gw_write = Some(p);
+        self.gw_write_told = false;
+        self.shared
+            .notice(format!("writing {name} onto the real disk …"));
+        Ok(())
+    }
+
+    /// The write's progress; once it ended, tell the result (once).
+    fn gw_write_status(&mut self) -> Option<crate::gw::write::Progress> {
+        let p = self
+            .gw_write
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if p.finished && !self.gw_write_told {
+            self.gw_write_told = true;
+            self.shared.notice(match (&p.error, p.failed.len()) {
+                (Some(e), _) => format!("real disk not written: {e}"),
+                (None, 0) => format!("{} written onto the real disk and verified", p.name),
+                (None, n) => format!("{}: {n} tracks did not read back", p.name),
+            });
+        }
+        Some(p)
+    }
+
+    fn gw_write_busy(&self) -> bool {
+        self.gw_write
+            .as_ref()
+            .is_some_and(|p| !p.lock().unwrap_or_else(|e| e.into_inner()).finished)
     }
 
     /// Take a real disk's link away (eject, other disk, quit). Everything written
@@ -4520,6 +4603,14 @@ fn mcp_drops_real_disk(body: &str) -> Vec<u8> {
         Some("state") if a.get("action").and_then(Value::as_str) == Some("load") => vec![8, 9],
         _ => Vec::new(),
     }
+}
+
+/// The image file an MCP `disk`/`load_file` call puts into a drive (not the real
+/// disk or a blank one).
+fn mcp_disk_path(body: &str) -> Option<PathBuf> {
+    let v = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let p = v["params"]["arguments"]["path"].as_str()?;
+    (p != "gw" && p != "blank").then(|| PathBuf::from(p))
 }
 
 #[cfg(test)]

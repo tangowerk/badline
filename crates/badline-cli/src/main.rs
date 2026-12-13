@@ -292,9 +292,8 @@ enum Cmd {
         #[arg(long)]
         roms: Option<PathBuf>,
     },
-    /// Show, or download, the C64 system ROMs.
-    /// Greaseweazle (USB floppy flux interface): read real C64 disks on a 5.25" PC
-    /// drive.
+    /// Greaseweazle (USB floppy flux interface): read and write real C64 disks on a
+    /// 5.25" PC drive.
     Gw {
         #[command(subcommand)]
         action: GwCmd,
@@ -305,6 +304,7 @@ enum Cmd {
         #[arg(long, global = true, default_value = "A")]
         drive: String,
     },
+    /// Show, or download, the C64 system ROMs.
     Roms {
         #[command(subcommand)]
         action: RomsCmd,
@@ -550,6 +550,22 @@ enum GwCmd {
         #[arg(long, default_value_t = 2)]
         revs: u16,
     },
+    /// Write an image (.d64/.g64/.p64/.scp/.nib …) onto the disk in the drive –
+    /// overwrites it. Each track is read back; standard sectors must match.
+    Write {
+        image: PathBuf,
+        /// The drive's track pitch – required, never guessed: 48 = 360 KB drive (one
+        /// cylinder per track, no half tracks), 96 = 1.2 MB drive (half tracks written
+        /// and empty ones erased). Writing at the wrong pitch scrambles the disk.
+        #[arg(long)]
+        tpi: u16,
+        /// Do not ask before overwriting.
+        #[arg(long)]
+        yes: bool,
+        /// Write even when the disk in the drive is laid out for the other pitch.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -679,6 +695,79 @@ fn gw_cmd(action: GwCmd, device: Option<&Path>, drive: &str) -> Result<(), Strin
                     ""
                 }
             );
+            Ok(())
+        }
+        GwCmd::Write {
+            image,
+            tpi,
+            yes,
+            force,
+        } => {
+            let tpi96 = match tpi {
+                48 => false,
+                96 => true,
+                t => {
+                    return Err(format!(
+                        "--tpi {t}: use 48 (360 KB drive) or 96 (1.2 MB drive)"
+                    ));
+                }
+            };
+            let data = std::fs::read(&image).map_err(|e| format!("{}: {e}", image.display()))?;
+            let disk = badline_core::media::Disk::from_image(&data)?;
+            let plan = gw::write::plan(&disk, tpi96);
+            let last = plan.positions.last().copied().unwrap_or(0);
+            println!(
+                "{}: tracks 1-{} at {tpi} TPI ({} positions)",
+                image.display(),
+                last / 2 + 1,
+                plan.positions.len()
+            );
+            if !plan.lost.is_empty() {
+                let names: Vec<String> = plan
+                    .lost
+                    .iter()
+                    .map(|&h| format!("{}.5", h / 2 + 1))
+                    .collect();
+                println!(
+                    "warning: a 48 TPI drive cannot write the half tracks {} of this image                      (copy protections may need them)",
+                    names.join(", ")
+                );
+            }
+            if !yes {
+                use std::io::Write as _;
+                print!("Overwrite the disk in drive {drive}? [y/N] ");
+                std::io::stdout().flush().ok();
+                let mut a = String::new();
+                std::io::stdin()
+                    .read_line(&mut a)
+                    .map_err(|e| e.to_string())?;
+                if !matches!(a.trim(), "y" | "Y" | "yes") {
+                    return Err("not written".into());
+                }
+            }
+            let mut d = unit.drive(sel).map_err(String::from)?;
+            let res = gw::write::write_disk(&mut d, &disk, tpi96, force, |w| {
+                let name = format!(
+                    "{}{}",
+                    w.half / 2 + 1,
+                    if w.half % 2 == 1 { ".5" } else { "" }
+                );
+                let what = match w.done {
+                    gw::write::Done::Written(0) => "written".to_string(),
+                    gw::write::Done::Written(n) => format!("written, {n} sectors verified"),
+                    gw::write::Done::Erased => "erased".to_string(),
+                    gw::write::Done::Failed(e) => format!("FAILED: {e}"),
+                };
+                println!("[{:>2}/{}] track {name:>4}: {what}", w.n, w.total);
+            })?;
+            let failed = res
+                .iter()
+                .filter(|(_, d)| matches!(d, gw::write::Done::Failed(_)))
+                .count();
+            if failed > 0 {
+                return Err(format!("{failed} positions did not read back"));
+            }
+            println!("done, every position verified");
             Ok(())
         }
     }
@@ -1497,7 +1586,16 @@ fn boot_c64(
     }
     if let Some(spec) = disk.disk.as_ref().and_then(|p| gw_spec(p)) {
         let (sel, tpi) = spec?;
-        let live = badline_cli::gw::live::LiveDisk::open(None, sel, tpi, None, false);
+        let live = badline_cli::gw::live::LiveDisk::open(
+            None,
+            sel,
+            tpi.map_or(
+                badline_cli::gw::live::Pitch::Detect,
+                badline_cli::gw::live::Pitch::Fixed,
+            ),
+            None,
+            false,
+        );
         let image = live.wait_disk(|n, total| eprint!("\rreading the real disk: {n}/{total}"))?;
         let st = live.status();
         eprintln!(

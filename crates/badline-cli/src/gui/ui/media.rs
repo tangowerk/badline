@@ -378,7 +378,74 @@ impl Ui {
                  Changing the disk in the real drive changes it here too.",
                 &label,
             ) {
-                self.guarded(st, &[dev], false, false, Pending::Emu(Cmd::InsertLive(dev)));
+                self.guarded(
+                    st,
+                    &[dev],
+                    false,
+                    false,
+                    Pending::Emu(Cmd::InsertLive(dev, cfg.drives.gw_pitch())),
+                );
+            }
+            let tpis = [0u16, 48, 96];
+            if let Some(k) = r.choice(
+                "Greaseweazle drive",
+                "The PC drive on the Greaseweazle: a 360 KB drive steps one cylinder per \
+                 track (no half tracks), a 1.2 MB drive two. Writing an image needs it – \
+                 the wrong one scrambles the disk. Reading finds it from the disk.",
+                &["not set", "360 KB (48 TPI)", "1.2 MB (96 TPI)"],
+                tpis.iter()
+                    .position(|&t| t == cfg.drives.gw_tpi)
+                    .unwrap_or(0),
+            ) {
+                cfg.drives.gw_tpi = tpis[k];
+                self.config();
+            }
+            let tag = format!("gw-write-{dev}");
+            if menu.chosen(&tag) == Some(1)
+                && let Some(tpi96) = cfg.drives.gw_tpi96()
+            {
+                self.emu(Cmd::WriteReal(dev, tpi96));
+            }
+            let busy = st.gw_write.as_ref().is_some_and(|p| !p.finished);
+            let can_write =
+                d.has_disk && d.live.is_none() && cfg.drives.gw_tpi96().is_some() && !busy;
+            if r.action_on(
+                "Write onto the real disk",
+                "Writes this drive's disk onto the disk in the Greaseweazle drive (it is \
+                 overwritten) and reads every track back. Needs the Greaseweazle drive type.",
+                if cfg.drives.gw_tpi96().is_none() {
+                    "set the drive type"
+                } else {
+                    ""
+                },
+                can_write,
+            ) {
+                let name = disk_name(d.media.as_deref(), d.has_disk);
+                menu.dialog(
+                    &tag,
+                    "Write onto the real disk?",
+                    vec![
+                        format!("{name} replaces everything on the disk in the"),
+                        "Greaseweazle drive. Every track is read back.".into(),
+                    ],
+                    vec!["Cancel".into(), "Write".into()],
+                );
+            }
+            if let Some(p) = &st.gw_write {
+                let text = if let Some(e) = &p.error {
+                    format!("{}: {e}", p.name)
+                } else if !p.finished {
+                    format!("{}: track position {}/{}", p.name, p.done, p.total)
+                } else if p.failed.is_empty() {
+                    format!("{}: written, every track verified", p.name)
+                } else {
+                    format!("{}: {} tracks did not read back", p.name, p.failed.len())
+                };
+                if p.error.is_some() || !p.failed.is_empty() {
+                    r.info_color("Writing", &text, th::warn());
+                } else {
+                    r.info("Writing", &text);
+                }
             }
             if let Some(l) = &d.live {
                 let mut info = if l.inserted {

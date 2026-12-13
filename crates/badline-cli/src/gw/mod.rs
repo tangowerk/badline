@@ -10,6 +10,7 @@
 
 pub mod live;
 pub mod port;
+pub mod write;
 
 use badline_core::media::{Disk, FluxTrack, HALF_TRACKS, d64, speed_zone};
 use port::Port;

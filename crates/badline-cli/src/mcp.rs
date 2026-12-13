@@ -587,7 +587,8 @@ impl State {
             self.attach_drive(device, None)?;
         }
         let sel = crate::gw::DriveSel::parse("A")?;
-        let live = crate::gw::live::LiveDisk::open(None, sel, None, None, false);
+        let live =
+            crate::gw::live::LiveDisk::open(None, sel, crate::gw::live::Pitch::Detect, None, false);
         let disk = live.wait_disk(|_, _| {})?;
         let st = live.status();
         self.m.c64()?.insert_disk(device, Some(disk));
@@ -2346,7 +2347,7 @@ fn tool_list(gui: bool) -> Value {
              "inputSchema":{"type":"object","properties":{}}}
         ));
         tools.as_array_mut().unwrap().push(json!(
-            {"name":"gui","description":"The window's own actions (badline --mcp), without simulated keys – for shows and automation. Any of: hotkey = an action id as in the [hotkeys] config (e.g. cycle_crt, scope, hitboxes, inspector, fullscreen, record, save_replay, degauss, mini_player, music_visuals, next_tune, pause, warp, screenshot); menu = a tab (media, music, machine, video, audio, input, states, system) or open/close; inspector = cpu, memory, graphics, cheats or close; crt = off, 1084s, tv, pvm, soft; rewind_seconds = rewind that much emulated time (2.5× real time, runs in the background); fullscreen, scope, spectrum, hitboxes, visuals, mini_player, status_line = true/false; notice = a text shown in the picture; real_disk = 8 or 9 (the real disk in a Greaseweazle drive for that true drive, read in the background, inserted when complete); video = start, stop or mark (a video like the record hotkey into the screenshot folder; video_window = true records the window as shown – menus, panels, CRT look – false the C64 picture alone, default from the VIDEO tab; mark writes the current recording time and label into <video>.marks.txt). Several keys in one call run in alphabetical key order – make separate calls when the order matters.",
+            {"name":"gui","description":"The window's own actions (badline --mcp), without simulated keys – for shows and automation. Any of: hotkey = an action id as in the [hotkeys] config (e.g. cycle_crt, scope, hitboxes, inspector, fullscreen, record, save_replay, degauss, mini_player, music_visuals, next_tune, pause, warp, screenshot); menu = a tab (media, music, machine, video, audio, input, states, system) or open/close; inspector = cpu, memory, graphics, cheats or close; crt = off, 1084s, tv, pvm, soft; rewind_seconds = rewind that much emulated time (2.5× real time, runs in the background); fullscreen, scope, spectrum, hitboxes, visuals, mini_player, status_line = true/false; notice = a text shown in the picture; real_disk = 8 or 9 (the real disk in a Greaseweazle drive for that true drive, read in the background, inserted when complete); gw_tpi = 48 (360 KB drive), 96 (1.2 MB) or 0 = the Greaseweazle drive type setting; write_real_disk = 8 or 9 (writes that drive's disk onto the Greaseweazle's disk in the background and reads every track back – overwrites the real disk, needs gw_tpi; progress on the MEDIA tab and in a notice); video = start, stop or mark (a video like the record hotkey into the screenshot folder; video_window = true records the window as shown – menus, panels, CRT look – false the C64 picture alone, default from the VIDEO tab; mark writes the current recording time and label into <video>.marks.txt). Several keys in one call run in alphabetical key order – make separate calls when the order matters.",
              "inputSchema":{"type":"object","properties":{
                 "hotkey":{"type":"string"},"menu":{"type":"string"},"inspector":{"type":"string"},"crt":{"type":"string"},
                 "rewind_seconds":{"type":"number"},

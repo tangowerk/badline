@@ -14,7 +14,8 @@
 //! disk out of the emulated drive at once (its own light barrier sees the jacket),
 //! an insertion starts a new complete read; the new disk goes in when it is done.
 
-use super::{DriveSel, Error, FluxTrack, Unit, track_intervals};
+use super::write::{rotate, sectors, track_name};
+use super::{DriveSel, Error, FluxTrack, Unit};
 use badline_core::media::{Disk, HALF_TRACKS, TrackSource, d64, speed_zone};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -414,7 +415,7 @@ impl LiveDisk {
     pub fn open(
         device: Option<PathBuf>,
         sel: DriveSel,
-        tpi96: Option<bool>,
+        pitch: Pitch,
         after: Option<JoinHandle<()>>,
         live: bool,
     ) -> LiveDisk {
@@ -452,7 +453,7 @@ impl LiveDisk {
                 if let Some(t) = after {
                     let _ = t.join();
                 }
-                let r = start(device, sel, tpi96, &worker);
+                let r = start(device, sel, pitch, &worker);
                 match r {
                     Ok(unit) => run(unit, sel, &worker),
                     Err(e) => {
@@ -625,7 +626,7 @@ impl Drop for LiveDisk {
 fn start(
     device: Option<PathBuf>,
     sel: DriveSel,
-    tpi96: Option<bool>,
+    pitch: Pitch,
     sh: &Shared,
 ) -> Result<Unit, String> {
     let mut unit = Unit::open(device.as_deref())?;
@@ -635,12 +636,20 @@ fn start(
     let (tpi, wp) = {
         let mut d = unit.drive(sel).map_err(String::from)?;
         let wp = d.write_protected().map_err(String::from)?;
-        let tpi = match tpi96 {
-            Some(t) => t,
-            None => super::detect_tpi(&mut d).map_err(String::from)?.ok_or(
-                "cannot tell the drive's track pitch from this disk (blank or \
-                 non-standard): set it (48 for a 360 KB drive, 96 for 1.2 MB)",
-            )?,
+        let tpi = match pitch {
+            Pitch::Fixed(t) => t,
+            Pitch::Detect | Pitch::DetectOr(_) => {
+                match (super::detect_tpi(&mut d).map_err(String::from)?, pitch) {
+                    (Some(t), _) => t,
+                    (None, Pitch::DetectOr(t)) => t,
+                    (None, _) => {
+                        return Err("cannot tell the drive's track pitch from this disk \
+                                    (blank or non-standard): set the drive type (360 KB \
+                                    = 48 TPI, 1.2 MB = 96 TPI)"
+                            .into());
+                    }
+                }
+            }
         };
         (tpi, wp)
     };
@@ -650,6 +659,17 @@ fn start(
     st.rev = rev;
     sh.cv.notify_all();
     Ok(unit)
+}
+
+/// How the live disk finds the drive's track pitch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pitch {
+    /// From the disk's sector headers; a blank disk fails.
+    Detect,
+    /// Given (true = 96 TPI).
+    Fixed(bool),
+    /// From the disk, the drive type setting for a blank or non-standard disk.
+    DetectOr(bool),
 }
 
 enum Job {
@@ -1014,67 +1034,6 @@ fn reference(index: &[u64], phase: Option<(Instant, Duration)>, tick0: Instant, 
     (d.rem_euclid(rev_ns) as u64) * freq / 1_000_000_000
 }
 
-/// `t` turned by `by` angle units (an angle a becomes a + by).
-/// Angle of the middle of the longest stretch of a track that holds no sector part
-/// (header: sync + 10 GCR bytes, data block: sync + 325) – where a write seam does
-/// no harm. None without syncs (non-standard data: written as it is).
-fn splice_gap(t: &FluxTrack) -> Option<u32> {
-    let bits = t.to_bits(0, false);
-    let n = bits.bits as usize;
-    if n < 1000 {
-        return None;
-    }
-    let bit = |i: usize| bits.bit((i % n) as u32);
-    // Start of a busy stretch (the sync's first 1) and its end, in bits.
-    let mut busy: Vec<(usize, usize)> = Vec::new();
-    // Start in a 0 so a sync crossing the end of the stream is seen whole.
-    let z = (0..n).find(|&i| !bit(i))?;
-    let mut ones = 0;
-    for i in z + 1..=z + n {
-        if bit(i) {
-            ones += 1;
-            continue;
-        }
-        if ones >= 10 {
-            let first = (0..10).fold(0u32, |v, j| v << 1 | bit(i + j) as u32);
-            // GCR of $08 (header) starts 01010 01001…, of $07 (data) 01010 10111.
-            let len = if first >> 5 == 0b01010 && first & 31 == 0b01001 {
-                10
-            } else {
-                325
-            };
-            busy.push((i - ones, i + len * 8));
-        }
-        ones = 0;
-    }
-    if busy.is_empty() {
-        return None;
-    }
-    let mut best = (0usize, 0usize);
-    for (k, &(_, end)) in busy.iter().enumerate() {
-        let next = busy.get(k + 1).map_or(busy[0].0 + n, |b| b.0);
-        if next > end && next - end > best.1 {
-            best = (end, next - end);
-        }
-    }
-    if best.1 == 0 {
-        return None;
-    }
-    let mid = (best.0 + best.1 / 2) % n;
-    Some((mid as u64 * badline_core::media::REV as u64 / n as u64) as u32)
-}
-
-fn rotate(t: &FluxTrack, by: u32) -> FluxTrack {
-    let rev = badline_core::media::REV;
-    let mut a: Vec<u32> = t.flux.iter().map(|&x| (x + by % rev) % rev).collect();
-    a.sort_unstable();
-    a.dedup();
-    FluxTrack {
-        flux: Arc::new(a),
-        cells: t.cells,
-    }
-}
-
 /// One revolution of stream transitions (from the first) as a track: angles from
 /// the index reference `r` with `rev` ticks per turn.
 fn to_track(flux: &[u64], r: u64, rev: u64, zone: u8) -> FluxTrack {
@@ -1171,21 +1130,6 @@ fn merge(real: &FluxTrack, supplied: &FluxTrack, emu: &FluxTrack) -> FluxTrack {
     }
 }
 
-fn track_name(half: usize) -> String {
-    format!("{}{}", half / 2 + 1, if half % 2 == 1 { ".5" } else { "" })
-}
-
-/// Standard sectors of whole track `half` decoded from `t` (0 for half tracks).
-fn sectors(t: &FluxTrack, half: usize) -> usize {
-    if half % 2 == 1 || half / 2 + 1 > 42 {
-        return 0;
-    }
-    d64::read_sectors(t, (half / 2 + 1) as u8)
-        .iter()
-        .flatten()
-        .count()
-}
-
 /// Read a position: a revolution spliced from a window that starts at once (no
 /// wait for the index – the head comes from the previous read right behind it);
 /// index to index when the splice is not clear, and two more revolutions when a
@@ -1253,26 +1197,8 @@ fn read_once(
     Ok(best.filter(|t| !t.flux.is_empty()))
 }
 
-/// Write a position and read it back: the written sectors must decode again (or,
-/// for non-standard data, the transition count must match within 2 %).
+/// Write a position and read it back (see [`super::write::write_track`]).
 fn write(
-    d: &mut super::Drive,
-    sh: &Shared,
-    half: usize,
-    t: &FluxTrack,
-) -> Result<FluxTrack, Error> {
-    // A write that does not read back is written again (dust, a weak spot passing
-    // under the head) – twice more, then it is reported.
-    let mut tries = 0;
-    loop {
-        match write_once(d, sh, half, t) {
-            Err(e) if e.ack == 0 && e.msg.starts_with("verify") && tries < 2 => tries += 1,
-            r => return r,
-        }
-    }
-}
-
-fn write_once(
     d: &mut super::Drive,
     sh: &Shared,
     half: usize,
@@ -1282,45 +1208,8 @@ fn write_once(
         let st = sh.lock();
         (st.rev, st.cyl(half))
     };
-    d.seek(cyl, 0)?;
-    // The write runs from the index pulse to the next one, so its seam (where the
-    // write current goes off on what it wrote first) is at the index. A 1541 has no
-    // index sensor and puts the sectors of a whole-track write anywhere – one of them
-    // would be cut. So the track is turned to put the seam into its longest gap
-    // between sectors (the 1541 does not see the absolute angle).
-    let turned;
-    let t = match splice_gap(t) {
-        Some(mid) => {
-            turned = rotate(t, badline_core::media::REV - mid);
-            &turned
-        }
-        None => t,
-    };
-    match track_intervals(t, rev) {
-        Some(iv) => d.write_flux(&iv)?,
-        None => d.erase((rev + rev / 10) as u32)?,
-    }
-    let back = d.read_flux(1)?;
-    let zone = speed_zone((half / 2 + 1) as u8);
-    let back = back.track(0, zone).unwrap_or_default();
-    let (want, got) = (sectors(t, half), sectors(&back, half));
-    let ok = if t.flux.is_empty() {
-        true // erased
-    } else if want > 0 {
-        got >= want
-    } else {
-        let (a, b) = (t.flux.len() as i64, back.flux.len() as i64);
-        (a - b).abs() * 50 <= a.max(1)
-    };
-    if !ok {
-        return Err(Error {
-            ack: 0,
-            msg: format!(
-                "verify failed on track {}: {got} of {want} sectors read back",
-                track_name(half)
-            ),
-        });
-    }
+    let (back, rev) = super::write::write_track(d, cyl, half, rev, t)?;
+    sh.lock().rev = rev;
     Ok(back)
 }
 
@@ -1613,49 +1502,6 @@ impl LiveDisk {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A whole-track write from index to index damages what lies at the index (the
-    /// seam): `splice_gap` turns every sector away from it, at any start angle.
-    #[test]
-    fn write_seam_lands_between_sectors() {
-        let payload: Vec<u8> = (0..9000u32).map(|i| (i * 13 % 253) as u8).collect();
-        let img = d64::build("SEAM", b"01", &[("DATA", &payload)]).unwrap();
-        let disk = badline_core::media::Disk::from_image(&img).unwrap();
-        let rev = badline_core::media::REV;
-        // The seam: no flux within ±40 µs of angle 0 (write current off/on).
-        let seam = |t: &FluxTrack| FluxTrack {
-            flux: Arc::new(
-                t.flux
-                    .iter()
-                    .copied()
-                    .filter(|&a| a > 640 && a < rev - 640)
-                    .collect(),
-            ),
-            cells: t.cells,
-        };
-        for half in [0usize, 34, 48, 68] {
-            let track = (half / 2 + 1) as u8;
-            let full = d64::sectors(track) as usize;
-            let mut cut_without = 0;
-            for k in 0..24u32 {
-                let t = rotate(&disk.tracks[half], k * (rev / 24));
-                let ok = |t: &FluxTrack| {
-                    d64::read_sectors(t, track)
-                        .iter()
-                        .filter(|s| s.is_some())
-                        .count()
-                };
-                assert_eq!(ok(&t), full);
-                if ok(&seam(&t)) < full {
-                    cut_without += 1;
-                }
-                let mid = splice_gap(&t).expect("a standard track has gaps");
-                let turned = rotate(&t, rev - mid);
-                assert_eq!(ok(&seam(&turned)), full, "track {track}, start {k}/24");
-            }
-            assert!(cut_without > 12, "the seam should usually hit a sector");
-        }
-    }
 
     /// Feed a level timeline (start ms, blocked) sampled every 50 ms up to `end_ms`.
     fn run(s: &mut Sensor, steps: &[(u64, bool)], end_ms: u64) -> Vec<(u64, SensorEvent)> {
