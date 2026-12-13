@@ -4,7 +4,9 @@
 ;
 ; Build: python3 gfx.py && acme -f cbm -o badcopy.prg badcopy.asm
 ;
-; M55 S1 state: static mockup of the main screen (no copying yet).
+; M55 S1 state: main screen with input (1351 mouse in port 1, joystick in
+; port 2, keys), sounds and a demo copy that only animates the grids - no
+; disk I/O yet (S2). ui.asm holds the user interface.
 ;
 ; Memory: $0400 screen, $2000 sprites, $3000 body character set, $3800
 ; header character set (both built at start from the mixed-case character
@@ -63,8 +65,14 @@ start   sei
         lda #$01
         sta $d01a
         sta $d019
+        jsr ui_init
         cli
-main    jmp main
+main    lda frame
+        beq main
+        lda #0
+        sta frame
+        jsr ui_frame
+        jmp main
 
 ; ---------------------------------------------------------------------------
 ; Raster IRQ: the header band (top of the frame up to SPLIT) and the body
@@ -85,6 +93,7 @@ irq     lda $d012
 .top    jsr top_regs
         lda #SPLIT
         sta $d012
+        inc frame       ; once per frame, in the top border
 .done   lda #$01
         sta $d019
         jmp $ea81
@@ -232,6 +241,9 @@ setup_sprites
         sta $d015
         rts
 
+frame   !byte 0
+
+!source "ui.asm"
 !source "gfx.inc"
 
 !if * > SPRITES { !error "program reaches the sprite area at $2000" }

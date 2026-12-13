@@ -354,6 +354,9 @@ def cell_glyph(key):
     return BODY.code(mc_bytes(p))
 
 
+GRID_SRC, GRID_DST = 16, 28
+
+
 def grid(col, title, state):
     centre(13, col + 1, col + 10, title, CYAN)
     for u in range(10):
@@ -374,21 +377,19 @@ def grid(col, title, state):
     poke(20, col + 11, corner, MC)
 
 
-src = {t: "O" for t in range(1, 20)}
-src[7] = "2"
-src[20] = "R"
-dst = {t: "O" for t in range(1, 19)}
-dst[19] = "W"
-for t in range(36, 41):
-    src[t] = dst[t] = "-"
-grid(16, "SOURCE 8", src)
-grid(28, "TARGET 9", dst)
+# Start screen: tracks 1-35 open, 36-40 skipped (badcopy.asm redraws the
+# grids from its own state; these are only the power-on contents).
+CELL_KEYS = " ORWVFE-123456789"
+cell_codes = [cell_glyph(k) for k in CELL_KEYS]
+cell_colors = [MC | (RED if k.isdigit() else LETTER_COL.get(k, WHITE)) for k in CELL_KEYS]
+start = {t: "-" for t in range(36, 41)}
+grid(GRID_SRC, "SOURCE 8", start)
+grid(GRID_DST, "TARGET 9", start)
 text(21, 17, "REL 0.1", GREEN)
-text(21, 29, "TIME 00:07", WHITE)
+text(21, 29, "TIME 00:00", WHITE)
 
 # --- status box ---------------------------------------------------------------
 frame(22, 0, 24, 39)
-text(23, 2, "Copying track 20, parallel cable", GREEN)
 
 # ============================================================ sprites ======
 
@@ -459,10 +460,11 @@ def bulb_pos(icon_col, row, below):
     return x, y
 
 
-# sprite 0/1 pointer over the GO button, 2-5 bulbs: source 8 lit, target 9 lit
+# sprite 0/1 pointer (badcopy.asm moves it; hot spot = sprite pixel 1,1),
+# 2-5 bulbs: above 8, above 9 (source), below 8, below 9 (target)
 sprites = [
-    (0, 24 + 26 * 8 + 3, 50 + 16 * 8 + 3, LBLUE),
-    (1, 24 + 26 * 8 + 2, 50 + 16 * 8 + 2, BLACK),
+    (0, 24 + 160 - 1, 50 + 100 - 1, LBLUE),
+    (1, 24 + 160 - 1, 50 + 100 - 1, BLACK),
     (2,) + bulb_pos(2, 14, False) + (ORANGE,),
     (2,) + bulb_pos(9, 14, False) + (LGREY,),
     (2,) + bulb_pos(2, 19, True) + (LGREY,),
@@ -486,6 +488,9 @@ for cs in (HEAD, BODY):
     out.append(f"{cs.name.upper()}_GLYPHS = {len(items)}\n")
     table(f"{cs.name}_codes", [c for _, c in items])
     table(f"{cs.name}_data", [b for g, _ in items for b in g])
+table("cell_code", cell_codes)
+table("cell_color", cell_colors)
+out.append(f"GRID_SRC = {GRID_SRC}\nGRID_DST = {GRID_DST}\n")
 table("sprite_data", spr_fill + spr_line + spr_bulb)
 out.append(f"SPRITE_COUNT = {len(sprites)}\n")
 table("sprite_block", [s[0] for s in sprites])
