@@ -572,8 +572,13 @@ enum GwCmd {
 enum RomsCmd {
     /// Show which ROMs are present and whether they are the stock images.
     Status,
-    /// Download the stock ROMs from zimmers.net (SHA-256 verified).
-    Fetch,
+    /// Download ROMs (SHA-256 verified): the stock Commodore ROMs from zimmers.net,
+    /// or with `dolphindos` / `speeddos` the parallel-cable speeders' KERNAL and 1541
+    /// DOS from GitHub (ytmytm/1541-RAMBOardII, pinned commit).
+    Fetch {
+        /// ROM sets: stock (default), dolphindos, speeddos.
+        sets: Vec<String>,
+    },
 }
 
 fn gw_cmd(action: GwCmd, device: Option<&Path>, drive: &str) -> Result<(), String> {
@@ -1044,7 +1049,17 @@ fn main() -> ExitCode {
                     print!("{}", roms::status(&dir));
                     Ok(())
                 }
-                RomsCmd::Fetch => roms::fetch(&dir).map(|s| print!("{s}")),
+                RomsCmd::Fetch { sets } => {
+                    let names = if sets.is_empty() {
+                        vec!["stock".to_string()]
+                    } else {
+                        sets
+                    };
+                    names.iter().try_for_each(|n| {
+                        let set = roms::RomSet::by_name(n)?;
+                        roms::fetch_set(&dir, set).map(|s| print!("{s}"))
+                    })
+                }
             }
         }
         Cmd::Bench {

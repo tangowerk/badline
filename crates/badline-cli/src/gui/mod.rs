@@ -203,6 +203,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         emu: None,
         rom_dialog: None,
         rom_fetch: None,
+        rom_set_fetch: None,
+        rom_sets: Vec::new(),
         update_job: None,
         update_found: None,
         installed_exe: None,
@@ -327,6 +329,11 @@ struct App {
     emu: Option<std::thread::JoinHandle<()>>,
     rom_dialog: Option<RomDialog>,
     rom_fetch: Option<Receiver<Result<String, String>>>,
+    /// Optional ROM sets being downloaded (SYSTEM tab).
+    rom_set_fetch: Option<Receiver<Result<String, String>>>,
+    /// Optional ROM sets and whether they are in the ROM folder (checked at start
+    /// and after a download – not per frame).
+    rom_sets: Vec<(roms::RomSet, bool)>,
     /// Updater job running in the background (#129).
     update_job: Option<Receiver<UpdateMsg>>,
     /// The release the last check found.
@@ -2464,6 +2471,19 @@ CPU threads: {}",
                         self.shared.notice("downloading ROMs…".into());
                     }
                 }
+                Action::FetchRomSet(set) => {
+                    if self.rom_set_fetch.is_none() {
+                        let dir = self.rom_dir();
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ =
+                                tx.send(roms::fetch_set(&dir, set).map(|_| set.name().to_string()));
+                        });
+                        self.rom_set_fetch = Some(rx);
+                        self.shared
+                            .notice(format!("downloading the {} ROMs…", set.name()));
+                    }
+                }
                 Action::SwapPorts => self.run_hot(Hot::SwapPorts),
                 Action::Config => {
                     self.apply_config();
@@ -2620,6 +2640,31 @@ CPU threads: {}",
             }
             UpdateMsg::Checked(Err(e)) | UpdateMsg::Installed(Err(e)) => ui::UpdateView::Failed(e),
         };
+        self.dirty = true;
+    }
+
+    /// Which optional ROM sets are in the ROM folder.
+    fn check_rom_sets(&mut self) {
+        let dir = self.rom_dir();
+        self.rom_sets = roms::RomSet::ALL[1..]
+            .iter()
+            .map(|&s| (s, s.present(&dir)))
+            .collect();
+    }
+
+    fn poll_rom_set_fetch(&mut self) {
+        let Some(rx) = &self.rom_set_fetch else {
+            return;
+        };
+        let Ok(r) = rx.try_recv() else {
+            return;
+        };
+        self.rom_set_fetch = None;
+        self.shared.notice(match r {
+            Ok(name) => format!("{name} ROMs downloaded and verified"),
+            Err(e) => format!("ROM download failed: {e}"),
+        });
+        self.check_rom_sets();
         self.dirty = true;
     }
 
@@ -2803,6 +2848,10 @@ CPU threads: {}",
             self.send_joy(false);
         }
         self.poll_rom_fetch();
+        self.poll_rom_set_fetch();
+        if self.rom_sets.is_empty() {
+            self.check_rom_sets();
+        }
         self.poll_update_job();
         self.apply_mode_switch();
         if self.env_check || self.stat_t.elapsed() >= Duration::from_millis(500) {
@@ -3026,6 +3075,7 @@ CPU threads: {}",
                 None
             },
             checks: &checks,
+            rom_sets: &self.rom_sets,
             status: &status,
             speed,
             fps: self.fps,

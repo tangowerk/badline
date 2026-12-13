@@ -161,6 +161,8 @@ pub enum Action {
     Record,
     /// Download the stock ROMs while running (system check).
     FetchRoms,
+    /// Download an optional ROM set (DolphinDOS, SpeedDOS) into the ROM folder.
+    FetchRomSet(crate::roms::RomSet),
     Fullscreen,
     /// Open the display setup.
     DisplaySetup,
@@ -258,6 +260,8 @@ pub struct View<'a> {
     pub picture: egui::Rect,
     /// Sprite hitboxes (#94) in points: sprite number and rectangle.
     pub hitboxes: &'a [(u8, egui::Rect)],
+    /// Optional ROM sets and whether they are in the ROM folder.
+    pub rom_sets: &'a [(crate::roms::RomSet, bool)],
     /// SID oscilloscope traces (#39): voices 1-3 and the mix, when shown.
     pub scope: Option<std::sync::Arc<[Vec<i16>; 4]>>,
     /// Spectrum bands (#40), when shown.

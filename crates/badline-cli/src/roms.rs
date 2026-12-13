@@ -1,7 +1,10 @@
 //! ROM discovery, verification and optional download.
 //!
 //! badline ships no ROMs. `badline roms fetch` downloads the original Commodore images
-//! from zimmers.net on explicit user request and verifies them by SHA-256.
+//! from zimmers.net on explicit user request and verifies them by SHA-256;
+//! `badline roms fetch dolphindos|speeddos` the parallel-cable speeders' KERNAL and
+//! 1541 DOS ROMs from a GitHub repository, pinned to one commit, verified the same
+//! way.
 
 use std::path::{Path, PathBuf};
 
@@ -79,6 +82,109 @@ pub const DRIVE: [RomInfo; 3] = [
         url: "https://www.zimmers.net/anonftp/pub/cbm/firmware/drives/new/1541/1541-e000.901229-05.bin",
     },
 ];
+
+/// GitHub repository with the unmodified DolphinDOS 2 and SpeedDOS Plus images (its
+/// `rom/` folder; the stock 1541-II ROM there is bit-identical to zimmers.net's),
+/// pinned to one commit so the checksums stay valid.
+macro_rules! ramboard {
+    ($file:literal) => {
+        concat!(
+            "https://raw.githubusercontent.com/ytmytm/1541-RAMBOardII/",
+            "8a4e9820cf0ae461effec796d61257b9e1b94d24/rom/",
+            $file
+        )
+    };
+}
+
+/// DolphinDOS 2 (parallel cable): C64 KERNAL and the 1541 DOS for a drive with 8K
+/// RAM at $8000-$9FFF (32K image, $A000-$FFFF visible).
+pub const DOLPHIN: [RomInfo; 2] = [
+    RomInfo {
+        slot: "dolphin-kernal",
+        part: "DolphinDOS 2",
+        size: 0x2000,
+        sha256: "ae23018d0d515da7e3ce93bd0acde56cf96d507f356317963aa936d4f9a37433",
+        names: &["DolphinDOS2-Kernal-C64.rom"],
+        url: ramboard!("DolphinDOS2-Kernal-C64.rom"),
+    },
+    RomInfo {
+        slot: "dolphin-1541",
+        part: "DolphinDOS 2",
+        size: 0x8000,
+        sha256: "7eaaa16459236adf94438aa7f2cef5d46394932dcfb5660ebb969e551870cfa0",
+        names: &["DolphinDOS2-1541-II.bin"],
+        url: ramboard!("DolphinDOS2-1541-II.bin"),
+    },
+];
+
+/// SpeedDOS Plus (parallel cable): C64 KERNAL and the 35-track 1541-II DOS.
+pub const SPEEDDOS: [RomInfo; 2] = [
+    RomInfo {
+        slot: "speeddos-kernal",
+        part: "SpeedDOS Plus",
+        size: 0x2000,
+        sha256: "8053d4877d4a3bf0da6829835d7843bf3e1f63fdc761418edc986aa5ac22f9f8",
+        names: &["C64-SpeedDOS-Plus.rom"],
+        url: ramboard!("C64-SpeedDOS-Plus.rom"),
+    },
+    RomInfo {
+        slot: "speeddos-1541",
+        part: "SpeedDOS Plus",
+        size: 0x4000,
+        sha256: "072898cfddd5875721519c8f858150bea82059ea942f18a85797e8a87619ee19",
+        names: &["1541-II-SpeedDOS-35.rom"],
+        url: ramboard!("1541-II-SpeedDOS-35.rom"),
+    },
+];
+
+/// A set of ROMs to download.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RomSet {
+    /// KERNAL, BASIC, character ROM and the 1541 DOS ROMs (Commodore originals).
+    Stock,
+    DolphinDos,
+    SpeedDos,
+}
+
+impl RomSet {
+    pub const ALL: [RomSet; 3] = [RomSet::Stock, RomSet::DolphinDos, RomSet::SpeedDos];
+
+    pub fn by_name(name: &str) -> Result<Self, String> {
+        match name.to_ascii_lowercase().as_str() {
+            "stock" => Ok(RomSet::Stock),
+            "dolphindos" | "dolphin" => Ok(RomSet::DolphinDos),
+            "speeddos" => Ok(RomSet::SpeedDos),
+            _ => Err(format!(
+                "unknown ROM set {name} (stock, dolphindos, speeddos)"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RomSet::Stock => "stock",
+            RomSet::DolphinDos => "DolphinDOS 2",
+            RomSet::SpeedDos => "SpeedDOS Plus",
+        }
+    }
+
+    pub fn infos(self) -> Vec<&'static RomInfo> {
+        match self {
+            RomSet::Stock => STOCK.iter().chain(&DRIVE).collect(),
+            RomSet::DolphinDos => DOLPHIN.iter().collect(),
+            RomSet::SpeedDos => SPEEDDOS.iter().collect(),
+        }
+    }
+
+    /// Every ROM of the set is in `dir` (any content of the right size).
+    pub fn present(self, dir: &Path) -> bool {
+        self.infos().iter().all(|i| {
+            i.names
+                .iter()
+                .any(|n| std::fs::metadata(dir.join(n)).is_ok_and(|m| m.len() == i.size as u64))
+        })
+    }
+}
 
 /// Drive ROM variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -216,23 +322,44 @@ pub fn load(dir: &Path) -> Result<Roms, String> {
 
 pub fn status(dir: &Path) -> String {
     let mut out = format!("ROM directory: {}\n", dir.display());
-    for info in STOCK.iter().chain(&DRIVE) {
-        let s = match find(dir, info) {
-            Found::Stock(p) => format!("ok ({}, {})", info.part, p.display()),
-            Found::Custom(p, sum) => format!("custom image {} (sha256 {sum})", p.display()),
-            Found::WrongSize(p, n) => format!("WRONG SIZE {} ({n} bytes)", p.display()),
-            Found::Missing => "missing".into(),
-        };
-        out.push_str(&format!("  {:<8} {s}\n", info.slot));
+    for set in RomSet::ALL {
+        if set != RomSet::Stock {
+            out.push_str(&format!(
+                "{} (optional, parallel cable – `badline roms fetch {}`):\n",
+                set.name(),
+                if set == RomSet::DolphinDos {
+                    "dolphindos"
+                } else {
+                    "speeddos"
+                }
+            ));
+        }
+        for info in set.infos() {
+            let s = match find(dir, info) {
+                Found::Stock(p) => format!("ok ({}, {})", info.part, p.display()),
+                Found::Custom(p, sum) => {
+                    format!("custom image {} (sha256 {sum})", p.display())
+                }
+                Found::WrongSize(p, n) => format!("WRONG SIZE {} ({n} bytes)", p.display()),
+                Found::Missing => "missing".into(),
+            };
+            out.push_str(&format!("  {:<15} {s}\n", info.slot));
+        }
     }
     out
 }
 
 /// Download missing stock ROMs into `dir`, verifying each by SHA-256.
 pub fn fetch(dir: &Path) -> Result<String, String> {
+    fetch_set(dir, RomSet::Stock)
+}
+
+/// Download the missing ROMs of `set` into `dir`, verifying each by SHA-256 (a file
+/// that does not match is not saved).
+pub fn fetch_set(dir: &Path, set: RomSet) -> Result<String, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let mut out = String::new();
-    for info in STOCK.iter().chain(&DRIVE) {
+    for info in set.infos() {
         if !matches!(find(dir, info), Found::Missing) {
             out.push_str(&format!("{}: present, skipped\n", info.slot));
             continue;
@@ -261,4 +388,40 @@ pub fn fetch(dir: &Path) -> Result<String, String> {
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sets_by_name_and_pinned_sources() {
+        assert_eq!(RomSet::by_name("DolphinDOS"), Ok(RomSet::DolphinDos));
+        assert_eq!(RomSet::by_name("speeddos"), Ok(RomSet::SpeedDos));
+        assert!(RomSet::by_name("jiffydos").is_err());
+        for set in RomSet::ALL {
+            for i in set.infos() {
+                assert_eq!(i.sha256.len(), 64, "{}", i.slot);
+                if set != RomSet::Stock {
+                    // A moving branch would break the checksums one day.
+                    assert!(i.url.contains("/8a4e9820cf0ae461effec796d61257b9e1b94d24/"));
+                    assert!(i.url.ends_with(i.names[0]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn present_needs_every_rom_of_the_set_at_its_size() {
+        let dir = std::env::temp_dir().join(format!("badline-romset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!RomSet::DolphinDos.present(&dir));
+        std::fs::write(dir.join(DOLPHIN[0].names[0]), vec![0u8; DOLPHIN[0].size]).unwrap();
+        assert!(!RomSet::DolphinDos.present(&dir));
+        std::fs::write(dir.join(DOLPHIN[1].names[0]), vec![0u8; 100]).unwrap();
+        assert!(!RomSet::DolphinDos.present(&dir));
+        std::fs::write(dir.join(DOLPHIN[1].names[0]), vec![0u8; DOLPHIN[1].size]).unwrap();
+        assert!(RomSet::DolphinDos.present(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

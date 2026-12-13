@@ -1680,6 +1680,20 @@ impl Ui {
             }
         }
 
+        r.section("OPTIONAL ROMS");
+        for &(set, present) in v.rom_sets {
+            if r.action(
+                &format!("{} ROMs", set.name()),
+                "KERNAL and 1541 DOS of a parallel-cable speeder, from a GitHub repository \
+                 (checksum-verified) into the ROM folder. The parallel cable that uses \
+                 them is still being built (M54 S4).",
+                if present { "downloaded" } else { "download" },
+            ) && !present
+            {
+                self.actions.push(Action::FetchRomSet(set));
+            }
+        }
+
         r.section("PERFORMANCE");
         r.info("Display", &format!("{:.0} fps", v.fps));
         r.info("Sync", v.sync);
