@@ -1149,7 +1149,9 @@ impl App {
                             name == format!("{s:?}").to_lowercase()
                                 || (name == "off" && *s == config::Speeder::Off)
                         })
-                        .ok_or("gui: speeder must be off, dolphindos or speeddos".to_string())?;
+                        .ok_or(
+                            "gui: speeder must be off, dolphindos, speeddos or cable".to_string(),
+                        )?;
                     self.cfg.drives.speeder = s;
                     self.save_config();
                     self.apply_speeder();

@@ -394,8 +394,9 @@ impl Ui {
                     "A parallel cable from the user port to this drive with a speeder's \
                      KERNAL and drive ROM: DolphinDOS 2 (with the 8 KB drive RAM \
                      expansion) or SpeedDOS Plus – loads many times faster, also from a \
-                     real disk. Changing it restarts the C64; the ROMs are downloaded the \
-                     first time.",
+                     real disk. \"cable only\" keeps the stock ROMs for parallel copiers \
+                     (Burst Nibbler, 15 Second Copy). Changing it restarts the C64; the \
+                     ROMs are downloaded the first time.",
                     &labels,
                     all.iter()
                         .position(|&s| s == cfg.drives.speeder)

@@ -263,16 +263,24 @@ pub enum Speeder {
     Off,
     DolphinDos,
     SpeedDos,
+    /// The cable alone, stock ROMs (parallel copiers bring their own drive code).
+    Cable,
 }
 
 impl Speeder {
-    pub const ALL: [Speeder; 3] = [Speeder::Off, Speeder::DolphinDos, Speeder::SpeedDos];
+    pub const ALL: [Speeder; 4] = [
+        Speeder::Off,
+        Speeder::DolphinDos,
+        Speeder::SpeedDos,
+        Speeder::Cable,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Speeder::Off => "off",
             Speeder::DolphinDos => "DolphinDOS 2",
             Speeder::SpeedDos => "SpeedDOS Plus",
+            Speeder::Cable => "cable only",
         }
     }
 
@@ -281,12 +289,13 @@ impl Speeder {
             Speeder::Off => None,
             Speeder::DolphinDos => Some(crate::roms::DriveModel::DolphinDos),
             Speeder::SpeedDos => Some(crate::roms::DriveModel::SpeedDos),
+            Speeder::Cable => Some(crate::roms::DriveModel::Ii),
         }
     }
 
     pub fn rom_set(self) -> Option<crate::roms::RomSet> {
         match self {
-            Speeder::Off => None,
+            Speeder::Off | Speeder::Cable => None,
             Speeder::DolphinDos => Some(crate::roms::RomSet::DolphinDos),
             Speeder::SpeedDos => Some(crate::roms::RomSet::SpeedDos),
         }

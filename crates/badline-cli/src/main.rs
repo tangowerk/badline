@@ -190,6 +190,10 @@ enum Cmd {
         /// dolphindos / speeddos (their KERNAL too, cable to this drive – `roms fetch`).
         #[arg(long, default_value = "ii")]
         dos: String,
+        /// Plug the user-port parallel cable into the true drive (parallel copiers
+        /// like Burst Nibbler with the stock ROMs; the speeders plug it in themselves).
+        #[arg(long)]
+        parallel: bool,
         /// Insert the disk write-protected (notch covered).
         #[arg(long)]
         write_protect: bool,
@@ -850,6 +854,7 @@ fn main() -> ExitCode {
             drive,
             autoload,
             dos,
+            parallel,
             write_protect,
             save_disk,
             save_cart,
@@ -911,6 +916,7 @@ fn main() -> ExitCode {
                     drive,
                     autoload,
                     dos,
+                    parallel,
                     write_protect,
                     save_disk,
                     save_cart,
@@ -1254,6 +1260,7 @@ struct DiskOpts {
     drive: Option<u8>,
     autoload: bool,
     dos: String,
+    parallel: bool,
     write_protect: bool,
     save_disk: Option<PathBuf>,
     save_cart: Option<PathBuf>,
@@ -1587,6 +1594,9 @@ fn boot_c64(
             m.set_parallel(Some(device));
             m.reset();
             eprintln!("drive {device}: {} with the parallel cable", disk.dos);
+        } else if disk.parallel {
+            m.set_parallel(Some(device));
+            eprintln!("drive {device}: parallel cable plugged in");
         }
         if !(250.0..=350.0).contains(&disk.rpm) {
             return Err("--rpm must be within 250..350".into());
