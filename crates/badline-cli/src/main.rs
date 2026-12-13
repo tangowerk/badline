@@ -186,7 +186,8 @@ enum Cmd {
         /// Type LOAD"*",8,1 and RUN after boot (needs --disk).
         #[arg(long)]
         autoload: bool,
-        /// DOS ROM: ii (1541-II, default) or original (1541).
+        /// DOS ROM: ii (1541-II, default), original (1541), or a parallel-cable speeder:
+        /// dolphindos / speeddos (their KERNAL too, cable to this drive – `roms fetch`).
         #[arg(long, default_value = "ii")]
         dos: String,
         /// Insert the disk write-protected (notch covered).
@@ -1573,9 +1574,20 @@ fn boot_c64(
         v.dos
             .set_rom(roms::load_dos(&dir, roms::DriveModel::Ii).ok());
         m.set_vdrive(device, Some(v));
-    } else if disk.disk.is_some() || disk.drive.is_some() {
+    } else if disk.disk.is_some()
+        || disk.drive.is_some()
+        || roms::DriveModel::by_name(&disk.dos)?.speeder()
+    {
         let model = roms::DriveModel::by_name(&disk.dos)?;
-        m.set_drive(device, Some(roms::load_dos(&dir, model)?));
+        let r = roms::load_drive(&dir, model)?;
+        m.set_drive_expanded(device, Some(r.dos), r.exp);
+        if let Some(k) = r.kernal {
+            // The speeder's KERNAL and the user-port cable to this drive.
+            m.set_kernal(&k)?;
+            m.set_parallel(Some(device));
+            m.reset();
+            eprintln!("drive {device}: {} with the parallel cable", disk.dos);
+        }
         if !(250.0..=350.0).contains(&disk.rpm) {
             return Err("--rpm must be within 250..350".into());
         }

@@ -42,6 +42,10 @@ pub const PAL_CLOCK_HZ: u32 = 985_248;
 /// Power-line frequency feeding the CIA TOD pins on PAL machines.
 pub const PAL_TOD_HZ: u32 = 50;
 
+/// Periodic drive catch-up with the parallel cable (C64 cycles): bounds the FLAG2
+/// delay for code that waits without touching CIA2 (an NMI on FLAG2).
+const PAR_SYNC_CYCLES: u64 = 16;
+
 /// Everything on the CPU's side of the bus.
 #[derive(Clone)]
 pub struct C64Bus {
@@ -93,6 +97,9 @@ pub struct C64Bus {
     pub tape: Box<datasette::Datasette>,
     /// Next cycle the datasette or the modem needs service (`u64::MAX` = none).
     tape_next: u64,
+    /// Next periodic drive catch-up while the parallel cable is plugged in (FLAG2
+    /// reaches the C64 even when it does not touch CIA2); saved from format 11.
+    par_next: u64,
     /// Modem on the user port or as a SwiftLink cartridge (#77).
     pub modem: Option<Box<modem::Modem>>,
     /// The modem's ACIA or the cartridge (freeze button, FC3 register) pulls NMI.
@@ -157,6 +164,7 @@ impl C64Bus {
             map: pla::decode(Lines::from_mode(31)),
             tape: Box::default(),
             tape_next: u64::MAX,
+            par_next: 0,
             modem: None,
             modem_nmi: false,
             wic64: None,
@@ -174,6 +182,11 @@ impl C64Bus {
     pub(crate) fn tape_sync(&mut self) {
         let modem = self.modem.as_ref().map_or(u64::MAX, |m| m.next);
         let modem = self.wic64.as_ref().map_or(modem, |w| modem.min(w.next()));
+        let modem = if self.iec.par.0.is_some() {
+            modem.min(self.par_next)
+        } else {
+            modem
+        };
         let armed = self.cart.as_ref().is_some_and(|c| c.freeze_armed);
         self.tape_next = if armed {
             0
@@ -218,7 +231,47 @@ impl C64Bus {
             self.cia2.sync(now);
             self.cia2.flag();
         }
+        if self.iec.par.0.is_some() && now >= self.par_next {
+            self.par_next = now + PAR_SYNC_CYCLES;
+            self.sync_drives_read();
+            self.par_flag();
+        }
         self.tape_sync();
+    }
+
+    /// A CIA2 register write (not $DD00/$DD02) with the parallel cable: the drive
+    /// sees port B change at the end of the cycle; a $DD01 access strobes PC2.
+    #[cold]
+    fn par_write(&mut self, reg: u8, value: u8) {
+        self.sync_drives_write();
+        self.cia2.write(reg, value);
+        let r = reg & 0x0F;
+        if r == 1 || r == 3 {
+            self.iec.par_set_pb(self.cia2.pb_out());
+        }
+        if r == 1 {
+            self.par_strobe();
+            if self.wic64.is_some() {
+                let pins = self.cia_port(2, 1).unwrap_or(0xFF);
+                self.wic64_strobe(pins);
+            }
+        }
+    }
+
+    /// FLAG2 from the parallel cable's CA2, after the drives caught up.
+    #[inline]
+    fn par_flag(&mut self) {
+        if self.iec.par_take_flag() {
+            self.cia2.sync(self.now);
+            self.cia2.flag();
+        }
+    }
+
+    /// PC2 after a $DD01 access: low in the next cycle, high again after it.
+    #[cold]
+    fn par_strobe(&mut self) {
+        let rise = (self.now + 2) * self.cycle_units;
+        self.iec.par_strobe(rise);
     }
 
     /// PC2 pulse after a $DD01 access with `pins` on port B: the WiC64's strobe.
@@ -433,6 +486,9 @@ impl C64Bus {
         let c64 = self.c64_iec_pulls();
         let t = (self.now + 1) * self.cycle_units - self.cycle_units / 2;
         self.iec.catch_up(t, c64);
+        if self.iec.par.0.is_some() {
+            self.par_flag();
+        }
     }
 
     /// Before a CIA2 port write in the current cycle (the outputs change at its end):
@@ -442,6 +498,9 @@ impl C64Bus {
         let c64 = self.c64_iec_pulls();
         let t = (self.now + 1) * self.cycle_units + self.cycle_units / 4;
         self.iec.catch_up(t, c64);
+        if self.iec.par.0.is_some() {
+            self.par_flag();
+        }
     }
 
     fn cia_port(&self, cia: u8, reg: u8) -> Option<u8> {
@@ -456,11 +515,15 @@ impl C64Bus {
                     .filter(|m| m.iface == modem::Interface::Userport)
                     .map(|m| m.pb_pins());
                 let wic = self.wic64.as_ref().map(|w| w.pb_pins());
-                match (modem, wic) {
-                    (None, None) => None,
-                    (a, b) => {
-                        Some(self.cia2.peek_at(1, self.now) & a.unwrap_or(0xFF) & b.unwrap_or(0xFF))
-                    }
+                let par = self.iec.par.0.is_some().then(|| self.iec.par_pa_out());
+                match (modem, wic, par) {
+                    (None, None, None) => None,
+                    (a, b, c) => Some(
+                        self.cia2.peek_at(1, self.now)
+                            & a.unwrap_or(0xFF)
+                            & b.unwrap_or(0xFF)
+                            & c.unwrap_or(0xFF),
+                    ),
                 }
             }
             _ => None,
@@ -548,6 +611,8 @@ impl C64Bus {
                         m.txd(new & 0x04 != 0, self.now + 1);
                         self.tape_sync();
                     }
+                } else if self.iec.par.0.is_some() {
+                    self.par_write(reg, value);
                 } else {
                     self.cia2.write(reg, value);
                     if reg & 0x0F == 1 && self.wic64.is_some() {
@@ -679,11 +744,15 @@ impl C64Bus {
         if (0xDC00..0xDE00).contains(&addr) && self.map.read[(addr >> 12) as usize] == Target::Io {
             let reg = addr as u8;
             let cia = if addr < 0xDD00 { 1 } else { 2 };
-            if cia == 2 && reg & 0x0F == 0 {
+            if cia == 2 && (reg & 0x0F == 0 || self.iec.par.0.is_some()) {
+                // The parallel cable: every CIA2 read sees the drive (port B, FLAG2).
                 self.sync_drives_read();
             }
             if let Some(v) = self.cia_port(cia, reg) {
                 if cia == 2 && reg & 0x0F == 1 {
+                    if self.iec.par.0.is_some() {
+                        self.par_strobe();
+                    }
                     self.wic64_strobe(v);
                 }
                 return v;
@@ -1230,10 +1299,56 @@ impl C64 {
 
     /// Attach a 1541 with the given DOS ROM as `device` (8 or 9), or remove it (`None`).
     pub fn set_drive(&mut self, device: u8, rom: Option<DosRom>) {
+        self.set_drive_expanded(device, rom, None);
+    }
+
+    /// Attach a 1541 with a RAM/ROM expansion at $8000-$BFFF (DolphinDOS 2: see
+    /// [`crate::drive::Expansion::from_image`]), or remove it (`rom` None).
+    pub fn set_drive_expanded(
+        &mut self,
+        device: u8,
+        rom: Option<DosRom>,
+        exp: Option<crate::drive::Expansion>,
+    ) {
         let c64 = self.bus.c64_iec_pulls();
-        let drive = rom.map(|r| Drive::new(r, device));
+        let drive = rom.map(|r| {
+            let mut d = Drive::new(r, device);
+            d.bus.exp.0 = exp.map(Box::new);
+            d
+        });
         let t = self.cpu.cycles * self.bus.cycle_units;
         self.bus.iec.set_drive(device, drive, t, c64);
+        // A new drive on the parallel cable sees the C64's port B at once.
+        let par = self.parallel();
+        if par.is_some() {
+            self.set_parallel(par);
+        }
+    }
+
+    /// Plug the user-port parallel cable (DolphinDOS, SpeedDOS) into drive `device`'s
+    /// VIA1 port A, or unplug it (`None`). The speeders need their own KERNAL
+    /// ([`C64::set_kernal`]) and drive ROM.
+    pub fn set_parallel(&mut self, device: Option<u8>) {
+        self.sync_drives();
+        self.bus.iec.set_parallel(device);
+        let pb = self.bus.cia2.pb_out();
+        self.bus.iec.par_set_pb(pb);
+        self.bus.par_next = self.cpu.cycles;
+        self.bus.tape_sync();
+    }
+
+    /// The drive the parallel cable is plugged into.
+    pub fn parallel(&self) -> Option<u8> {
+        self.bus.iec.par.0.as_ref().map(|p| p.slot + 8)
+    }
+
+    /// Replace the KERNAL ROM (8 KiB) – power-cycle afterwards to boot it.
+    pub fn set_kernal(&mut self, kernal: &[u8]) -> Result<(), String> {
+        if kernal.len() != self.bus.roms.kernal.len() {
+            return Err(format!("a KERNAL ROM has 8192 bytes, got {}", kernal.len()));
+        }
+        self.bus.roms.kernal.copy_from_slice(kernal);
+        Ok(())
     }
 
     /// Insert (or with `None` eject) a disk into drive `device` the way a hand does it:
@@ -1590,6 +1705,7 @@ impl C64 {
             map,
             tape,
             tape_next,
+            par_next,
             modem,
             modem_nmi,
             wic64,
@@ -1620,6 +1736,11 @@ impl C64 {
             tape_next.field(s);
             tod_phase.field(s);
             trap_check.field(s);
+            if s.format() >= 11 {
+                par_next.field(s);
+            } else if s.loading() {
+                *par_next = 0;
+            }
         });
         s.chunk(*b"VIC ", |s| vic.field(s));
         s.chunk(*b"SID ", |s| sid.field(s));
@@ -1656,6 +1777,114 @@ mod tests {
 
     fn c64() -> C64 {
         C64::new(Roms::synthetic(0xE000))
+    }
+
+    /// The user-port parallel cable (M54 S4): port B ↔ VIA1 port A as wired-AND,
+    /// PC2 → CB1 after a $DD01 access, CA2 → FLAG2, the DolphinDOS RAM/ROM expansion,
+    /// and both in a savestate.
+    #[test]
+    fn parallel_cable_and_drive_expansion() {
+        use crate::cpu::Bus;
+        let mut m = C64::new(Roms::synthetic(0x1000));
+        m.poke(0x1000, 0x4C); // JMP $1000
+        m.poke(0x1001, 0x00);
+        m.poke(0x1002, 0x10);
+        let mut image = vec![0u8; 0x8000];
+        image[0x2000] = 0xA7; // $A000
+        image[0x7FFC] = 0x00; // reset → $0300
+        image[0x7FFD] = 0x03;
+        let (exp, dos) = crate::drive::Expansion::from_image(&image).unwrap();
+        m.set_drive_expanded(8, Some(dos), Some(exp));
+        m.set_parallel(Some(8));
+        assert_eq!(m.parallel(), Some(8));
+        {
+            let d = m.bus.iec.drives[0].as_deref_mut().unwrap();
+            for (i, b) in [0x4C, 0x00, 0x03].into_iter().enumerate() {
+                d.bus.write(0x0300 + i as u16, b); // JMP $0300
+            }
+            d.bus.write(0x8123, 0x5A);
+            assert_eq!(d.bus.read(0x8123), 0x5A, "expansion RAM");
+            assert_eq!(d.bus.read(0xA000), 0xA7, "expansion ROM");
+            d.bus.write(0xA000, 0x00);
+            assert_eq!(d.bus.read(0xA000), 0xA7, "ROM ignores writes");
+            d.bus.write(0x180C, 0x0E); // CA2 high (manual), CB1 falling edge
+        }
+        m.run_cycles(100);
+        let pa = |m: &mut C64| {
+            m.sync_drives();
+            m.bus.iec.drives[0].as_ref().unwrap().bus.via1.pa_pins()
+        };
+        // C64 → drive.
+        m.bus.write(0xDD03, 0xFF);
+        m.bus.write(0xDD01, 0xA5);
+        m.run_cycles(10);
+        assert_eq!(pa(&mut m), 0xA5);
+        // Drive → C64, wired-AND with the C64's outputs.
+        m.bus.write(0xDD03, 0x00);
+        {
+            let d = m.bus.iec.drives[0].as_deref_mut().unwrap();
+            d.bus.write(0x1803, 0xFF);
+            d.bus.write(0x1801, 0x3C);
+        }
+        m.run_cycles(10);
+        assert_eq!(m.bus.read(0xDD01), 0x3C);
+        m.bus.write(0xDD03, 0x0F);
+        m.bus.write(0xDD01, 0x05);
+        m.run_cycles(10);
+        assert_eq!(m.bus.read(0xDD01), 0x34);
+        assert_eq!(pa(&mut m), 0x34);
+        // PC2: the $DD01 accesses above set the drive's CB1 flag.
+        let ifr = |m: &mut C64| {
+            m.sync_drives();
+            m.bus.iec.drives[0].as_ref().unwrap().bus.via1.peek(0x0D)
+        };
+        assert_ne!(ifr(&mut m) & 0x10, 0, "CB1 flag after a PC2 strobe");
+        m.bus.iec.drives[0]
+            .as_deref_mut()
+            .unwrap()
+            .bus
+            .write(0x180D, 0x10);
+        m.run_cycles(10);
+        assert_eq!(ifr(&mut m) & 0x10, 0);
+        m.bus.read(0xDD01);
+        m.run_cycles(10);
+        assert_ne!(ifr(&mut m) & 0x10, 0, "a read strobes too");
+        // CA2 low → FLAG2 (ICR bit 4), seen without a CIA2 access by the C64.
+        m.bus.read(0xDD0D);
+        assert_eq!(m.bus.cia2.peek_at(0x0D, m.cpu.cycles) & 0x10, 0);
+        m.bus.iec.drives[0]
+            .as_deref_mut()
+            .unwrap()
+            .bus
+            .write(0x180C, 0x0C);
+        m.run_cycles(40);
+        assert_ne!(m.bus.cia2.peek_at(0x0D, m.cpu.cycles) & 0x10, 0, "FLAG2");
+        // Savestate keeps cable and expansion.
+        let st = m.save_state();
+        let mut n = C64::from_state(&st).unwrap();
+        assert_eq!(n.parallel(), Some(8));
+        let (a, b) = (
+            crate::state::chunks(&st).unwrap(),
+            crate::state::chunks(&n.save_state()).unwrap(),
+        );
+        for ((na, ca), (_, cb)) in a.iter().zip(&b) {
+            if ca != cb {
+                let i = ca.iter().zip(cb).position(|(x, y)| x != y);
+                panic!(
+                    "chunk {na} differs at {i:?} ({} vs {} bytes)",
+                    ca.len(),
+                    cb.len()
+                );
+            }
+        }
+        let d = n.bus.iec.drives[0].as_deref_mut().unwrap();
+        assert_eq!(d.bus.read(0x8123), 0x5A);
+        assert_eq!(d.bus.read(0xA000), 0xA7);
+        // Unplugged: port B no longer sees the drive.
+        m.set_parallel(None);
+        assert_eq!(m.parallel(), None);
+        m.run_cycles(10);
+        assert_eq!(m.bus.read(0xDD01) & 0xF0, 0xF0);
     }
 
     #[test]

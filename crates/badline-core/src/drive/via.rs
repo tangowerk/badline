@@ -65,6 +65,9 @@ pub struct Via {
     /// Pulse mode: return high after this tick.
     ca2_pulse: bool,
     cb2_pulse: bool,
+    /// CA2 went low since the host last asked ([`Via::take_ca2_fell`]) – the
+    /// parallel cable's FLAG2 line, a one-cycle pulse included.
+    ca2_fell: Fell,
 
     /// Counts everything that is not a plain timer decrement (underflows, T2 flag, SR
     /// shifts, CA1/CB1 edges): an idle-loop iteration must not see any.
@@ -121,6 +124,7 @@ impl Via {
             cb2_hs: true,
             ca2_pulse: false,
             cb2_pulse: false,
+            ca2_fell: Fell(false),
             events: 0,
             lazy: 0,
             quiet: 0,
@@ -181,6 +185,11 @@ impl Via {
     #[inline]
     pub fn pa_out(&self) -> u8 {
         self.ora | !self.ddra
+    }
+
+    /// CA2 fell since the last call.
+    pub fn take_ca2_fell(&mut self) -> bool {
+        std::mem::take(&mut self.ca2_fell.0)
     }
 
     /// CA2 output level (only meaningful in output modes).
@@ -248,6 +257,9 @@ impl Via {
             self.ifr &= !IRQ_CA2;
         }
         if handshake {
+            if matches!(ca2, 4 | 5) && self.ca2_hs {
+                self.ca2_fell.0 = true;
+            }
             match ca2 {
                 4 => self.ca2_hs = false,
                 5 => {
@@ -397,7 +409,9 @@ impl Via {
                 self.acr = value;
             }
             0xC => {
+                let old = self.ca2_out();
                 self.pcr = value;
+                self.ca2_fell.0 |= old && !self.ca2_out();
             }
             0xD => self.ifr &= !(value & 0x7F),
             0xE => {
@@ -707,10 +721,25 @@ crate::fields!(Via {
     cb2_hs,
     ca2_pulse,
     cb2_pulse,
+    ca2_fell,
     events,
     lazy,
     quiet,
 });
+
+/// A flag added in state format 11 (older states: false).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fell(pub bool);
+
+impl crate::state::Field for Fell {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        if s.loading() && s.format() < 11 {
+            self.0 = false;
+            return;
+        }
+        self.0.field(s);
+    }
+}
 
 #[cfg(test)]
 mod tests {

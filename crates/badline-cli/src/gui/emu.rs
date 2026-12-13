@@ -474,6 +474,8 @@ pub enum Cmd {
     Pause(bool),
     /// A 1541 DOS ROM became available (downloaded while running).
     SetDos(DosRom),
+    /// Parallel-cable speeder on drive 8 (or none): power-cycles the machine.
+    SetSpeeder(Option<crate::roms::DriveRoms>),
     /// Type host text through the keyboard matrix (clipboard paste).
     Paste(String),
     /// Joystick bits for ports 1 and 2.
@@ -667,11 +669,26 @@ struct Parked {
     user_warp: bool,
 }
 
+impl Setup {
+    /// The C64 ROMs, with the speeder's KERNAL when one is set.
+    pub fn machine_roms(&self) -> Roms {
+        let mut r = self.roms.clone();
+        if let Some(k) = self.speeder.as_ref().and_then(|s| s.kernal.as_ref())
+            && k.len() == r.kernal.len()
+        {
+            r.kernal.copy_from_slice(k);
+        }
+        r
+    }
+}
+
 /// Drive setup the emulation starts with.
 #[derive(Clone)]
 pub struct Setup {
     pub roms: Roms,
     pub dos: Option<DosRom>,
+    /// Parallel-cable speeder on drive 8 (KERNAL, DOS, expansion), M54 S4.
+    pub speeder: Option<crate::roms::DriveRoms>,
     pub modes: [DriveMode; 2],
     pub traps: bool,
     pub volume: f32,
@@ -925,7 +942,7 @@ impl Emu {
         let target = latency_samples(rate);
         let mut emu = Emu {
             c64: {
-                let mut c = C64::new(setup.roms.clone());
+                let mut c = C64::new(setup.machine_roms());
                 c.set_sid_model(setup.sid);
                 c.set_vic_model(setup.vic);
                 c.set_sid_board(setup.board);
@@ -2353,6 +2370,12 @@ impl Emu {
                 self.shared.paused.store(on, Ordering::Relaxed);
                 Ok(())
             }
+            Cmd::SetSpeeder(s) => {
+                self.setup.speeder = s;
+                self.power_cycle();
+                self.note_user_port();
+                Ok(())
+            }
             Cmd::SetDos(dos) => {
                 for dev in [8u8, 9] {
                     if let Some(v) = self.c64.vdrive_mut(dev) {
@@ -2591,7 +2614,8 @@ impl Emu {
                 self.setup.phonebook = book;
                 if iface != self.setup.modem {
                     self.setup.modem = iface;
-                    self.c64.set_modem(iface);
+                    self.c64.set_modem(self.user_modem());
+                    self.note_user_port();
                     self.net.reset();
                     self.modem_sfx.clear();
                     self.note_io_conflict();
@@ -2609,8 +2633,9 @@ impl Emu {
                 }
                 self.setup.wic64 = s;
                 if was != self.setup.wic64.is_some() {
-                    self.c64.set_wic64(!was);
+                    self.c64.set_wic64(!was && !self.cable());
                     self.wic.reset();
+                    self.note_user_port();
                 }
                 Ok(())
             }
@@ -3072,6 +3097,40 @@ impl Emu {
         self.update_warp();
     }
 
+    /// The speeder's parallel cable is plugged into the user port (drive 8 is a true
+    /// 1541 with a speeder set).
+    fn cable(&self) -> bool {
+        self.setup.speeder.is_some() && self.setup.modes[0] == DriveMode::True1541
+    }
+
+    /// The modem interface the machine gets: a user-port modem gives way to the cable.
+    fn user_modem(&self) -> Option<badline_core::c64::modem::Interface> {
+        use badline_core::c64::modem::Interface;
+        self.setup
+            .modem
+            .filter(|&m| !(m == Interface::Userport && self.cable()))
+    }
+
+    /// Tell the user when the parallel cable keeps the WiC64 or modem off the port.
+    fn note_user_port(&self) {
+        use badline_core::c64::modem::Interface;
+        if !self.cable() {
+            return;
+        }
+        let what = match (
+            self.setup.wic64.is_some(),
+            self.setup.modem == Some(Interface::Userport),
+        ) {
+            (true, true) => "WiC64 and the user-port modem are",
+            (true, false) => "WiC64 is",
+            (false, true) => "user-port modem is",
+            (false, false) => return,
+        };
+        self.shared.notice(format!(
+            "the speeder's parallel cable is on the user port – the {what} unplugged"
+        ));
+    }
+
     /// Fresh machine with the configured drives; disks stay where they were.
     fn power_cycle(&mut self) {
         self.rewind.clear();
@@ -3085,16 +3144,18 @@ impl Emu {
         let modem = self.c64.take_modem();
         self.c64.set_wic64(false);
         self.wic.reset();
-        *self.c64 = C64::new(self.setup.roms.clone());
+        *self.c64 = C64::new(self.setup.machine_roms());
         self.auto_ahead.cancel();
         self.c64.put_tape(tape);
-        if modem.as_ref().map(|m| m.iface) == self.setup.modem {
+        // The parallel cable takes the user port: no WiC64 or user-port modem then.
+        let want = self.user_modem();
+        if modem.as_ref().map(|m| m.iface) == want {
             self.c64.put_modem(modem);
         } else {
-            self.c64.set_modem(self.setup.modem);
+            self.c64.set_modem(want);
             self.net.reset();
         }
-        if self.setup.wic64.is_some() {
+        if self.setup.wic64.is_some() && !self.cable() {
             self.c64.set_wic64(true);
         }
         if let Some(mut c) = cart {
@@ -3147,10 +3208,20 @@ impl Emu {
         let i = (dev - 8) as usize;
         self.c64.set_drive(dev, None);
         self.c64.set_vdrive(dev, None);
+        if dev == 8 {
+            self.c64.set_parallel(None);
+        }
         match self.setup.modes[i] {
             DriveMode::Off => {}
             DriveMode::True1541 => {
-                if let Some(dos) = &self.setup.dos {
+                if dev == 8
+                    && let Some(s) = &self.setup.speeder
+                {
+                    // The speeder's DOS (+ expansion) and the user-port cable.
+                    self.c64
+                        .set_drive_expanded(dev, Some(s.dos.clone()), s.exp.clone());
+                    self.c64.set_parallel(Some(dev));
+                } else if let Some(dos) = &self.setup.dos {
                     // Realistic mechanics (MechConfig::default()).
                     self.c64.set_drive(dev, Some(dos.clone()));
                 }
@@ -3176,6 +3247,19 @@ impl Emu {
         self.apply_host_changes();
         self.setup.modes[i] = mode;
         self.attach_slot(dev);
+        if dev == 8 {
+            // The cable comes and goes with the true drive: the user port follows.
+            let wic = self.setup.wic64.is_some() && !self.cable();
+            if wic != self.c64.bus.wic64.is_some() {
+                self.c64.set_wic64(wic);
+                self.wic.reset();
+            }
+            let want = self.user_modem();
+            if self.c64.bus.modem.as_ref().map(|m| m.iface) != want {
+                self.c64.set_modem(want);
+                self.net.reset();
+            }
+        }
         self.media[i] = None;
         self.listings[i] = None;
         self.led_mark[i] = (0, 0);

@@ -163,6 +163,8 @@ pub enum Action {
     FetchRoms,
     /// Download an optional ROM set (DolphinDOS, SpeedDOS) into the ROM folder.
     FetchRomSet(crate::roms::RomSet),
+    /// The parallel-cable speeder setting changed (config already updated).
+    Speeder,
     Fullscreen,
     /// Open the display setup.
     DisplaySetup,

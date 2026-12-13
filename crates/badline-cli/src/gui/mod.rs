@@ -205,6 +205,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         rom_fetch: None,
         rom_set_fetch: None,
         rom_sets: Vec::new(),
+        drive_speeder_pending: false,
         update_job: None,
         update_found: None,
         installed_exe: None,
@@ -334,6 +335,8 @@ struct App {
     /// Optional ROM sets and whether they are in the ROM folder (checked at start
     /// and after a download – not per frame).
     rom_sets: Vec<(roms::RomSet, bool)>,
+    /// A speeder waits for its ROM download.
+    drive_speeder_pending: bool,
     /// Updater job running in the background (#129).
     update_job: Option<Receiver<UpdateMsg>>,
     /// The release the last check found.
@@ -643,9 +646,11 @@ impl App {
                         }
                     }
                 }
+                let speeder = self.load_speeder(&dir);
                 let setup = emu::Setup {
                     roms: c64_roms,
                     dos,
+                    speeder,
                     modes,
                     traps: self.cfg.drives.traps,
                     volume: ui::volume(&self.cfg),
@@ -1134,6 +1139,20 @@ impl App {
                     )?;
                     self.cfg.drives.gw_tpi = t as u16;
                     self.save_config();
+                }
+                "speeder" => {
+                    // Parallel-cable speeder on drive 8 (M54 S4): restarts the C64.
+                    let name = v.as_str().unwrap_or("");
+                    let s = config::Speeder::ALL
+                        .into_iter()
+                        .find(|s| {
+                            name == format!("{s:?}").to_lowercase()
+                                || (name == "off" && *s == config::Speeder::Off)
+                        })
+                        .ok_or("gui: speeder must be off, dolphindos or speeddos".to_string())?;
+                    self.cfg.drives.speeder = s;
+                    self.save_config();
+                    self.apply_speeder();
                 }
                 "write_real_disk" => {
                     // The drive's disk onto the Greaseweazle's disk (#70, M54 S3).
@@ -2471,19 +2490,8 @@ CPU threads: {}",
                         self.shared.notice("downloading ROMs…".into());
                     }
                 }
-                Action::FetchRomSet(set) => {
-                    if self.rom_set_fetch.is_none() {
-                        let dir = self.rom_dir();
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        std::thread::spawn(move || {
-                            let _ =
-                                tx.send(roms::fetch_set(&dir, set).map(|_| set.name().to_string()));
-                        });
-                        self.rom_set_fetch = Some(rx);
-                        self.shared
-                            .notice(format!("downloading the {} ROMs…", set.name()));
-                    }
-                }
+                Action::Speeder => self.apply_speeder(),
+                Action::FetchRomSet(set) => self.ui_actions_fetch(set),
                 Action::SwapPorts => self.run_hot(Hot::SwapPorts),
                 Action::Config => {
                     self.apply_config();
@@ -2643,6 +2651,48 @@ CPU threads: {}",
         self.dirty = true;
     }
 
+    /// The configured speeder's ROMs (None when off or missing – with a notice).
+    fn load_speeder(&self, dir: &std::path::Path) -> Option<roms::DriveRoms> {
+        let model = self.cfg.drives.speeder.model()?;
+        match roms::load_drive(dir, model) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                self.shared.notice(format!("speeder: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Apply the speeder setting (power-cycles the C64); missing ROMs are
+    /// downloaded first.
+    fn apply_speeder(&mut self) {
+        let dir = self.rom_dir();
+        match self.cfg.drives.speeder.rom_set() {
+            Some(set) if !set.present(&dir) => {
+                self.drive_speeder_pending = true;
+                self.ui_actions_fetch(set);
+            }
+            _ => {
+                let s = self.load_speeder(&dir);
+                self.send(Cmd::SetSpeeder(s));
+            }
+        }
+    }
+
+    /// Start downloading an optional ROM set (one at a time).
+    fn ui_actions_fetch(&mut self, set: roms::RomSet) {
+        if self.rom_set_fetch.is_none() {
+            let dir = self.rom_dir();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(roms::fetch_set(&dir, set).map(|_| set.name().to_string()));
+            });
+            self.rom_set_fetch = Some(rx);
+            self.shared
+                .notice(format!("downloading the {} ROMs…", set.name()));
+        }
+    }
+
     /// Which optional ROM sets are in the ROM folder.
     fn check_rom_sets(&mut self) {
         let dir = self.rom_dir();
@@ -2660,11 +2710,23 @@ CPU threads: {}",
             return;
         };
         self.rom_set_fetch = None;
+        let ok = r.is_ok();
         self.shared.notice(match r {
             Ok(name) => format!("{name} ROMs downloaded and verified"),
             Err(e) => format!("ROM download failed: {e}"),
         });
         self.check_rom_sets();
+        // A speeder chosen before its ROMs were there starts now.
+        if ok
+            && self.tx.is_some()
+            && let Some(set) = self.cfg.drives.speeder.rom_set()
+            && set.present(&self.rom_dir())
+            && self.drive_speeder_pending
+        {
+            self.drive_speeder_pending = false;
+            let s = self.load_speeder(&self.rom_dir());
+            self.send(Cmd::SetSpeeder(s));
+        }
         self.dirty = true;
     }
 

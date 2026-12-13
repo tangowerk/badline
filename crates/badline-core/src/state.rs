@@ -28,7 +28,8 @@ pub const MAGIC: [u8; 8] = *b"BLSTATE\x1a";
 /// 8: cartridge freeze (`Cartridge::nmi`, Retro Replay `frozen`/`ar` – #135).
 /// 9: WiC64 (#61, chunk `WIC6`).
 /// 10: extra SID chips (dual/triple SID, chunk `SIDX`).
-pub const FORMAT_VERSION: u32 = 10;
+/// 11: parallel cable + DolphinDOS drive expansion (`drive::ExpSlot`, `ParSlot`).
+pub const FORMAT_VERSION: u32 = 11;
 /// Oldest format that still loads; fields added since read as their default
 /// (see [`Snap::format`]).
 pub const MIN_FORMAT_VERSION: u32 = 2;

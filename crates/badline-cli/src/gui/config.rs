@@ -250,6 +250,47 @@ pub struct DrivesConfig {
     /// track), 96 = 1.2 MB (half tracks), 0 = not set. Writing an image needs it –
     /// a wrong pitch scrambles the disk.
     pub gw_tpi: u16,
+    /// Parallel-cable speeder on drive 8 (M54 S4): its KERNAL, drive ROM and the
+    /// user-port cable.
+    pub speeder: Speeder,
+}
+
+/// Parallel-cable speeders (C64 KERNAL + 1541 DOS + user-port cable).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Speeder {
+    #[default]
+    Off,
+    DolphinDos,
+    SpeedDos,
+}
+
+impl Speeder {
+    pub const ALL: [Speeder; 3] = [Speeder::Off, Speeder::DolphinDos, Speeder::SpeedDos];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Speeder::Off => "off",
+            Speeder::DolphinDos => "DolphinDOS 2",
+            Speeder::SpeedDos => "SpeedDOS Plus",
+        }
+    }
+
+    pub fn model(self) -> Option<crate::roms::DriveModel> {
+        match self {
+            Speeder::Off => None,
+            Speeder::DolphinDos => Some(crate::roms::DriveModel::DolphinDos),
+            Speeder::SpeedDos => Some(crate::roms::DriveModel::SpeedDos),
+        }
+    }
+
+    pub fn rom_set(self) -> Option<crate::roms::RomSet> {
+        match self {
+            Speeder::Off => None,
+            Speeder::DolphinDos => Some(crate::roms::RomSet::DolphinDos),
+            Speeder::SpeedDos => Some(crate::roms::RomSet::SpeedDos),
+        }
+    }
 }
 
 impl Default for DrivesConfig {
@@ -259,6 +300,7 @@ impl Default for DrivesConfig {
             drive9: DriveMode::Off,
             traps: true,
             gw_tpi: 0,
+            speeder: Speeder::Off,
         }
     }
 }

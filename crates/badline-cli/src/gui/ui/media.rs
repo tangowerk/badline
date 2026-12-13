@@ -386,6 +386,27 @@ impl Ui {
                     Pending::Emu(Cmd::InsertLive(dev, cfg.drives.gw_pitch())),
                 );
             }
+            if dev == 8 {
+                let all = super::super::config::Speeder::ALL;
+                let labels: Vec<&str> = all.iter().map(|s| s.label()).collect();
+                if let Some(k) = r.choice(
+                    "Parallel speeder",
+                    "A parallel cable from the user port to this drive with a speeder's \
+                     KERNAL and drive ROM: DolphinDOS 2 (with the 8 KB drive RAM \
+                     expansion) or SpeedDOS Plus – loads many times faster, also from a \
+                     real disk. Changing it restarts the C64; the ROMs are downloaded the \
+                     first time.",
+                    &labels,
+                    all.iter()
+                        .position(|&s| s == cfg.drives.speeder)
+                        .unwrap_or(0),
+                ) && all[k] != cfg.drives.speeder
+                {
+                    cfg.drives.speeder = all[k];
+                    self.config();
+                    self.actions.push(super::super::ui::Action::Speeder);
+                }
+            }
             let tpis = [0u16, 48, 96];
             if let Some(k) = r.choice(
                 "Greaseweazle drive",

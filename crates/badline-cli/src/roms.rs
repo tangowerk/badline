@@ -193,6 +193,10 @@ pub enum DriveModel {
     Ii,
     /// Original 1541 (325302-01 + 901229-05).
     Original,
+    /// DolphinDOS 2: 32K drive ROM + 8K RAM expansion, own KERNAL, parallel cable.
+    DolphinDos,
+    /// SpeedDOS Plus: 16K drive ROM, own KERNAL, parallel cable.
+    SpeedDos,
 }
 
 impl DriveModel {
@@ -200,7 +204,11 @@ impl DriveModel {
         match name {
             "ii" | "1541-ii" | "1541ii" => Ok(DriveModel::Ii),
             "original" | "1541" => Ok(DriveModel::Original),
-            _ => Err(format!("unknown drive ROM {name} (ii, original)")),
+            "dolphindos" | "dolphin" => Ok(DriveModel::DolphinDos),
+            "speeddos" => Ok(DriveModel::SpeedDos),
+            _ => Err(format!(
+                "unknown drive ROM {name} (ii, original, dolphindos, speeddos)"
+            )),
         }
     }
 }
@@ -228,10 +236,82 @@ fn read_slot(dir: &Path, info: &RomInfo) -> Result<Vec<u8>, String> {
     std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A parallel-cable speeder needs its own KERNAL and the cable.
+impl DriveModel {
+    pub fn speeder(self) -> bool {
+        matches!(self, DriveModel::DolphinDos | DriveModel::SpeedDos)
+    }
+
+    fn set(self) -> Option<RomSet> {
+        match self {
+            DriveModel::DolphinDos => Some(RomSet::DolphinDos),
+            DriveModel::SpeedDos => Some(RomSet::SpeedDos),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+/// A drive's ROMs: the DOS, the RAM/ROM expansion (DolphinDOS 2) and the C64 KERNAL
+/// the speeder needs.
+pub struct DriveRoms {
+    pub dos: DosRom,
+    pub exp: Option<badline_core::drive::Expansion>,
+    pub kernal: Option<Vec<u8>>,
+}
+
+impl std::fmt::Debug for DriveRoms {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriveRoms")
+            .field("expansion", &self.exp.is_some())
+            .field("kernal", &self.kernal.is_some())
+            .finish()
+    }
+}
+
+/// Load everything drive model `model` needs from `dir`.
+pub fn load_drive(dir: &Path, model: DriveModel) -> Result<DriveRoms, String> {
+    let Some(set) = model.set() else {
+        return Ok(DriveRoms {
+            dos: load_dos(dir, model)?,
+            exp: None,
+            kernal: None,
+        });
+    };
+    let infos = set.infos();
+    let read = |i: &RomInfo| {
+        read_slot(dir, i).map_err(|e| {
+            format!(
+                "{e} (the {} ROMs: `badline roms fetch {}` or SYSTEM → OPTIONAL ROMS)",
+                set.name(),
+                if set == RomSet::DolphinDos {
+                    "dolphindos"
+                } else {
+                    "speeddos"
+                }
+            )
+        })
+    };
+    let kernal = read(infos[0])?;
+    let drive = read(infos[1])?;
+    let (dos, exp) = if drive.len() == 0x8000 {
+        let (e, d) = badline_core::drive::Expansion::from_image(&drive)?;
+        (d, Some(e))
+    } else {
+        (DosRom::new(&drive)?, None)
+    };
+    Ok(DriveRoms {
+        dos,
+        exp,
+        kernal: Some(kernal),
+    })
+}
+
 /// Load the DOS ROM of a 1541 from `dir`.
 pub fn load_dos(dir: &Path, model: DriveModel) -> Result<DosRom, String> {
     match model {
         DriveModel::Ii => DosRom::new(&read_slot(dir, &DRIVE[0])?),
+        DriveModel::DolphinDos | DriveModel::SpeedDos => Ok(load_drive(dir, model)?.dos),
         DriveModel::Original => {
             let mut d = read_slot(dir, &DRIVE[1])?;
             d.extend(read_slot(dir, &DRIVE[2])?);

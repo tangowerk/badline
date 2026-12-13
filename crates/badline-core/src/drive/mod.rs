@@ -71,11 +71,81 @@ impl DosRom {
     }
 }
 
+/// Drive memory expansion for DolphinDOS 2 (RAMBOard layout): 8 KiB RAM at
+/// $8000-$9FFF and the lower part of a 32 KiB DOS ROM at $A000-$BFFF; $C000-$FFFF
+/// stay the usual 16 KiB ROM ([`DosRom`]).
+#[derive(Clone)]
+pub struct Expansion {
+    pub ram: Box<[u8; 0x2000]>,
+    pub rom: Box<[u8; 0x2000]>,
+}
+
+impl Expansion {
+    /// Split a 32 KiB drive image ($8000-$FFFF) into the expansion (RAM cleared,
+    /// $A000-$BFFF) and the 16 KiB DOS ROM ($C000-$FFFF). The image's $8000-$9FFF
+    /// lies under the RAM.
+    pub fn from_image(image: &[u8]) -> Result<(Expansion, DosRom), String> {
+        if image.len() != 0x8000 {
+            return Err(format!(
+                "a 32 KiB drive ROM is needed for the RAM expansion, got {} bytes",
+                image.len()
+            ));
+        }
+        let mut rom = Box::new([0; 0x2000]);
+        rom.copy_from_slice(&image[0x2000..0x4000]);
+        Ok((
+            Expansion {
+                ram: Box::new([0; 0x2000]),
+                rom,
+            },
+            DosRom::new(&image[0x4000..])?,
+        ))
+    }
+}
+
+impl Expansion {
+    #[inline]
+    fn read(&self, addr: u16) -> u8 {
+        if addr & 0x2000 == 0 {
+            self.ram[(addr & 0x1FFF) as usize]
+        } else {
+            self.rom[(addr & 0x1FFF) as usize]
+        }
+    }
+}
+
+crate::fields!(Expansion { ram, rom });
+
+impl crate::state::Blank for Expansion {
+    fn blank() -> Self {
+        Expansion {
+            ram: Box::new([0; 0x2000]),
+            rom: Box::new([0; 0x2000]),
+        }
+    }
+}
+
+/// The drive's expansion slot (state format 11; older states have none).
+#[derive(Clone, Default)]
+pub struct ExpSlot(pub Option<Box<Expansion>>);
+
+impl crate::state::Field for ExpSlot {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        if s.loading() && s.format() < 11 {
+            self.0 = None;
+            return;
+        }
+        self.0.field(s);
+    }
+}
+
 /// Everything on the drive CPU's side of the bus.
 #[derive(Clone)]
 pub struct DriveBus {
     pub ram: Box<[u8; 0x800]>,
     pub rom: DosRom,
+    /// RAM/ROM expansion at $8000-$BFFF (DolphinDOS 2), none on a stock drive.
+    pub exp: ExpSlot,
     /// VIA1 ($1800): serial bus. PB0 DATA IN, PB1 DATA OUT, PB2 CLK IN, PB3 CLK OUT,
     /// PB4 ATN acknowledge, PB5/PB6 device number jumpers, PB7 + CA1 ATN IN.
     pub via1: Via,
@@ -269,6 +339,11 @@ impl DriveBus {
     /// Side-effect-free read (debugger).
     pub fn peek(&self, addr: u16) -> u8 {
         if addr & 0x8000 != 0 {
+            if addr & 0x4000 == 0
+                && let Some(e) = &self.exp.0
+            {
+                return e.read(addr);
+            }
             return self.rom.0[(addr & 0x3FFF) as usize];
         }
         match addr & 0x1C00 {
@@ -284,7 +359,13 @@ impl Bus for DriveBus {
     #[inline]
     fn read(&mut self, addr: u16) -> u8 {
         let v = if addr & 0x8000 != 0 {
-            self.rom.0[(addr & 0x3FFF) as usize]
+            if addr & 0x4000 == 0
+                && let Some(e) = &self.exp.0
+            {
+                e.read(addr)
+            } else {
+                self.rom.0[(addr & 0x3FFF) as usize]
+            }
         } else {
             match addr & 0x1C00 {
                 0x0000 | 0x0400 => self.ram[(addr & 0x7FF) as usize],
@@ -313,6 +394,14 @@ impl Bus for DriveBus {
     fn write(&mut self, addr: u16, value: u8) {
         self.data = value;
         if addr & 0x8000 != 0 {
+            if addr & 0xE000 == 0x8000
+                && let Some(e) = &mut self.exp.0
+            {
+                // Not in the idle probe's write log: a loop writing here is not
+                // skipped.
+                self.impure |= self.logging;
+                e.ram[(addr & 0x1FFF) as usize] = value;
+            }
             return;
         }
         match addr & 0x1C00 {
@@ -443,6 +532,7 @@ impl Drive {
             bus: DriveBus {
                 ram: Box::new([0; 0x800]),
                 rom,
+                exp: ExpSlot::default(),
                 via1: Via::new(),
                 via2: Via::new(),
                 data: 0xFF,
@@ -850,9 +940,120 @@ pub struct Iec {
     pub idle_skipped_spin: u64,
     /// Switch the idle fast-forward off (equivalence tests).
     pub no_idle_skip: bool,
+    /// Parallel cable from the C64 user port to one drive (DolphinDOS, SpeedDOS).
+    pub par: ParSlot,
+}
+
+/// The user-port parallel cable (cbmpar41c wiring): C64 PB0-PB7 to the drive's VIA1
+/// PA0-PA7 (wired-AND), C64 PC2 to VIA1 CB1, VIA1 CA2 to C64 FLAG2.
+#[derive(Clone, Default)]
+pub struct Parallel {
+    /// Drive slot (0 = device 8).
+    pub slot: u8,
+    /// CIA2 port B as the C64 drives it (input bits 1).
+    pub c64_pb: u8,
+    /// Drive tick at which PC2 (CB1) goes high again after a strobe; 0 = high.
+    pub pc2_rise: u64,
+    /// CA2 fell (FLAG2 for the C64), not delivered yet.
+    pub flag: bool,
+}
+
+crate::fields!(Parallel {
+    slot,
+    c64_pb,
+    pc2_rise,
+    flag
+});
+
+impl crate::state::Blank for Parallel {
+    fn blank() -> Self {
+        Parallel::default()
+    }
+}
+
+/// The parallel cable slot (state format 11; older states have none).
+#[derive(Clone, Default)]
+pub struct ParSlot(pub Option<Parallel>);
+
+impl crate::state::Field for ParSlot {
+    fn field(&mut self, s: &mut crate::state::Snap) {
+        if s.loading() && s.format() < 11 {
+            self.0 = None;
+            return;
+        }
+        self.0.field(s);
+    }
 }
 
 impl Iec {
+    /// The drive on the parallel cable, if attached.
+    fn par_drive(&mut self) -> Option<&mut Drive> {
+        let slot = self.par.0.as_ref()?.slot as usize;
+        self.drives.get_mut(slot)?.as_deref_mut()
+    }
+
+    /// Plug the parallel cable into drive `device` (None = unplug); call after the
+    /// drives caught up.
+    pub fn set_parallel(&mut self, device: Option<u8>) {
+        if let Some(d) = self.par_drive() {
+            d.bus.via1.pa_in = 0xFF;
+            d.bus.via1.set_cb1(true);
+            d.invalidate_idle();
+        }
+        self.par.0 = device.map(|dev| Parallel {
+            slot: dev.clamp(8, 9) - 8,
+            c64_pb: 0xFF,
+            pc2_rise: 0,
+            flag: false,
+        });
+        if let Some(d) = self.par_drive() {
+            d.bus.via1.pa_in = 0xFF;
+            d.bus.via1.set_cb1(true);
+            d.invalidate_idle();
+        }
+    }
+
+    /// Port A as the drive on the cable drives it (input bits 1); 0xFF without one.
+    pub fn par_pa_out(&self) -> u8 {
+        self.par
+            .0
+            .as_ref()
+            .and_then(|p| self.drives.get(p.slot as usize)?.as_deref())
+            .map_or(0xFF, |d| d.bus.via1.pa_out())
+    }
+
+    /// The C64 drives port B (after the drives caught up to the change).
+    pub fn par_set_pb(&mut self, pb: u8) {
+        let Some(p) = &mut self.par.0 else { return };
+        if p.c64_pb == pb {
+            return;
+        }
+        p.c64_pb = pb;
+        if let Some(d) = self.par_drive() {
+            d.bus.via1.pa_in = pb;
+            d.invalidate_idle();
+        }
+    }
+
+    /// PC2 strobe after a port B access: low now (the drives caught up to the
+    /// access), high again at time `rise` (common time base).
+    pub fn par_strobe(&mut self, rise: u64) {
+        let Some(p) = &mut self.par.0 else { return };
+        p.pc2_rise = (rise / DRIVE_CYCLE_UNITS).max(self.ticks + 1);
+        if let Some(d) = self.par_drive() {
+            d.bus.via1.set_cb1(false);
+            d.invalidate_idle();
+        }
+    }
+
+    /// A CA2 falling edge happened since the last call (FLAG2).
+    pub fn par_take_flag(&mut self) -> bool {
+        self.par
+            .0
+            .as_mut()
+            .is_some_and(|p| std::mem::take(&mut p.flag))
+    }
+
     pub fn has_drives(&self) -> bool {
         self.drives.iter().any(Option::is_some) || self.vdrives.iter().any(Option::is_some)
     }
@@ -922,7 +1123,61 @@ impl Iec {
 
     #[inline(never)]
     fn run(&mut self, target: u64, c64: u8) {
+        if self.par.0.is_some() {
+            self.run_parallel(target, c64);
+            return;
+        }
         self.run_drives(target, c64);
+    }
+
+    /// With the parallel cable: the cable drive's PC2 (CB1) rises at its time and
+    /// CA2 falls are collected for FLAG2. Idle stretches are skipped only up to the
+    /// next PC2 change (the inputs are constant inside a skip).
+    #[cold]
+    fn run_parallel(&mut self, mut target: u64, c64: u8) {
+        loop {
+            let rise = self.par.0.as_ref().map_or(0, |p| p.pc2_rise);
+            let stop = if rise != 0 {
+                target.min(rise - 1)
+            } else {
+                target
+            };
+            if stop > self.ticks {
+                self.run_drives_par(stop, c64);
+            }
+            if rise == 0 || target < rise {
+                return;
+            }
+            // The PC2 rise happens at the end of drive cycle `rise`.
+            self.run_drives_par(rise, c64);
+            if let Some(p) = &mut self.par.0 {
+                p.pc2_rise = 0;
+            }
+            if let Some(d) = self.par_drive() {
+                d.bus.via1.set_cb1(true);
+                d.invalidate_idle();
+            }
+            target = target.max(self.ticks);
+        }
+    }
+
+    fn run_drives_par(&mut self, target: u64, c64: u8) {
+        // VIA1 remembers a CA2 fall (one-cycle pulses too); FLAG2 is delivered when
+        // the C64 next syncs.
+        self.run_drives(target, c64);
+        self.watch_ca2();
+    }
+
+    fn watch_ca2(&mut self) {
+        let Some(slot) = self.par.0.as_ref().map(|p| p.slot as usize) else {
+            return;
+        };
+        let fell = self.drives[slot]
+            .as_mut()
+            .is_some_and(|d| d.bus.via1.take_ca2_fell());
+        if let Some(p) = &mut self.par.0 {
+            p.flag |= fell;
+        }
     }
 
     #[inline]
@@ -1015,6 +1270,7 @@ impl crate::state::Blank for DosRom {
 crate::fields!(DriveBus {
     ram,
     rom,
+    exp,
     via1,
     via2,
     data,
@@ -1099,6 +1355,7 @@ crate::fields!(Iec {
     idle_skipped,
     idle_skipped_spin,
     no_idle_skip,
+    par,
 });
 
 #[cfg(test)]
