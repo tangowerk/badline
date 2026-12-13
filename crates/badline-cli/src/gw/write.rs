@@ -11,6 +11,11 @@ use std::thread::JoinHandle;
 
 /// "18" or "18.5" for a half-track position.
 pub(super) fn track_name(half: usize) -> String {
+    track_label(half)
+}
+
+/// Track number of a half-track position ("18", "18.5").
+pub fn track_label(half: usize) -> String {
     format!("{}{}", half / 2 + 1, if half % 2 == 1 { ".5" } else { "" })
 }
 

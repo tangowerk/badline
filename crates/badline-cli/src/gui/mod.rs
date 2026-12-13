@@ -665,6 +665,7 @@ impl App {
                     states_dir: states::Store::default_dir(),
                     resume: self.cfg.machine.resume,
                     auto_warp: self.cfg.machine.auto_warp,
+                    gw_realtime: self.cfg.drives.gw_access == config::GwAccess::Realtime,
                     auto_disk_swap: self.cfg.machine.auto_disk_swap,
                     detect: self.cfg.machine.detect.clone(),
                     run_ahead: self.cfg.machine.run_ahead,
@@ -1129,7 +1130,11 @@ impl App {
                         .filter(|d| (8..=9).contains(d))
                         .ok_or("gui: real_disk must be the drive number 8 or 9".to_string())?
                         as u8;
-                    self.send(Cmd::InsertLive(dev, self.cfg.drives.gw_pitch()));
+                    self.send(Cmd::InsertLive(
+                        dev,
+                        self.cfg.drives.gw_pitch(),
+                        self.cfg.drives.gw_access == config::GwAccess::Realtime,
+                    ));
                 }
                 "gw_tpi" => {
                     // The Greaseweazle drive type (MEDIA tab, drive page).

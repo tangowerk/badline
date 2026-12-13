@@ -13,6 +13,14 @@
 //! JA-551 that needs strap A cut and the motor jumper on MM). A removal takes the
 //! disk out of the emulated drive at once (its own light barrier sees the jacket),
 //! an insertion starts a new complete read; the new disk goes in when it is done.
+//!
+//! Real time (M54 S6, the GUI's default – `live`): no pre-read. The real head
+//! follows the emulated one, and every visit of a track streams what passes under
+//! the real head now; until it arrives the emulated head reads noise, as a real
+//! 1541 does while its head steps and settles. The real motor follows the emulated
+//! one. Written tracks go to the real disk as soon as the write ends; the real head
+//! stays on such a track until it is written (written data is never lost), and
+//! anything else waits for it.
 
 use super::write::{rotate, sectors, track_name};
 use super::{DriveSel, Error, FluxTrack, Unit};
@@ -25,6 +33,13 @@ use std::time::{Duration, Instant};
 
 /// Motor off after this long without work.
 const IDLE_MOTOR_OFF: Duration = Duration::from_secs(3);
+/// Real time: the real motor stops this long after the emulated one (a loader that
+/// toggles the motor briefly keeps the real one running).
+const MOTOR_FOLLOW_OFF: Duration = Duration::from_millis(300);
+/// Real time: while a track streams in, the stretch just past what arrived is
+/// filled from the last revolution read of that track (a USB hiccup then reads the
+/// old revolution instead of noise).
+const GAP_FILL: u32 = badline_core::media::REV / 10;
 /// Partial tracks go to the host every this much of new stream.
 const PUSH_EVERY: Duration = Duration::from_millis(2);
 /// From sending the read command to the unit's first sample (estimated angles
@@ -218,11 +233,19 @@ struct State {
     removed: bool,
     /// Disk changes seen so far.
     changes: usize,
-    /// Live streaming: the disk goes in at once, the real head follows the
-    /// emulated one and streams what passes under it.
+    /// Real time: the disk goes in at once, the real head follows the emulated one
+    /// and streams what passes under it.
     live: bool,
     /// Half-track the emulated head is on (live).
     want: Option<usize>,
+    /// Visits of the emulated head so far (a new one = the head moved; live).
+    visit: u64,
+    /// The visit whose stream of `want` is complete.
+    streamed: u64,
+    /// The emulated drive's motor runs (live: the real one follows).
+    motor: bool,
+    /// Where the real head is (half-track), once it moved.
+    real_head: Option<usize>,
     /// Positions the host needs complete soon (a write waits for them).
     urgent: u128,
     /// Latest partial track per position (live, not complete yet).
@@ -243,6 +266,10 @@ pub struct Update {
     pub track: FluxTrack,
     /// The whole revolution (otherwise what arrived so far).
     pub complete: bool,
+    /// The emulated head's visit it belongs to.
+    pub visit: u64,
+    /// What arrived so far, as angles (partial tracks only).
+    pub span: Option<(u32, u32)>,
 }
 
 impl State {
@@ -354,6 +381,16 @@ pub struct Status {
     pub live: bool,
     /// How far the predicted real rotation was off at the last stream, µs.
     pub phase_err_us: Option<i64>,
+    /// Real time: half-track the real head is on.
+    pub real_head: Option<usize>,
+    /// Real time: times the emulated head overtook the stream (read the old
+    /// revolution or noise there).
+    pub gaps: usize,
+    /// Real time: how far the stream was ahead of the emulated head, ms (last
+    /// measured while a track streamed in).
+    pub lead_ms: Option<f64>,
+    /// Phase error of the emulated disk against the real one, ms.
+    pub lock_ms: Option<f64>,
 }
 
 /// What [`LiveDisk::pump`] did to the emulated drive.
@@ -389,13 +426,23 @@ struct Host {
     locked_at: Option<Instant>,
     /// The angle was set from the real rotation since the disk went in.
     jumped: bool,
-    /// The speed went back to the real one after streaming.
-    settled: bool,
     /// Last measured phase error of the emulated disk, ms (+ = behind).
     lock_err_ms: Option<f64>,
     /// Owned writes handed over at release (position, supplied, emulated track):
     /// `flush` merges each with its real track once read and writes it.
     pending: Vec<(usize, FluxTrack, FluxTrack)>,
+    /// Real time: owned tracks whose merge already went to the real disk while the
+    /// emulated head was still on them (it goes into the emulated disk once the
+    /// head left).
+    queued: u128,
+    /// Real time: the half-track of the emulated head's current visit.
+    visit_head: Option<usize>,
+    /// Real time: what of the head's track arrived so far (angles) while it streams.
+    cover: Option<(u32, u32)>,
+    /// Real time: the emulated head is past what arrived.
+    in_gap: bool,
+    gaps: usize,
+    lead_ms: Option<f64>,
 }
 
 /// The emulated disk runs this far behind the real one: what the emulated head
@@ -516,6 +563,19 @@ impl LiveDisk {
     pub fn write(&self, half: usize, track: FluxTrack) {
         let mut st = self.shared.lock();
         if !st.reachable(half) {
+            // A 48 TPI drive has no half tracks: the emulated disk keeps it, the
+            // real one can't (never silently).
+            if st.tpi96 == Some(false) && half < HALF_TRACKS {
+                let e = format!(
+                    "track {}: half tracks can't be written on a 48 TPI drive – not on \
+                     the real disk",
+                    track_name(half)
+                );
+                if st.write_errors.last() != Some(&e) {
+                    st.write_errors.push(e);
+                }
+                self.shared.cv.notify_all();
+            }
             return;
         }
         st.writes.retain(|(h, _)| *h != half);
@@ -561,11 +621,11 @@ impl LiveDisk {
             .lock_err_ms
     }
 
-    /// The disk is in the emulated drive but still being streamed in (the emulation
-    /// must run in real time until it is complete).
+    /// A real-time disk is in the real drive: the emulation must run in real time
+    /// (no warp – the real disk can't turn faster).
     pub fn streaming(&self) -> bool {
         let st = self.shared.lock();
-        st.live && st.taken && st.present && !st.complete()
+        st.live && st.present
     }
 
     /// The real disk's speed once a revolution was measured (rpm).
@@ -575,8 +635,16 @@ impl LiveDisk {
     }
 
     pub fn status(&self) -> Status {
+        let (gaps, lead_ms, lock_ms) = {
+            let h = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            (h.gaps, h.lead_ms, h.lock_err_ms)
+        };
         let st = self.shared.lock();
         Status {
+            real_head: st.real_head,
+            gaps,
+            lead_ms,
+            lock_ms,
             tpi96: st.tpi96,
             write_protect: st.write_protect,
             read: st.read(),
@@ -641,6 +709,10 @@ fn new_shared(live: bool) -> Arc<Shared> {
             changes: 0,
             live,
             want: None,
+            visit: 0,
+            streamed: u64::MAX,
+            motor: false,
+            real_head: None,
             urgent: 0,
             partial: vec![None; HALF_TRACKS],
             updates: Vec::new(),
@@ -709,28 +781,43 @@ enum Job {
     Write(usize, FluxTrack),
 }
 
+impl Job {
+    fn half(&self) -> usize {
+        match self {
+            Job::Read(h) | Job::Stream(h, _) | Job::Write(h, _) => *h,
+        }
+    }
+}
+
 /// Next job. Complete-first: the nearest unread position until the disk is
 /// complete, then writes. Live: the emulated head's position, writes, then the
 /// rest (urgent ones first, then nearest to the emulated head).
 fn next_job(st: &mut State) -> Option<Job> {
     let unread = |st: &State, h: usize| st.present && st.reachable(h) && st.cache[h].is_none();
     if st.live {
-        if let Some(h) = st
-            .want
-            .and_then(|h| reachable_pos(st, h))
-            .filter(|&h| unread(st, h))
-        {
-            return Some(Job::Stream(h, true));
-        }
+        // Written data first: the real head stays until it is on the disk.
         if let Some((h, t)) = st.writes.pop_front() {
             st.writing = true;
             return Some(Job::Write(h, t));
         }
-        let base = st.want.unwrap_or(st.head);
-        return (0..HALF_TRACKS)
-            .filter(|&h| unread(st, h))
-            .min_by_key(|&h| (st.urgent >> h & 1 == 0, h.abs_diff(base)))
-            .map(|h| Job::Stream(h, false));
+        // Tracks written before their real contents arrived (the head left during
+        // the stream): read them for the merge.
+        if let Some(h) = (0..HALF_TRACKS)
+            .filter(|&h| st.urgent >> h & 1 != 0 && unread(st, h))
+            .min_by_key(|&h| h.abs_diff(st.head))
+        {
+            return Some(Job::Read(h));
+        }
+        // Then the visit of the emulated head (a turning disk, or one going in).
+        return st
+            .want
+            .and_then(|h| reachable_pos(st, h))
+            .filter(|&h| {
+                st.present
+                    && (st.motor || !st.taken)
+                    && (st.cache[h].is_none() || st.streamed != st.visit)
+            })
+            .map(|h| Job::Stream(h, true));
     }
     if let Some(h) = (0..HALF_TRACKS)
         .filter(|&h| unread(st, h))
@@ -775,7 +862,13 @@ fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
                     drop(sh.cv.wait(st));
                     continue;
                 }
-                if !st.writes.is_empty() || (st.present && !st.complete()) {
+                let work = if st.live {
+                    // The real motor follows the emulated one.
+                    st.present && (st.motor || !st.taken || st.urgent != 0)
+                } else {
+                    st.present && !st.complete()
+                };
+                if !st.writes.is_empty() || work {
                     break;
                 }
                 let _ = sh.cv.wait_timeout(st, SENSE_EVERY);
@@ -796,6 +889,14 @@ fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
                 unit.reset()?;
             }
             let mut d = unit.drive(sel)?;
+            {
+                // The disk was standing: its rotation is unknown again (the first
+                // stream waits for an index pulse before anything goes out).
+                let mut st = sh.lock();
+                if st.live {
+                    st.phase = None;
+                }
+            }
             let mut idle_since = Instant::now();
             loop {
                 let blocked = !d.pin(28)?;
@@ -806,10 +907,22 @@ fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
                         return Ok(());
                     }
                     match next_job(&mut st) {
-                        Some(j) => j,
+                        Some(j) => {
+                            st.real_head = Some(j.half());
+                            j
+                        }
                         None => {
-                            if idle_since.elapsed() > IDLE_MOTOR_OFF {
+                            let off = if st.live {
+                                !st.motor && st.taken && idle_since.elapsed() > MOTOR_FOLLOW_OFF
+                            } else {
+                                idle_since.elapsed() > IDLE_MOTOR_OFF
+                            };
+                            if off {
                                 return Ok(());
+                            }
+                            if st.live && st.motor {
+                                // Turning with the emulated disk.
+                                idle_since = Instant::now();
                             }
                             let _ = sh.cv.wait_timeout(st, SENSE_EVERY);
                             continue;
@@ -818,7 +931,8 @@ fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
                 };
                 match job {
                     Job::Stream(h, head) => {
-                        let t = stream(&mut d, sh, h, head)?;
+                        let visit = sh.lock().visit;
+                        let t = stream(&mut d, sh, h, head, visit)?;
                         let mut st = sh.lock();
                         st.head = h;
                         if let Some((t, complete)) = t
@@ -828,10 +942,15 @@ fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
                             st.partial[h] = None;
                             st.urgent &= !(1u128 << h);
                             st.cache[h] = Some(Some(t.clone()).filter(|t| !t.flux.is_empty()));
+                            if st.visit == visit {
+                                st.streamed = visit;
+                            }
                             st.updates.push(Update {
                                 half: h,
                                 track: t,
                                 complete: true,
+                                visit,
+                                span: None,
                             });
                         }
                     }
@@ -845,6 +964,7 @@ fn run(mut unit: Unit, sel: DriveSel, sh: &Shared) {
                         // Never cache a read across a disk change.
                         if st.changes == changes && st.present {
                             st.cache[h] = Some(t);
+                            st.urgent &= !(1u128 << h);
                         }
                         st.head = h;
                     }
@@ -889,10 +1009,17 @@ fn stream(
     sh: &Shared,
     half: usize,
     head: bool,
+    visit: u64,
 ) -> Result<Option<(FluxTrack, bool)>, Error> {
-    let (cyl, rev, phase, changes) = {
+    let (cyl, rev, phase, changes, old) = {
         let st = sh.lock();
-        (st.cyl(half), st.rev, st.phase, st.changes)
+        (
+            st.cyl(half),
+            st.rev,
+            st.phase,
+            st.changes,
+            st.cache[half].clone().flatten(),
+        )
     };
     d.seek(cyl, 0)?;
     let freq = d.freq() as u64;
@@ -922,17 +1049,17 @@ fn stream(
         }
         let head = {
             let st = sh.lock();
-            let elsewhere = st.want.is_some_and(|w| {
-                w != half && reachable_pos(&st, w).is_some_and(|w| st.cache[w].is_none())
-            });
-            if st.stop || st.changes != changes || elsewhere {
+            // The emulated head moved on (a new visit), or written data wait – unless
+            // this track's real contents are needed for a merge (it was written
+            // during this visit).
+            let needed = st.urgent >> half & 1 != 0;
+            let moved = st.visit != visit || !st.writes.is_empty();
+            if st.stop || st.changes != changes || moved && !needed {
                 drop(st);
                 d.abort_stream()?;
                 return Ok(None);
             }
-            // A prefetch the emulated head stepped onto: its pieces go out from now
-            // on too (else the head saw an empty track until the stream ended).
-            head || st.want == Some(half)
+            head && st.visit == visit
         };
         if r_fixed.is_none()
             && let Some(&i0) = dec.index.first()
@@ -951,7 +1078,7 @@ fn stream(
             && !dec.flux.is_empty()
         {
             pushed = dec.time();
-            let t = to_track(&dec.flux, r, rev, zone);
+            let (t, span) = piece(&dec.flux, r, rev, zone, old.as_ref());
             let mut st = sh.lock();
             if st.changes == changes && st.present {
                 st.partial[half] = Some(t.clone());
@@ -959,6 +1086,8 @@ fn stream(
                     half,
                     track: t,
                     complete: false,
+                    visit,
+                    span,
                 });
             }
         }
@@ -1085,6 +1214,62 @@ fn to_track(flux: &[u64], r: u64, rev: u64, zone: u8) -> FluxTrack {
         flux: Arc::new(a),
         cells: badline_core::media::REV / (4 * (16 - zone as u32)),
     })
+}
+
+/// What arrived of a stream so far as a track, with its span (angles of the first
+/// and the last transition). Past the span, `old` (the last revolution read of
+/// this track, if any) fills `GAP_FILL`: an emulated head overtaking the stream
+/// reads that rather than noise. Before the span stays empty (the head arriving).
+fn piece(
+    flux: &[u64],
+    r: u64,
+    rev: u64,
+    zone: u8,
+    old: Option<&FluxTrack>,
+) -> (FluxTrack, Option<(u32, u32)>) {
+    let rev = rev.max(1);
+    let angle = |t: u64| {
+        let p = (t as i128 - r as i128).rem_euclid(rev as i128) as u128;
+        (p * badline_core::media::REV as u128 / rev as u128) as u32
+    };
+    let t = to_track(flux, r, rev, zone);
+    let (Some(&first), Some(&last)) = (flux.first(), flux.last()) else {
+        return (t, None);
+    };
+    if last >= first + rev {
+        return (t, None); // a whole revolution
+    }
+    let span = (angle(first), angle(last));
+    let Some(old) = old.filter(|o| !o.flux.is_empty()) else {
+        return (t, Some(span));
+    };
+    let full = badline_core::media::REV;
+    let covered = (span.1 + full - span.0) % full;
+    // Old transitions from a little past the end (one cell – no doubled bit at
+    // the joint) to GAP_FILL past it, never into the arrived span.
+    let lo = full / old.cells.max(20_000);
+    let fill: Vec<u32> = old
+        .flux
+        .iter()
+        .copied()
+        .filter(|&a| {
+            let d = (a + full - span.1) % full;
+            d >= lo && d <= GAP_FILL && (a + full - span.0) % full > covered
+        })
+        .collect();
+    if fill.is_empty() {
+        return (t, Some(span));
+    }
+    let mut a: Vec<u32> = t.flux.iter().copied().chain(fill).collect();
+    a.sort_unstable();
+    a.dedup();
+    (
+        FluxTrack {
+            flux: Arc::new(a),
+            cells: t.cells,
+        },
+        Some(span),
+    )
 }
 
 /// A track the emulated drive wrote before its real contents were all known:
@@ -1266,14 +1451,23 @@ impl LiveDisk {
             h.supplied.iter_mut().for_each(|s| *s = None);
             h.owned = 0;
             h.mine = 0;
+            h.queued = 0;
+            h.visit_head = None;
+            h.cover = None;
+            h.in_gap = false;
             return Some(Change::Removed);
         }
         if live {
             // Not in yet: the worker reads the track under the emulated head first.
             let head = m.drive(device).map(|d| d.bus.mech.half_track as usize);
+            let motor = m.drive(device).is_some_and(|d| d.motor());
             let mut st = self.shared.lock();
-            if !st.taken && st.want != head {
-                st.want = head;
+            if !st.taken && (st.want != head || st.motor != motor) {
+                if st.want != head {
+                    st.want = head;
+                    st.visit += 1;
+                }
+                st.motor = motor;
                 self.shared.cv.notify_all();
             }
         }
@@ -1287,8 +1481,12 @@ impl LiveDisk {
                 }
                 h.owned = 0;
                 h.mine = 0;
+                h.queued = 0;
                 h.locked_at = None;
                 h.jumped = false;
+                h.visit_head = st.want;
+                h.cover = None;
+                h.in_gap = false;
             }
             m.insert_disk(device, Some(disk));
             if live {
@@ -1314,107 +1512,174 @@ impl LiveDisk {
         None
     }
 
-    /// Live streaming, per emulation chunk: tell the worker where the emulated head
-    /// is, put arrived tracks in, hand over writes, keep the rotation in step.
+    /// Real time, per emulation chunk: tell the worker where the emulated head is
+    /// and whether its motor runs, start a new visit when the head moved (the track
+    /// reads as noise until the real one streams in), put arrived tracks in, hand
+    /// written tracks over as soon as their write ends, keep the rotation in step.
     fn pump_live(&self, m: &mut badline_core::c64::C64, device: u8) {
-        let Some(head) = m.drive(device).map(|d| d.bus.mech.half_track as usize) else {
+        let Some((head, motor, at_speed)) = m.drive(device).map(|d| {
+            let mech = &d.bus.mech;
+            let rpm = mech.config().rpm_centi as f64 / 100.0;
+            (
+                mech.half_track as usize,
+                d.motor(),
+                (mech.rpm() - rpm).abs() < 0.03 * rpm,
+            )
+        }) else {
             return;
         };
-        let updates = {
+        let (updates, visit) = {
             let mut st = self.shared.lock();
+            let mut wake = st.motor != motor;
+            st.motor = motor;
             if st.want != Some(head) {
                 st.want = Some(head);
+                st.visit += 1;
+                wake = true;
+            }
+            if wake {
                 self.shared.cv.notify_all();
             }
-            std::mem::take(&mut st.updates)
+            (std::mem::take(&mut st.updates), st.visit)
         };
         // The rotation first: the very first data come with the first known phase,
         // and the emulated disk must stand at the real angle before they go in.
         self.lock_rotation(m, device, false);
         let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
-        for u in updates {
-            if (h.owned | h.mine) >> u.half & 1 != 0 {
-                continue;
-            }
-            let ok = m.set_live_track(device, u.half, u.track.clone());
-            if ok {
-                h.supplied[u.half] = Some((u.track, u.complete));
+        if h.visit_head != Some(head) {
+            // A new visit: what the real head has not delivered yet is noise (the
+            // real head still steps and settles) – except a track the emulated
+            // drive wrote, which is what the real disk gets.
+            h.visit_head = Some(head);
+            h.cover = None;
+            h.in_gap = false;
+            let ours = (h.owned | h.mine) >> head & 1 != 0;
+            if !ours && m.set_live_track(device, head, FluxTrack::default()) {
+                h.supplied[head] = None;
             }
         }
-        // Writes: a track whose real contents went in whole goes back as it is; one
-        // written before that waits for the real track and goes back merged.
-        // The track under the head is taken only once the motor stands (or the head
-        // left): taking it reaches into the drive (`disk_mut` = a host change), and the
-        // DOS format measures a track over several writes and reads in a row.
-        let busy = m
-            .drive(device)
-            .is_some_and(|d| d.bus.mech.writing() || d.bus.mech.rpm() > 0.0);
+        for u in updates {
+            if u.visit != visit || (h.owned | h.mine) >> u.half & 1 != 0 {
+                continue;
+            }
+            if m.set_live_track(device, u.half, u.track.clone()) {
+                h.supplied[u.half] = Some((u.track, u.complete));
+                if u.half == head {
+                    h.cover = u.span;
+                }
+            }
+        }
+        // Gaps: the emulated head past what arrived of a track still streaming in.
+        if let Some((s, e)) = h.cover
+            && motor
+            && at_speed
+            && let Some(a) = m.disk_angle(device)
+        {
+            let full = badline_core::media::REV;
+            let (d, covered) = ((a + full - s) % full, (e + full - s) % full);
+            // Behind the start: the head arriving on the track (it reads noise until
+            // the stream reaches it), no gap.
+            let gap = d > covered && d < full / 4 * 3;
+            if gap && !h.in_gap {
+                h.gaps += 1;
+            }
+            h.in_gap = gap;
+            if d <= covered {
+                let rev_ms = self.rpm().map_or(200.0, |r| 60_000.0 / r);
+                h.lead_ms = Some((covered - d) as f64 / full as f64 * rev_ms);
+            }
+        }
+        // Writes go out once the write gate closed (a format writes a track in
+        // several passes: each one goes, the last one wins in the queue). A track
+        // whose real contents went in whole goes back as it is; one written before
+        // that waits for the real track and goes back merged.
+        let writing = m.drive(device).is_some_and(|d| d.bus.mech.writing());
         let mask = m
             .drive(device)
             .and_then(|d| d.bus.mech.disk.as_ref())
             .and_then(|d| d.live.as_ref())
             .map_or(0, |l| l.written)
-            & !if busy { 1u128 << head } else { 0 };
-        if mask != 0 || h.owned != 0 {
-            let complete: Vec<Option<FluxTrack>> = {
-                let st = self.shared.lock();
+            & !if writing { 1u128 << head } else { 0 };
+        if mask == 0 && h.owned == 0 {
+            return;
+        }
+        let (complete, reachable): (Vec<Option<FluxTrack>>, u128) = {
+            let st = self.shared.lock();
+            (
                 (0..HALF_TRACKS)
                     .map(|i| st.cache[i].clone().map(Option::unwrap_or_default))
-                    .collect()
-            };
-            if let Some(disk) = m.disk_mut(device) {
-                if let Some(l) = disk.live.as_mut() {
-                    l.written &= !mask;
-                }
-                disk.dirty = false;
-                h.mine |= mask;
-                for i in (0..HALF_TRACKS).filter(|i| mask >> i & 1 != 0) {
-                    let t = disk.tracks[i].clone();
-                    if h.supplied[i].as_ref().is_some_and(|s| s.1) && h.owned >> i & 1 == 0 {
-                        self.write(i, t.clone());
-                        h.supplied[i] = Some((t, true));
-                    } else {
-                        h.owned |= 1u128 << i;
-                        self.shared.lock().urgent |= 1u128 << i;
-                    }
-                }
+                    .collect(),
+                (0..HALF_TRACKS)
+                    .filter(|&i| st.reachable(i))
+                    .fold(0, |a, i| a | 1u128 << i),
+            )
+        };
+        if mask != 0
+            && let Some(disk) = m.disk_mut(device)
+        {
+            if let Some(l) = disk.live.as_mut() {
+                l.written &= !mask;
             }
-            let owned = h.owned;
-            for i in (0..HALF_TRACKS).filter(|i| owned >> i & 1 != 0) {
-                let Some(real) = &complete[i] else { continue };
-                let Some(disk) = m.disk_mut(device) else {
-                    break;
-                };
-                if disk.live.as_ref().is_some_and(|l| l.written >> i & 1 != 0) {
-                    continue; // still being written: next time
-                }
-                // Not under the head: the drive may be reading back what it just
-                // wrote (copiers verify every track) – swapping the track there
-                // restarts its read logic mid-byte. It goes in once the head moved.
-                if i == head {
-                    continue;
-                }
-                let empty = FluxTrack::default();
-                let s = h.supplied[i].as_ref().map_or(&empty, |s| &s.0);
-                let merged = merge(real, s, &disk.tracks[i]);
-                if m.set_live_track(device, i, merged.clone()) {
-                    self.write(i, merged.clone());
-                    h.supplied[i] = Some((merged, true));
-                    h.owned &= !(1u128 << i);
+            disk.dirty = false;
+            h.mine |= mask;
+            h.queued &= !mask;
+            for i in (0..HALF_TRACKS).filter(|i| mask >> i & 1 != 0) {
+                let t = disk.tracks[i].clone();
+                if reachable >> i & 1 == 0 {
+                    self.write(i, t); // refused with a message (48 TPI half track)
+                } else if h.supplied[i].as_ref().is_some_and(|s| s.1) && h.owned >> i & 1 == 0 {
+                    self.write(i, t.clone());
+                    h.supplied[i] = Some((t, true));
+                } else {
+                    h.owned |= 1u128 << i;
+                    self.shared.lock().urgent |= 1u128 << i;
+                    self.shared.cv.notify_all();
                 }
             }
         }
-        drop(h);
+        let owned = h.owned;
+        for i in (0..HALF_TRACKS).filter(|i| owned >> i & 1 != 0) {
+            let Some(real) = &complete[i] else { continue };
+            // Still being written: next time.
+            if i == head && writing {
+                continue;
+            }
+            // Already on its way to the real disk, the emulated head still there.
+            if i == head && h.queued >> i & 1 != 0 {
+                continue;
+            }
+            let Some(disk) = m.disk_mut(device) else {
+                break;
+            };
+            let empty = FluxTrack::default();
+            let s = h.supplied[i].as_ref().map_or(&empty, |s| &s.0);
+            let merged = merge(real, s, &disk.tracks[i]);
+            let sent = h.queued >> i & 1 != 0;
+            if !sent {
+                // To the real disk at once: the real head stays until it is there.
+                self.write(i, merged.clone());
+            }
+            if i == head {
+                // Not under the head: the drive may be reading back what it just
+                // wrote (copiers verify every track) – swapping the track there
+                // restarts its read logic mid-byte. It goes in once the head moved.
+                h.queued |= 1u128 << i;
+                continue;
+            }
+            if m.set_live_track(device, i, merged.clone()) {
+                h.supplied[i] = Some((merged, true));
+                h.owned &= !(1u128 << i);
+                h.queued &= !(1u128 << i);
+            }
+        }
     }
 
     /// Keep the emulated disk's rotation `LAG` behind the real one while tracks are
     /// still streamed: set the angle (`jump`, a disk just put in) or nudge the speed.
     fn lock_rotation(&self, m: &mut badline_core::c64::C64, device: u8, mut jump: bool) {
-        let (phase, streaming) = {
-            let st = self.shared.lock();
-            (st.phase, !st.complete())
+        let Some((at, rev)) = self.shared.lock().phase else {
+            return;
         };
-        let Some((at, rev)) = phase else { return };
         let now = Instant::now();
         let rev_s = rev.as_secs_f64().max(0.01);
         let rpm = 60.0 / rev_s;
@@ -1450,16 +1715,6 @@ impl LiveDisk {
             // The real rotation became known: one jump, then only speed nudges.
             jump |= !h.jumped;
             h.jumped = true;
-            if !jump && !streaming {
-                // Everything is in: the plain real speed from now on.
-                if cfg.rpm_centi != real_centi && !h.settled {
-                    h.settled = true;
-                    cfg.rpm_centi = real_centi;
-                    m.set_drive_config(device, cfg);
-                }
-                return;
-            }
-            h.settled = false;
             if !jump && h.locked_at.is_some_and(|t| now - t < LOCK_EVERY) {
                 return;
             }
@@ -1702,6 +1957,98 @@ mod tests {
         let (half, t) = worker.join().unwrap();
         assert_eq!(half, 44);
         assert!(!t.flux.is_empty(), "the emulated write goes out");
+    }
+
+    fn kind(j: Option<Job>) -> Option<(char, usize)> {
+        j.map(|j| match j {
+            Job::Read(h) => ('r', h),
+            Job::Stream(h, _) => ('s', h),
+            Job::Write(h, _) => ('w', h),
+        })
+    }
+
+    #[test]
+    fn real_time_follows_the_emulated_head_and_writes_first() {
+        let sh = new_shared(true);
+        let mut st = sh.lock();
+        st.tpi96 = Some(false);
+        st.taken = true;
+        st.want = Some(34);
+        st.visit = 1;
+        // Disk standing: nothing to read (no prefetch either).
+        assert_eq!(kind(next_job(&mut st)), None);
+        st.motor = true;
+        assert_eq!(kind(next_job(&mut st)), Some(('s', 34)));
+        // Streamed in this visit: the real head just stays.
+        st.cache[34] = Some(None);
+        st.streamed = 1;
+        assert_eq!(kind(next_job(&mut st)), None);
+        // The head came back (a new visit): what passes now is read again.
+        st.visit = 2;
+        assert_eq!(kind(next_job(&mut st)), Some(('s', 34)));
+        // Written data first, then a track that waits for its real contents
+        // (merge), and only then the emulated head.
+        st.urgent = 1 << 36;
+        st.writes.push_back((32, FluxTrack::default()));
+        assert_eq!(kind(next_job(&mut st)), Some(('w', 32)));
+        st.writing = false;
+        assert_eq!(kind(next_job(&mut st)), Some(('r', 36)));
+        st.cache[36] = Some(None);
+        assert_eq!(kind(next_job(&mut st)), Some(('s', 34)));
+        // A half track on a 48 TPI drive: nothing to read, it stays empty.
+        st.want = Some(35);
+        st.visit = 3;
+        assert_eq!(kind(next_job(&mut st)), None);
+        // A disk going in is read under the emulated head with the motor off.
+        st.want = Some(34);
+        st.motor = false;
+        st.taken = false;
+        st.cache[34] = None;
+        assert_eq!(kind(next_job(&mut st)), Some(('s', 34)));
+    }
+
+    #[test]
+    fn half_tracks_are_refused_loudly_on_a_48_tpi_drive() {
+        let live = LiveDisk {
+            shared: new_shared(true),
+            thread: None,
+            host: Mutex::new(Host::default()),
+        };
+        live.shared.lock().tpi96 = Some(false);
+        live.write(35, track(&[1, 2, 3]));
+        live.write(34, track(&[1, 2, 3]));
+        let st = live.status();
+        assert_eq!(st.write_errors.len(), 1);
+        assert!(st.write_errors[0].contains("18.5"), "{:?}", st.write_errors);
+        assert_eq!(st.writes_pending, 1, "the whole track goes out");
+        live.shared.lock().writes.clear();
+    }
+
+    #[test]
+    fn a_stream_piece_is_filled_past_its_end_from_the_old_revolution() {
+        let full = badline_core::media::REV;
+        let rev = 1_000_000u64; // ticks per revolution
+        // 30 % of a revolution arrived, from tick 100 000 on (angle 0 = tick 0).
+        let flux: Vec<u64> = (100_000..400_000).step_by(1000).collect();
+        let old = FluxTrack {
+            flux: Arc::new((0..full).step_by(3200).collect()),
+            cells: 61_538,
+        };
+        let (t, span) = piece(&flux, 0, rev, 0, Some(&old));
+        let (s, e) = span.unwrap();
+        assert_eq!(s, full / 10);
+        assert!(e >= full / 10 * 4 - full / 1000 && e < full / 10 * 4);
+        // Past the end: the old revolution, up to GAP_FILL.
+        assert!(t.flux.iter().any(|&a| a > e && a <= e + GAP_FILL));
+        assert!(!t.flux.iter().any(|&a| a > e + GAP_FILL + 1));
+        // Before the start: nothing – the head arriving reads noise.
+        assert!(!t.flux.iter().any(|&a| a < s));
+        // Without an old revolution only what arrived.
+        let (t2, _) = piece(&flux, 0, rev, 0, None);
+        assert!(t2.flux.iter().all(|&a| a >= s && a <= e));
+        // A whole revolution is no piece.
+        let whole: Vec<u64> = (0..1_000_100).step_by(1000).collect();
+        assert_eq!(piece(&whole, 0, rev, 0, Some(&old)).1, None);
     }
 
     #[test]

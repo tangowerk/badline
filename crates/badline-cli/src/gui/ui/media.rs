@@ -373,9 +373,10 @@ impl Ui {
             if r.action(
                 "Real disk (Greaseweazle)",
                 "Uses the disk in a drive on a Greaseweazle USB adapter as this drive's \
-                 disk: it is read completely first (the C64 keeps running), then goes \
-                 into the drive; everything the C64 writes goes back onto the disk. \
-                 Changing the disk in the real drive changes it here too.",
+                 disk. In real time the real head follows the emulated one and what the \
+                 C64 writes is on the real disk a moment later; read first, the whole \
+                 disk is read before it goes in. Changing the disk in the real drive \
+                 changes it here too.",
                 &label,
             ) {
                 self.guarded(
@@ -383,7 +384,11 @@ impl Ui {
                     &[dev],
                     false,
                     false,
-                    Pending::Emu(Cmd::InsertLive(dev, cfg.drives.gw_pitch())),
+                    Pending::Emu(Cmd::InsertLive(
+                        dev,
+                        cfg.drives.gw_pitch(),
+                        cfg.drives.gw_access == super::super::config::GwAccess::Realtime,
+                    )),
                 );
             }
             if dev == 8 {
@@ -421,6 +426,27 @@ impl Ui {
             ) {
                 cfg.drives.gw_tpi = tpis[k];
                 self.config();
+            }
+            {
+                use super::super::config::GwAccess;
+                let modes = [GwAccess::Realtime, GwAccess::Cache];
+                if let Some(k) = r.choice(
+                    "Real disk access",
+                    "Real time: the real head follows the emulated one, every read comes \
+                     from the disk as it turns, writes reach it a moment later – like a \
+                     real 1541, so no warp. Read first: the whole disk is read before it \
+                     goes in and served from memory; writes go back in the background. \
+                     Applies to the next real disk put in.",
+                    &["real time", "read first"],
+                    modes
+                        .iter()
+                        .position(|&m| m == cfg.drives.gw_access)
+                        .unwrap_or(0),
+                ) {
+                    cfg.drives.gw_access = modes[k];
+                    self.config();
+                    self.emu(Cmd::GwRealtime(modes[k] == GwAccess::Realtime));
+                }
             }
             let tag = format!("gw-write-{dev}");
             if menu.chosen(&tag) == Some(1)
@@ -470,7 +496,15 @@ impl Ui {
                 }
             }
             if let Some(l) = &d.live {
-                let mut info = if l.inserted {
+                let mut info = if l.inserted && l.live {
+                    let real = l
+                        .real_head
+                        .map_or("–".into(), crate::gw::write::track_label);
+                    format!(
+                        "real time, head T{} (real T{real})",
+                        crate::gw::write::track_label(d.half_track as usize)
+                    )
+                } else if l.inserted {
                     format!("in the drive, {} positions", l.total)
                 } else if !l.present {
                     "taken out – put a disk into the real drive".to_string()
@@ -484,6 +518,29 @@ impl Ui {
                     info += &format!(", {} written", l.writes_done);
                 }
                 r.info("Real disk", &info);
+                if l.live && l.inserted {
+                    let ms = |v: Option<f64>| v.map_or("–".into(), |v| format!("{v:.1} ms"));
+                    r.info(
+                        "Stream",
+                        &format!(
+                            "ahead {}, rotation off {}, gaps {}",
+                            ms(l.lead_ms),
+                            ms(l.lock_ms.map(f64::abs)),
+                            l.gaps
+                        ),
+                    );
+                    if l.writes_done > 0 || l.writes_pending > 0 {
+                        let ok = l.write_errors.is_empty();
+                        r.info(
+                            "Verify",
+                            &if ok {
+                                format!("{} track(s) written and read back", l.writes_done)
+                            } else {
+                                format!("{} problem(s), see below", l.write_errors.len())
+                            },
+                        );
+                    }
+                }
                 if let Some(e) = l.error.as_ref().or(l.write_errors.last()) {
                     r.info_color("Problem", e, th::warn());
                 }

@@ -493,7 +493,8 @@ pub enum Cmd {
     Insert(u8, PathBuf),
     /// Insert the real disk from the Greaseweazle drive (#70).
     /// The Greaseweazle's disk as this drive's disk (#70).
-    InsertLive(u8, crate::gw::live::Pitch),
+    /// Real disk for a drive: pitch, real time (else read completely first).
+    InsertLive(u8, crate::gw::live::Pitch, bool),
     /// Write this drive's disk onto the Greaseweazle's disk (#70, M54 S3); true =
     /// 96 TPI drive.
     WriteReal(u8, bool),
@@ -641,6 +642,8 @@ pub enum Cmd {
     Resume(bool),
     /// Auto-warp while loading on/off (#36).
     AutoWarp(bool),
+    /// Real disks in real time (M54 S6) – for the next one put in.
+    GwRealtime(bool),
     /// Disk sets (#74): change the disk when the program asks for another one.
     AutoDiskSwap(bool),
     /// Disk sets: put the next disk of drive 8's set in.
@@ -711,6 +714,8 @@ pub struct Setup {
     pub resume: bool,
     /// Warp while a program loads (#36).
     pub auto_warp: bool,
+    /// Real disks in real time (M54 S6), else read completely first.
+    pub gw_realtime: bool,
     /// Disk sets (#74): put in the disk the program asks for.
     pub auto_disk_swap: bool,
     /// Auto detection (#132).
@@ -808,8 +813,12 @@ pub struct Emu {
     media: [Option<PathBuf>; 2],
     /// Real disks in a Greaseweazle drive (#70) per slot.
     live: [Option<crate::gw::live::LiveDisk>; 2],
-    /// A real disk is being streamed in: no warp meanwhile.
+    /// A real disk in real time is in: no warp meanwhile.
     streaming: bool,
+    /// Real disks in real time (M54 S6), else read completely first.
+    gw_realtime: bool,
+    /// Real-disk write problems already told (per drive).
+    live_told: [usize; 2],
     /// A released real disk still writing back (the next one waits for it).
     live_finish: Option<std::thread::JoinHandle<()>>,
     /// An image being written onto the Greaseweazle's disk (#70, M54 S3).
@@ -931,6 +940,7 @@ impl Emu {
     pub fn new(setup: Setup, shared: Arc<Shared>) -> Emu {
         let setup_states_dir = setup.states_dir.clone();
         let auto_warp = setup.auto_warp;
+        let gw_realtime = setup.gw_realtime;
         let (run_ahead, rewind_seconds) = (setup.run_ahead, setup.rewind_seconds);
         let replay_seconds = setup.replay_seconds;
         let (ahead_auto, ahead_titles) = (setup.run_ahead_auto, setup.run_ahead_titles.clone());
@@ -984,6 +994,7 @@ impl Emu {
             warp: false,
             user_warp: false,
             auto: AutoWarp::new(auto_warp),
+            gw_realtime,
             probe: autowarp::Probe::default(),
             input_seen: false,
             autostart: None,
@@ -996,6 +1007,7 @@ impl Emu {
             media: [None, None],
             live: [None, None],
             streaming: false,
+            live_told: [0; 2],
             live_finish: None,
             gw_write: None,
             gw_write_told: false,
@@ -2261,7 +2273,8 @@ impl Emu {
             self.list(dev);
         }
         for dev in real {
-            if let Err(e) = self.insert_live(dev, crate::gw::live::Pitch::Detect) {
+            if let Err(e) = self.insert_live(dev, crate::gw::live::Pitch::Detect, self.gw_realtime)
+            {
                 self.shared.notice(format!("drive {dev}: {e}"));
             }
         }
@@ -2434,8 +2447,8 @@ impl Emu {
             Cmd::Insert(dev, path) => self
                 .insert(dev, &path)
                 .map_err(|e| format!("{}: {e}", super::show_path(&path))),
-            Cmd::InsertLive(dev, pitch) => self
-                .insert_live(dev, pitch)
+            Cmd::InsertLive(dev, pitch, realtime) => self
+                .insert_live(dev, pitch, realtime)
                 .map_err(|e| format!("real disk: {e}")),
             Cmd::WriteReal(dev, tpi96) => self
                 .write_real(dev, tpi96)
@@ -2946,6 +2959,10 @@ impl Emu {
                     self.swap_set_disk(next, "")
                 }
             }
+            Cmd::GwRealtime(on) => {
+                self.gw_realtime = on;
+                Ok(())
+            }
             Cmd::AutoWarp(on) => {
                 self.auto.enabled = on;
                 self.auto.reset();
@@ -3360,7 +3377,12 @@ impl Emu {
     /// The worker reads all of it while the emulation runs on; `pump_live` puts it
     /// into the drive once it is complete, so the emulation never waits for the
     /// real drive.
-    fn insert_live(&mut self, dev: u8, pitch: crate::gw::live::Pitch) -> Result<(), String> {
+    fn insert_live(
+        &mut self,
+        dev: u8,
+        pitch: crate::gw::live::Pitch,
+        realtime: bool,
+    ) -> Result<(), String> {
         let i = (dev - 8) as usize;
         if self.c64.drive(dev).is_none() {
             return Err(format!("drive {dev} must be the 1541-II (true drive)"));
@@ -3381,12 +3403,13 @@ impl Emu {
         }
         self.live_mech[i] = self.c64.drive(dev).map(|d| d.bus.mech.config());
         let sel = crate::gw::DriveSel::parse("A")?;
+        self.live_told[i] = 0;
         self.live[i] = Some(crate::gw::live::LiveDisk::open(
             None,
             sel,
             pitch,
             self.live_finish.take(),
-            true,
+            realtime,
         ));
         self.media[i] = None;
         self.listings[i] = Some(Listing {
@@ -3401,6 +3424,7 @@ impl Emu {
     fn pump_live(&mut self) {
         const LIVE_OUT: &str = "no disk (real disk taken out)";
         const READING: &str = "reading the real disk …";
+        const REALTIME: &str = "real time: read as the drive reads it (no listing here)";
         let mut streaming = false;
         for i in 0..2 {
             let dev = 8 + i as u8;
@@ -3413,6 +3437,14 @@ impl Emu {
             }
             let change = live.pump(&mut self.c64, dev);
             streaming |= live.streaming();
+            // Write problems loudly (verify failures, half tracks, write protect).
+            let errs = live.status().write_errors;
+            if errs.len() > self.live_told[i] {
+                for e in &errs[self.live_told[i]..] {
+                    self.shared.notice(format!("drive {dev}: real disk – {e}"));
+                }
+                self.live_told[i] = errs.len();
+            }
             let note = |l: &Option<Listing>| l.as_ref().and_then(|l| l.note.clone());
             match change {
                 Some(crate::gw::live::Change::Inserted) => {
@@ -3426,7 +3458,12 @@ impl Emu {
                             ""
                         }
                     ));
-                    if st.read < st.total {
+                    if st.live {
+                        self.listings[i] = Some(Listing {
+                            note: Some(REALTIME.into()),
+                            ..Listing::default()
+                        });
+                    } else if st.read < st.total {
                         self.listings[i] = Some(Listing {
                             note: Some(READING.into()),
                             ..Listing::default()

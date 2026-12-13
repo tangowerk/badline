@@ -1335,7 +1335,21 @@ fn drive_text(dev: usize, d: &DriveStatus) -> String {
         DriveMode::Off => String::new(),
         DriveMode::Virtual => format!("{dev}: vdrive"),
         DriveMode::True1541 if !d.has_disk => format!("{dev}: empty"),
-        DriveMode::True1541 => format!("{dev}: T{:.1}", d.track()),
+        DriveMode::True1541 => match &d.live {
+            // Real time: the emulated head, the real one, writes on their way.
+            Some(l) if l.live && l.inserted => {
+                let real = l
+                    .real_head
+                    .map_or("–".into(), crate::gw::write::track_label);
+                let w = if l.writes_pending > 0 {
+                    format!(" w{}", l.writes_pending)
+                } else {
+                    String::new()
+                };
+                format!("{dev}: T{:.1} real T{real}{w}", d.track())
+            }
+            _ => format!("{dev}: T{:.1}", d.track()),
+        },
     }
 }
 
