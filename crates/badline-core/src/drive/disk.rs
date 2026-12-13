@@ -805,6 +805,12 @@ impl Mechanics {
         }
         self.angle = angle % crate::media::REV;
         self.wstart = self.angle;
+        // The next noise event must lie ahead of the new angle: the read loop runs
+        // to the nearest event, and one behind the angle is never reached (no
+        // transitions, no wrap – the drive went deaf after a jump forward).
+        if self.noise_at != u32::MAX {
+            self.noise_at = self.angle + NOISE_GAP;
+        }
         self.reseek();
     }
 

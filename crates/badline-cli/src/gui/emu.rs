@@ -853,6 +853,9 @@ pub struct Emu {
     ahead_titles: std::collections::BTreeMap<String, u32>,
     /// Time the frame-end work takes (pacing finishes the frame that much earlier).
     end_cost: EndCost,
+    /// Real-time pacing of the next chunk: when its first cycle is due (s since
+    /// [`Shared::epoch`]) and the speed factor – real disks lock to it (None in warp).
+    sched: Option<(f64, f64)>,
     rewind: Rewind<C64>,
     /// Video recording (#57).
     rec: Option<Rec>,
@@ -1030,6 +1033,7 @@ impl Emu {
             auto_ahead: AutoAhead::default(),
             ahead_titles,
             end_cost: EndCost::default(),
+            sched: None,
             rewind: Rewind::new(rewind_seconds, 50.0),
             rec: None,
             replay: crate::replay::Replay::new(replay_seconds, 50.0),
@@ -1325,6 +1329,7 @@ impl Emu {
                         s.speed(),
                     )
                 };
+                self.sched = Some((due + self.end_cost.get(), speed));
                 if speed != self.speed {
                     self.speed = speed;
                     self.apply_speed();
@@ -1343,6 +1348,9 @@ impl Emu {
                 if now - due > MAX_LAG {
                     self.rebase();
                 }
+            }
+            if self.warp {
+                self.sched = None;
             }
             let t0 = Instant::now();
             self.run_chunk(if self.warp { u64::MAX } else { CHUNK });
@@ -3442,6 +3450,12 @@ impl Emu {
                 self.release_live(dev, false);
                 self.listings[i] = None;
                 continue;
+            }
+            if let Some((t, speed)) = self.sched {
+                live.set_clock(
+                    self.shared.epoch + Duration::from_secs_f64(t.max(0.0)),
+                    speed,
+                );
             }
             let change = live.pump(&mut self.c64, dev);
             streaming |= live.streaming();

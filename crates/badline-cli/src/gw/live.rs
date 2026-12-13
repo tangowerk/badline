@@ -439,17 +439,91 @@ struct Host {
     in_gap: bool,
     gaps: usize,
     lead_ms: Option<f64>,
+    /// Real-time pacing from the emulation (`set_clock`): when the machine's current
+    /// cycle is due on the wall clock, the speed factor, when it was told.
+    clock: Option<(Instant, f64, Instant)>,
+    /// Lock samples in a row outside [`JUMP_AHEAD`]..[`JUMP_BEHIND`].
+    over: u8,
 }
 
 /// The emulated disk runs this far behind the real one: what the emulated head
 /// reads has passed the real head that long ago (USB, emulation chunks).
-const LAG: Duration = Duration::from_millis(4);
+const LAG: Duration = Duration::from_millis(6);
 /// Rotation adjustment interval and limit while streaming (0.05 %: a real motor
 /// drifts that much, a copier measuring a track does not notice it).
 const LOCK_EVERY: Duration = Duration::from_millis(50);
 const LOCK_MAX: f64 = 0.0005;
-/// A phase error above this (in revolutions, 6 ms) is set right at once.
-const JUMP_OVER: f64 = 0.03;
+/// Phase errors (revolutions, + = the emulated disk further behind the real one)
+/// that are set right at once when two samples in a row show them: the emulated
+/// head closer than 2 ms to the real one or ahead of it (it would read what has
+/// not arrived yet), or more than 40 ms further behind. In between only the speed
+/// is nudged – a jump tears the sector being read, and a little more lag is
+/// harmless (the head reads data that arrived a bit earlier). Pacing shifts
+/// of ~12 ms (schedule re-anchored) made the old symmetric ±6 ms rule jump every
+/// few seconds.
+const JUMP_AHEAD: f64 = -0.01;
+const JUMP_BEHIND: f64 = 0.2;
+/// A pacing hint older than this is stale (the emulation stopped pacing).
+const CLOCK_FRESH: Duration = Duration::from_millis(100);
+
+/// One step of the rotation lock (see [`LiveDisk::lock_rotation`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lock {
+    Keep,
+    /// Set the emulated disk to this angle and speed.
+    Jump(u32, u32),
+    /// Run the emulated disk at this speed (rpm × 100).
+    Speed(u32),
+}
+
+/// The rotation lock's decision. `since`: wall-clock seconds from a real index
+/// pulse to the moment the machine's current cycle is due (the pacing schedule –
+/// not when the chunk happens to run: emulation chunks start a few ms early or
+/// late, and locking to that jitter jumped the disk every 50 ms under a busy
+/// desktop, tearing the sector being read); `rev_s` the real revolution; `speed`
+/// the emulation's pace (1 = real time; a display lock runs it slightly off,
+/// e.g. 0.9973 on a 99.98 Hz panel). Returns the phase error (revolutions, + =
+/// behind) and what to do; `over` counts samples outside [`JUMP_AHEAD`]..
+/// [`JUMP_BEHIND`].
+#[allow(clippy::too_many_arguments)]
+fn lock_step(
+    since: f64,
+    rev_s: f64,
+    speed: f64,
+    angle: u32,
+    centi: u32,
+    force: bool,
+    no_jump: bool,
+    over: &mut u8,
+) -> (f64, Lock) {
+    let full = badline_core::media::REV as f64;
+    let target = (since - LAG.as_secs_f64()).rem_euclid(rev_s) / rev_s;
+    let e = (target - angle as f64 / full + 0.5).rem_euclid(1.0) - 0.5;
+    // The real disk's speed in emulated time.
+    let rpm = 60.0 / rev_s / speed.clamp(0.5, 2.0);
+    *over = if !(JUMP_AHEAD..=JUMP_BEHIND).contains(&e) {
+        over.saturating_add(1)
+    } else {
+        0
+    };
+    if (force || *over >= 2) && !no_jump {
+        *over = 0;
+        return (
+            e,
+            Lock::Jump((target * full) as u32, (rpm * 100.0).round() as u32),
+        );
+    }
+    let k = (0.4 * e).clamp(-LOCK_MAX, LOCK_MAX);
+    let c = (rpm * (1.0 + k) * 100.0).round() as u32;
+    (
+        e,
+        if c == centi {
+            Lock::Keep
+        } else {
+            Lock::Speed(c)
+        },
+    )
+}
 
 impl LiveDisk {
     /// Start the worker: it opens the unit (after `after` finished – the previous
@@ -1688,8 +1762,6 @@ impl LiveDisk {
         };
         let now = Instant::now();
         let rev_s = rev.as_secs_f64().max(0.01);
-        let rpm = 60.0 / rev_s;
-        let real_centi = (rpm * 100.0).round() as u32;
         let Some((mut cfg, speed, writing, head, written)) = m.drive(device).map(|d| {
             let mech = &d.bus.mech;
             let written = mech
@@ -1716,7 +1788,7 @@ impl LiveDisk {
         // track (sectors written behind the wrong headers).
         let mine = self.host.lock().unwrap_or_else(|e| e.into_inner()).mine;
         let no_jump = writing || head < HALF_TRACKS && (written | mine) >> head & 1 != 0;
-        {
+        let (due, pace) = {
             let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
             // The real rotation became known: one jump, then only speed nudges.
             jump |= !h.jumped;
@@ -1725,41 +1797,61 @@ impl LiveDisk {
                 return;
             }
             h.locked_at = Some(now);
-        }
+            h.clock
+                .filter(|c| now.saturating_duration_since(c.2) < CLOCK_FRESH)
+                .map_or((now, 1.0), |c| (c.0, c.1))
+        };
         // A stopped or ramping motor: the real disk keeps turning – catch up once
         // the emulated one runs at speed again.
+        let rpm = 60.0 / rev_s;
         if !jump && (speed - cfg.rpm_centi as f64 / 100.0).abs() > 0.03 * rpm {
             return;
         }
-        let since = if now >= at {
-            (now - at).as_secs_f64()
+        let since = if due >= at {
+            (due - at).as_secs_f64()
         } else {
-            -(at - now).as_secs_f64()
+            -(at - due).as_secs_f64()
         };
-        let target = (since - LAG.as_secs_f64()).rem_euclid(rev_s) / rev_s;
-        cfg.wobble = false;
-        let e = match m.disk_angle(device) {
-            Some(a) => {
-                (target - a as f64 / badline_core::media::REV as f64 + 0.5).rem_euclid(1.0) - 0.5
-            }
-            None => return,
-        };
-        self.host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .lock_err_ms = Some(e * rev_s * 1000.0);
-        if (jump || e.abs() > JUMP_OVER) && !no_jump {
-            m.set_disk_angle(device, (target * badline_core::media::REV as f64) as u32);
-            cfg.rpm_centi = real_centi;
-            m.set_drive_config(device, cfg);
+        let Some(angle) = m.disk_angle(device) else {
             return;
+        };
+        cfg.wobble = false;
+        let (_, act) = {
+            let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            let r = lock_step(
+                since,
+                rev_s,
+                pace,
+                angle,
+                cfg.rpm_centi,
+                jump,
+                no_jump,
+                &mut h.over,
+            );
+            h.lock_err_ms = Some(r.0 * rev_s * 1000.0);
+            r
+        };
+        match act {
+            Lock::Keep => {}
+            Lock::Jump(a, centi) => {
+                m.set_disk_angle(device, a);
+                cfg.rpm_centi = centi;
+                m.set_drive_config(device, cfg);
+            }
+            Lock::Speed(centi) => {
+                cfg.rpm_centi = centi;
+                m.set_drive_config(device, cfg);
+            }
         }
-        let k = (0.4 * e).clamp(-LOCK_MAX, LOCK_MAX);
-        let centi = (rpm * (1.0 + k) * 100.0).round() as u32;
-        if centi != cfg.rpm_centi {
-            cfg.rpm_centi = centi;
-            m.set_drive_config(device, cfg);
-        }
+    }
+
+    /// Real-time pacing for [`LiveDisk::pump`] (GUI, per emulation chunk): the
+    /// machine's current cycle is due at `due` on the wall clock and emulated time
+    /// runs at `speed` × real time. Without it the lock takes the moment of the
+    /// call and real time.
+    pub fn set_clock(&self, due: Instant, speed: f64) {
+        self.host.lock().unwrap_or_else(|e| e.into_inner()).clock =
+            Some((due, speed, Instant::now()));
     }
 
     /// Queue the tracks the emulated drive wrote since the last call. With `all`
@@ -1918,6 +2010,94 @@ mod tests {
             flux: Arc::new(v.to_vec()),
             cells: 1,
         }
+    }
+
+    /// Angle that puts the emulated disk `e` revolutions behind the lock target.
+    fn lock_angle(since: f64, rev_s: f64, e: f64) -> u32 {
+        let target = (since - LAG.as_secs_f64()) / rev_s;
+        (((target - e).rem_euclid(1.0)) * badline_core::media::REV as f64) as u32
+    }
+
+    #[test]
+    fn lock_tolerates_more_lag_but_never_runs_ahead() {
+        let (rev_s, since) = (0.2, 12.345);
+        let centi = 30000;
+        let mut over = 0;
+        // In step: only the speed (here already right).
+        let (e, a) = lock_step(
+            since,
+            rev_s,
+            1.0,
+            lock_angle(since, rev_s, 0.0),
+            centi,
+            false,
+            false,
+            &mut over,
+        );
+        assert!(e.abs() < 1e-6 && a == Lock::Keep, "{e} {a:?}");
+        // The pacing schedule moved by 12 ms (the emulated disk further behind): no
+        // jump however long it lasts, the speed is nudged up instead.
+        for _ in 0..5 {
+            let (e, a) = lock_step(
+                since,
+                rev_s,
+                1.0,
+                lock_angle(since, rev_s, 0.06),
+                centi,
+                false,
+                false,
+                &mut over,
+            );
+            assert!((e - 0.06).abs() < 1e-6);
+            assert!(
+                matches!(a, Lock::Speed(c) if c > centi && c <= 30015),
+                "{a:?}"
+            );
+        }
+        // Closer than 2 ms to the real head: set right on the second sample.
+        let near = lock_angle(since, rev_s, -0.015);
+        let (_, a) = lock_step(since, rev_s, 1.0, near, centi, false, false, &mut over);
+        assert!(
+            matches!(a, Lock::Speed(_)),
+            "one sample is no reason yet: {a:?}"
+        );
+        let (_, a) = lock_step(since, rev_s, 1.0, near, centi, false, false, &mut over);
+        let want = lock_angle(since, rev_s, 0.0);
+        assert!(
+            matches!(a, Lock::Jump(x, c) if x.abs_diff(want) <= 1 && c == centi),
+            "{a:?}"
+        );
+        // Far behind (a stall): set right too.
+        over = 0;
+        let far = lock_angle(since, rev_s, 0.3);
+        lock_step(since, rev_s, 1.0, far, centi, false, false, &mut over);
+        let (_, a) = lock_step(since, rev_s, 1.0, far, centi, false, false, &mut over);
+        assert!(matches!(a, Lock::Jump(..)));
+        // Never while writing; at once when forced (disk in, rotation just known).
+        over = 0;
+        for _ in 0..3 {
+            let (_, a) = lock_step(since, rev_s, 1.0, near, centi, false, true, &mut over);
+            assert!(!matches!(a, Lock::Jump(..)));
+        }
+        let (_, a) = lock_step(since, rev_s, 1.0, far, centi, true, false, &mut 0);
+        assert!(matches!(a, Lock::Jump(..)));
+    }
+
+    #[test]
+    fn lock_follows_the_emulation_pace() {
+        // A display lock runs the emulation 0.27 % slow: the real disk turns that
+        // much faster in emulated time (the ±0.05 % nudges alone could not follow).
+        let (_, a) = lock_step(
+            1.0,
+            0.2,
+            0.9973,
+            lock_angle(1.0, 0.2, 0.0),
+            30000,
+            false,
+            false,
+            &mut 0,
+        );
+        assert_eq!(a, Lock::Speed((300.0 / 0.9973 * 100.0f64).round() as u32));
     }
 
     #[test]
