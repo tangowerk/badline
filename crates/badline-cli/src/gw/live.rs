@@ -36,10 +36,6 @@ const IDLE_MOTOR_OFF: Duration = Duration::from_secs(3);
 /// Real time: the real motor stops this long after the emulated one (a loader that
 /// toggles the motor briefly keeps the real one running).
 const MOTOR_FOLLOW_OFF: Duration = Duration::from_millis(300);
-/// Real time: while a track streams in, the stretch just past what arrived is
-/// filled from the last revolution read of that track (a USB hiccup then reads the
-/// old revolution instead of noise).
-const GAP_FILL: u32 = badline_core::media::REV / 10;
 /// Partial tracks go to the host every this much of new stream.
 const PUSH_EVERY: Duration = Duration::from_millis(2);
 /// From sending the read command to the unit's first sample (estimated angles
@@ -1217,9 +1213,10 @@ fn to_track(flux: &[u64], r: u64, rev: u64, zone: u8) -> FluxTrack {
 }
 
 /// What arrived of a stream so far as a track, with its span (angles of the first
-/// and the last transition). Past the span, `old` (the last revolution read of
-/// this track, if any) fills `GAP_FILL`: an emulated head overtaking the stream
-/// reads that rather than noise. Before the span stays empty (the head arriving).
+/// and the last transition). Outside the span `old` (the last revolution read of
+/// this track, if any) stays: a revisited track never reads as noise, a USB
+/// hiccup reads the old revolution, and what arrives replaces it as it comes.
+/// Without `old` only the arrived span (a first visit: noise elsewhere).
 fn piece(
     flux: &[u64],
     r: u64,
@@ -1245,8 +1242,8 @@ fn piece(
     };
     let full = badline_core::media::REV;
     let covered = (span.1 + full - span.0) % full;
-    // Old transitions from a little past the end (one cell – no doubled bit at
-    // the joint) to GAP_FILL past it, never into the arrived span.
+    // Old transitions outside the arrived span, one cell away from both joints
+    // (no doubled bit there).
     let lo = full / old.cells.max(20_000);
     let fill: Vec<u32> = old
         .flux
@@ -1254,7 +1251,8 @@ fn piece(
         .copied()
         .filter(|&a| {
             let d = (a + full - span.1) % full;
-            d >= lo && d <= GAP_FILL && (a + full - span.0) % full > covered
+            let behind = (span.0 + full - a) % full;
+            d >= lo && behind >= lo && (a + full - span.0) % full > covered
         })
         .collect();
     if fill.is_empty() {
@@ -1553,8 +1551,16 @@ impl LiveDisk {
             h.visit_head = Some(head);
             h.cover = None;
             h.in_gap = false;
+            // A track read before keeps its last revolution until the stream
+            // replaces it (a loader stepping out and back must find its data).
+            let known = self
+                .shared
+                .lock()
+                .cache
+                .get(head)
+                .is_some_and(|c| c.is_some());
             let ours = (h.owned | h.mine) >> head & 1 != 0;
-            if !ours && m.set_live_track(device, head, FluxTrack::default()) {
+            if !ours && !known && m.set_live_track(device, head, FluxTrack::default()) {
                 h.supplied[head] = None;
             }
         }
@@ -2025,7 +2031,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stream_piece_is_filled_past_its_end_from_the_old_revolution() {
+    fn a_stream_piece_lies_over_the_old_revolution() {
         let full = badline_core::media::REV;
         let rev = 1_000_000u64; // ticks per revolution
         // 30 % of a revolution arrived, from tick 100 000 on (angle 0 = tick 0).
@@ -2038,11 +2044,14 @@ mod tests {
         let (s, e) = span.unwrap();
         assert_eq!(s, full / 10);
         assert!(e >= full / 10 * 4 - full / 1000 && e < full / 10 * 4);
-        // Past the end: the old revolution, up to GAP_FILL.
-        assert!(t.flux.iter().any(|&a| a > e && a <= e + GAP_FILL));
-        assert!(!t.flux.iter().any(|&a| a > e + GAP_FILL + 1));
-        // Before the start: nothing – the head arriving reads noise.
-        assert!(!t.flux.iter().any(|&a| a < s));
+        // Outside the span: the old revolution, right up to both joints.
+        assert!(t.flux.iter().any(|&a| a > e && a <= e + full / 100));
+        assert!(t.flux.iter().any(|&a| a < s && a + full / 100 >= s));
+        assert!(t.flux.iter().any(|&a| a > full / 10 * 9));
+        // Inside the span: only what arrived (the old flux is every 3200, the new
+        // one every 3200 too but offset – none of the old ones inside).
+        let arrived = t.flux.iter().filter(|&&a| a >= s && a <= e).count();
+        assert_eq!(arrived, flux.len());
         // Without an old revolution only what arrived.
         let (t2, _) = piece(&flux, 0, rev, 0, None);
         assert!(t2.flux.iter().all(|&a| a >= s && a <= e));

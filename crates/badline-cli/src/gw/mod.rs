@@ -320,9 +320,10 @@ impl Unit {
     fn setup(&mut self, sel: DriveSel) -> Result<(), Error> {
         self.cmd(&[cmd::SET_BUS_TYPE, 3, if sel.shugart { 2 } else { 1 }])?;
         let mut d = self.delays()?;
-        if (d.step_us, d.settle_ms) != (STEP_US, SETTLE_MS) {
+        if (d.step_us, d.settle_ms, d.motor_ms) != (STEP_US, SETTLE_MS, MOTOR_MS) {
             d.step_us = STEP_US;
             d.settle_ms = SETTLE_MS;
+            d.motor_ms = MOTOR_MS;
             self.set_delays(&d)?;
         }
         self.cmd(&[cmd::SELECT, 3, sel.unit])?;
@@ -334,6 +335,12 @@ impl Unit {
 /// Measured on a JA-551 (100 random jumps of 1-34 tracks, sectors read right after
 /// each): 4 ms still lands every time, 3 ms loses steps.
 pub const STEP_US: u16 = 6000;
+/// Spin-up wait after motor on (firmware default 750 ms). Measured on a JA-551
+/// from standstill: cell timing reaches 300 rpm after ~130 ms, steady from ~170 ms
+/// (M54 S6). A real-time disk's first access after the motor started must not wait
+/// longer than the emulated 1541's DOS retries (it reported 21 READ ERROR with 750).
+pub const MOTOR_MS: u16 = 200;
+
 /// Settle time after the last step (firmware default 15 ms; reads start only after
 /// it). The JA-551 reads cleanly even with 0.
 pub const SETTLE_MS: u16 = 2;

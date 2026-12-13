@@ -177,6 +177,10 @@ pub struct State {
     /// Embedded in the GUI: the machine is lent for each call ([`State::lend`]),
     /// it stays a C64, and the `display` tool reports the display telemetry.
     telemetry: Option<TelemetryFn>,
+    /// Set by the GUI while a real disk is in in real time (M54 S6): calls that run
+    /// the machine inside the call are refused with this text – the real drive is
+    /// only served between the GUI's own emulation chunks.
+    pub realtime_guard: Option<String>,
     gui: Option<GuiFn>,
     /// Embedded: real disks the GUI's emulation thread puts in after the call.
     real_disk_requests: Vec<u8>,
@@ -211,6 +215,7 @@ impl State {
             host_dirs: [None, None],
             slots: std::collections::BTreeMap::new(),
             telemetry: None,
+            realtime_guard: None,
             gui: None,
             real_disk_requests: Vec::new(),
             net: crate::modem_net::NetModem::new(Vec::new()),
@@ -330,7 +335,13 @@ impl State {
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or(json!({}));
                 self.pump_modem();
-                let r = if name == "screenshot" {
+                let r = if let Some(g) = self
+                    .realtime_guard
+                    .as_ref()
+                    .filter(|_| Self::runs_machine(name, &args))
+                {
+                    Err(g.clone())
+                } else if name == "screenshot" {
                     self.screenshot(&args)
                 } else {
                     self.call_tool(name, &args)
@@ -359,6 +370,21 @@ impl State {
             Ok(r) => json!({"jsonrpc":"2.0","id":id,"result":r}),
             Err(e) => json!({"jsonrpc":"2.0","id":id,"error":e}),
         })
+    }
+
+    /// Whether a tool call runs the machine inside the call (beyond a few frames of key
+    /// presses) – refused while a real disk is in in real time.
+    fn runs_machine(name: &str, a: &Value) -> bool {
+        let flag = |k: &str| a.get(k).and_then(Value::as_bool) == Some(true);
+        match name {
+            "run" | "audio" | "hashtest" | "frame_hash" | "rip" => true,
+            "type_text" => !flag("realtime"),
+            "load_file" | "tape" => flag("run"),
+            "disk" => flag("autoload"),
+            "screenshot" => a.get("frames").is_some_and(|f| f.as_u64() != Some(0)),
+            "machine_reset" => flag("boot"),
+            _ => false,
+        }
     }
 
     /// C64 screenshot as MCP image content (PNG), optionally also written to `path`.

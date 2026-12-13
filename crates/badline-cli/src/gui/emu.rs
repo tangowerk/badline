@@ -2259,6 +2259,14 @@ impl Emu {
             self.release_live(dev, false);
         }
         let (mut state, spare) = self.mcp.take().expect("made");
+        state.realtime_guard = self.live.iter().flatten().any(|l| l.streaming()).then(|| {
+            "a real disk is in in real time: the real drive only follows the emulation \
+                 while the window runs it, so calls that run the machine inside the call \
+                 (run, type_text without realtime, autoload, screenshot frames, audio …) \
+                 are refused. Use type_text realtime=true, wait, then screen_text or \
+                 screenshot."
+                .to_string()
+        });
         let real = std::mem::replace(&mut self.c64, spare);
         state.lend(real);
         let resp = state.handle_http(body);
