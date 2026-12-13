@@ -3559,6 +3559,11 @@ impl Emu {
             self.shared.notice(format!(
                 "drive {dev}: real disk out – writing back in the background"
             ));
+        } else {
+            // Never silently: the C64 would only see DRIVE NOT READY.
+            self.shared.notice(format!(
+                "drive {dev}: real disk out (Greaseweazle released)"
+            ));
         }
         let prev = self.live_finish.take();
         self.live_finish = std::thread::Builder::new()

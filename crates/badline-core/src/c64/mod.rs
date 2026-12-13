@@ -1239,6 +1239,9 @@ impl C64 {
         // The reset line is on the IEC bus too.
         self.sync_drives();
         self.bus.iec.reset();
+        // CIA2 came back with port B as input: the cable sees the lines released.
+        let pb = self.bus.cia2.pb_out();
+        self.bus.iec.par_set_pb(pb);
     }
 
     /// Insert a tape into the datasette (at its start; `None` ejects).
@@ -1880,6 +1883,14 @@ mod tests {
         let d = n.bus.iec.drives[0].as_deref_mut().unwrap();
         assert_eq!(d.bus.read(0x8123), 0x5A);
         assert_eq!(d.bus.read(0xA000), 0xA7);
+        // A reset releases port B (CIA2 inputs) on the cable too.
+        m.bus.write(0xDD03, 0xFF);
+        m.bus.write(0xDD01, 0x00);
+        m.run_cycles(10);
+        assert_eq!(pa(&mut m) & 0xC3, 0x00);
+        m.reset();
+        m.run_cycles(10);
+        assert_eq!(pa(&mut m) & 0xC3, 0xC3, "after a reset");
         // Unplugged: port B no longer sees the drive.
         m.set_parallel(None);
         assert_eq!(m.parallel(), None);
