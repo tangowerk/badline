@@ -393,6 +393,9 @@ struct Host {
     settled: bool,
     /// Last measured phase error of the emulated disk, ms (+ = behind).
     lock_err_ms: Option<f64>,
+    /// Owned writes handed over at release (position, supplied, emulated track):
+    /// `flush` merges each with its real track once read and writes it.
+    pending: Vec<(usize, FluxTrack, FluxTrack)>,
 }
 
 /// The emulated disk runs this far behind the real one: what the emulated head
@@ -419,33 +422,7 @@ impl LiveDisk {
         after: Option<JoinHandle<()>>,
         live: bool,
     ) -> LiveDisk {
-        let shared = Arc::new(Shared {
-            st: Mutex::new(State {
-                tpi96: None,
-                write_protect: false,
-                cache: vec![None; HALF_TRACKS],
-                taken: false,
-                writes: VecDeque::new(),
-                writing: false,
-                head: 0,
-                rev: 0,
-                error: None,
-                write_errors: Vec::new(),
-                writes_done: 0,
-                present: true,
-                removed: false,
-                changes: 0,
-                live,
-                want: None,
-                urgent: 0,
-                partial: vec![None; HALF_TRACKS],
-                updates: Vec::new(),
-                phase: None,
-                phase_err_us: None,
-                stop: false,
-            }),
-            cv: Condvar::new(),
-        });
+        let shared = new_shared(live);
         let worker = shared.clone();
         let thread = std::thread::Builder::new()
             .name("greaseweazle".into())
@@ -546,8 +523,30 @@ impl LiveDisk {
         self.shared.cv.notify_all();
     }
 
-    /// Wait until every queued write is on the disk (or the unit failed).
+    /// Wait until every queued write is on the disk (or the unit failed). Writes
+    /// still waiting for their real track (see `collect`) are merged and queued
+    /// first, once the worker has read that track.
     pub fn flush(&self) {
+        let pending =
+            std::mem::take(&mut self.host.lock().unwrap_or_else(|e| e.into_inner()).pending);
+        for (i, supplied, emu) in pending {
+            let real = {
+                let mut st = self.shared.lock();
+                st.urgent |= 1u128 << i;
+                self.shared.cv.notify_all();
+                while st.cache[i].is_none() && st.error.is_none() && st.present && st.reachable(i) {
+                    st = self.shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                st.cache[i].clone()
+            };
+            // Unreadable (no disk, unit failed): nothing to merge with – the
+            // emulated track goes back whole rather than not at all.
+            let t = match real {
+                Some(r) => merge(&r.unwrap_or_default(), &supplied, &emu),
+                None => emu,
+            };
+            self.write(i, t);
+        }
         let mut st = self.shared.lock();
         while (!st.writes.is_empty() || st.writing) && st.error.is_none() {
             st = self.shared.cv.wait(st).unwrap_or_else(|e| e.into_inner());
@@ -620,6 +619,37 @@ impl Drop for LiveDisk {
             let _ = t.join();
         }
     }
+}
+
+/// Fresh worker state (no disk read yet).
+fn new_shared(live: bool) -> Arc<Shared> {
+    Arc::new(Shared {
+        st: Mutex::new(State {
+            tpi96: None,
+            write_protect: false,
+            cache: vec![None; HALF_TRACKS],
+            taken: false,
+            writes: VecDeque::new(),
+            writing: false,
+            head: 0,
+            rev: 0,
+            error: None,
+            write_errors: Vec::new(),
+            writes_done: 0,
+            present: true,
+            removed: false,
+            changes: 0,
+            live,
+            want: None,
+            urgent: 0,
+            partial: vec![None; HALF_TRACKS],
+            updates: Vec::new(),
+            phase: None,
+            phase_err_us: None,
+            stop: false,
+        }),
+        cv: Condvar::new(),
+    })
 }
 
 /// Open the unit and look at the disk: write protect, track pitch.
@@ -1491,9 +1521,27 @@ impl LiveDisk {
         }
         live.written &= !mask;
         let mut n = 0;
-        for h in (0..HALF_TRACKS).filter(|h| mask >> h & 1 != 0) {
-            self.write(h, disk.tracks[h].clone());
+        let mut h = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        for i in (0..HALF_TRACKS).filter(|i| mask >> i & 1 != 0) {
+            if h.owned >> i & 1 != 0 {
+                continue; // goes out merged below
+            }
+            self.write(i, disk.tracks[i].clone());
             n += 1;
+        }
+        // Tracks written before their real contents were read wait for a merge
+        // with the real track (`pump_live`); on release they must not be dropped
+        // (lost tracks 23/24 in the 15 Second Copy live test, 2026-12-13).
+        if all {
+            let owned = std::mem::take(&mut h.owned);
+            for i in (0..HALF_TRACKS).filter(|i| owned >> i & 1 != 0) {
+                let supplied = h.supplied[i]
+                    .as_ref()
+                    .map(|s| s.0.clone())
+                    .unwrap_or_default();
+                h.pending.push((i, supplied, disk.tracks[i].clone()));
+                n += 1;
+            }
         }
         n
     }
@@ -1609,6 +1657,51 @@ mod tests {
             flux: Arc::new(v.to_vec()),
             cells: 1,
         }
+    }
+
+    #[test]
+    fn owned_writes_survive_the_release() {
+        // A track written before its real contents were read must still reach the
+        // real disk when the disk is released (15 Second Copy live, 2026-12-13).
+        let live = LiveDisk {
+            shared: new_shared(true),
+            thread: None,
+            host: Mutex::new(Host {
+                supplied: vec![None; HALF_TRACKS],
+                ..Host::default()
+            }),
+        };
+        live.shared.lock().tpi96 = Some(true);
+        let emu = FluxTrack {
+            flux: Arc::new(vec![100, 5000, 90_000]),
+            ..FluxTrack::default()
+        };
+        live.host
+            .lock()
+            .unwrap()
+            .pending
+            .push((44, FluxTrack::default(), emu.clone()));
+        // Fake worker: reads the urgent track late, then "writes" the queue.
+        let sh = live.shared.clone();
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut st = sh.lock();
+            assert!(st.urgent >> 44 & 1 != 0, "the release asks for the track");
+            st.cache[44] = Some(None);
+            sh.cv.notify_all();
+            loop {
+                if let Some(w) = st.writes.pop_front() {
+                    st.writes_done += 1;
+                    sh.cv.notify_all();
+                    return w;
+                }
+                st = sh.cv.wait(st).unwrap();
+            }
+        });
+        live.flush();
+        let (half, t) = worker.join().unwrap();
+        assert_eq!(half, 44);
+        assert!(!t.flux.is_empty(), "the emulated write goes out");
     }
 
     #[test]
