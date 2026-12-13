@@ -1625,21 +1625,39 @@ impl LiveDisk {
             h.visit_head = Some(head);
             h.cover = None;
             h.in_gap = false;
-            // A track read before keeps its last revolution until the stream
-            // replaces it (a loader stepping out and back must find its data).
-            let known = self
-                .shared
-                .lock()
-                .cache
-                .get(head)
-                .is_some_and(|c| c.is_some());
+            // A track read completely before gets that whole revolution back (a
+            // loader stepping out and back must find its data); the stream of this
+            // visit leaves it alone. Pieces laid over an old revolution joined it
+            // off by the phase error (up to ±2 ms) – when the head left before the
+            // stream ended such a patchwork stayed in the track with one or two
+            // broken sectors, and Hessian's loader retried them forever.
+            let cached = self.shared.lock().cache.get(head).cloned().flatten();
             let ours = (h.owned | h.mine) >> head & 1 != 0;
-            if !ours && !known && m.set_live_track(device, head, FluxTrack::default()) {
-                h.supplied[head] = None;
+            if !ours {
+                match cached {
+                    None => {
+                        if m.set_live_track(device, head, FluxTrack::default()) {
+                            h.supplied[head] = None;
+                        }
+                    }
+                    Some(t) => {
+                        let t = t.unwrap_or_default();
+                        let same = h.supplied[head]
+                            .as_ref()
+                            .is_some_and(|s| s.1 && Arc::ptr_eq(&s.0.flux, &t.flux));
+                        if !same && m.set_live_track(device, head, t.clone()) {
+                            h.supplied[head] = Some((t, true));
+                        }
+                    }
+                }
             }
         }
         for u in updates {
             if u.visit != visit || (h.owned | h.mine) >> u.half & 1 != 0 {
+                continue;
+            }
+            // The whole track is in already (see above).
+            if h.supplied[u.half].as_ref().is_some_and(|s| s.1) {
                 continue;
             }
             if m.set_live_track(device, u.half, u.track.clone()) {
