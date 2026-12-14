@@ -84,7 +84,7 @@ ui_frame
         jsr read_input
         jsr move_pointer
         jsr events
-        jsr demo_tick
+        jsr cp_tick
         jsr clock_tick
         jmp sound_tick
 
@@ -458,95 +458,17 @@ clamp_track
 
 act_go  jsr clock_reset
         jsr draw_grids
-        lda tstart
-        sta step
-        lda #1
-        sta wait
-        sta run
         lda #SFX_CLICK
-        jmp sound
+        jsr sound
+        jmp cp_start
 
 act_stop
         lda run
         beq +
-        lda #0
-        sta run
-        lda #3          ; "stopped"
-        jsr show_msg
-        lda #SFX_STOP
-        jmp sound
-+       rts
-
-; ------------------------------------------------------------ demo copy ---
-; Animates the grids like an 8->9 copy that reads one track ahead of the
-; write; track 7 reports two bad sectors. Replaced by the real copy in S2.
-DEMO_FRAMES = 9
-
-demo_tick
-        lda run
-        bne +
-        rts
-+       dec wait
-        beq +
-        rts
-+       lda #DEMO_FRAMES
-        sta wait
-        ; a = step-2: target done
-        lda step
-        sec
-        sbc #2
-        jsr in_range
-        bcc +
-        tax
-        lda #K_OK
-        ldy #GRID_DST
-        jsr set_cell
-+       ; b = step-1: source done (or error), target writing
-        lda step
-        sec
-        sbc #1
-        jsr in_range
-        bcc .c
-        tax
-        lda #K_OK
-        cpx #7
-        bne +
-        lda #K_ERR1 + 1 ; "2": two bad sectors
-+       ldy #GRID_SRC
-        jsr set_cell
-        lda #K_WRITE
-        ldy #GRID_DST
-        jsr set_cell
-        cpx #7
-        bne .c
-        lda #SFX_ERROR
-        jsr sound
-.c      ; c = step: source reading
-        lda step
-        cmp tend
-        beq +
-        bcs .adv
-+       tax
-        lda #K_READ
-        ldy #GRID_SRC
-        jsr set_cell
-        lda #1          ; "Copying track nn"
-        jsr show_msg
-        lda step
-        ldx #14
-        jsr msg_number
-.adv    inc step
-        lda tend
-        clc
-        adc #2
-        cmp step
-        bcs +
-        lda #0
-        sta run
-        lda #2          ; "done"
-        jsr show_msg
-        lda #SFX_DONE
-        jmp sound
+        lda #1
+        sta stopreq
+        lda #11                 ; "stopping after this track"
+        jmp show_msg
 +       rts
 
 ; C set when tstart <= A <= tend (A = track, may be 0 or "negative")
@@ -785,12 +707,20 @@ msg_number
         !fill .m + MSG_LEN - *, $20
 }
 msg0    +msg "Ready. Insert disks and press GO."
-msg1    +msg "Copying track    (demo, no disk I/O)"
+msg1    +msg "Copying track"
 msg2    +msg "Operation done."
 msg3    +msg "Operation stopped."
-msg_lo  !byte <msg0, <msg1, <msg2, <msg3
-msg_hi  !byte >msg0, >msg1, >msg2, >msg3
-msg_col !byte $05, $07, $05, $02          ; green, yellow, green, red
+msg4    +msg "Starting drives..."
+msg5    +msg "Drive    not present."
+msg6    +msg "Done - with errors."
+msg7    +msg "Mode not available yet."
+msg8    +msg "Source and target must differ."
+msg9    +msg "Source disk unreadable."
+msg10   +msg "Target disk is write protected."
+msg11   +msg "Stopping after this track..."
+msg_lo  !byte <msg0, <msg1, <msg2, <msg3, <msg4, <msg5, <msg6, <msg7, <msg8, <msg9, <msg10, <msg11
+msg_hi  !byte >msg0, >msg1, >msg2, >msg3, >msg4, >msg5, >msg6, >msg7, >msg8, >msg9, >msg10, >msg11
+msg_col !byte $05, $07, $05, $02, $07, $02, $02, $02, $02, $02, $02, $07
 
 ; ---------------------------------------------------------------- sound ---
 ; Voice 1 plays short effects: steps of (control, frequency lo/hi, frames),
@@ -937,8 +867,6 @@ dstdrv  !byte 9
 tstart  !byte 1
 tend    !byte 35
 run     !byte 0
-step    !byte 0
-wait    !byte 0
 px      !word 160
 py      !byte 100
 dx      !byte 0

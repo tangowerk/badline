@@ -2,21 +2,24 @@
 ; Own code (MIT/Apache-2.0). The look is a homage to the Amiga copier
 ; X-Copy; name, logo and graphics are our own.
 ;
-; Build: python3 gfx.py && acme -f cbm -o badcopy.prg badcopy.asm
+; Build: python3 gfx.py && for f in boot dsrc dtgt; do
+;        acme -f plain -o $f.bin $f.asm; done && acme -f cbm -o badcopy.prg badcopy.asm
 ;
-; M55 S1 state: main screen with input (1351 mouse in port 1, joystick in
-; port 2, keys), sounds and a demo copy that only animates the grids - no
-; disk I/O yet (S2). ui.asm holds the user interface.
+; ui.asm holds the user interface (1351 mouse in port 1, joystick in port 2,
+; keys, sounds), copy.asm the copy engine on the C64 side, boot.asm/dsrc.asm/
+; dtgt.asm (+ dcommon.asm) the code that runs in the drives.
 ;
-; Memory: $0400 screen, $2000 sprites, $3000 body character set, $3800
+; Memory: $0400 screen, $2400 sprites, $3000 body character set, $3800
 ; header character set (both built at start from the mixed-case character
-; ROM plus the custom glyphs from gfx.py). The program itself must end below
-; $2000.
+; ROM plus the custom glyphs from gfx.py), $4000 copy engine and drive images
+; (copy.asm; loaded behind the main part and moved there at start). The main
+; part must end below $2400.
 
 !cpu 6502
 
 SCREEN   = $0400
-SPRITES  = $2000        ; sprite block 128
+SPRITES  = $2400        ; sprite block 144
+COPY_AT  = $4000        ; copy engine and drive images
 CS_BODY  = $3000
 CS_HEAD  = $3800
 
@@ -37,6 +40,25 @@ basic_end
         !word 0
 
 start   sei
+        ; the copy engine to COPY_AT (before the sprites cover its load area)
+        lda #<reloc_src
+        sta src
+        lda #>reloc_src
+        sta src+1
+        lda #<COPY_AT
+        sta dst
+        lda #>COPY_AT
+        sta dst+1
+        ldx #>(RELOC_LEN + 255)
+        ldy #0
+-       lda (src),y
+        sta (dst),y
+        iny
+        bne -
+        inc src+1
+        inc dst+1
+        dex
+        bne -
         lda #$7f        ; no CIA interrupts
         sta $dc0d
         sta $dd0d
@@ -68,7 +90,18 @@ start   sei
         jsr ui_init
         cli
 main    lda frame
+        bne +
+        inc samples             ; bus samples since the last frame (max 255)
+        bne ++
+        dec samples
+++      lda $dd00               ; drives at work: a line held low
+        and #$c0
+        cmp #$c0
         beq main
+        lda #1
+        sta busy
+        bne main
++
         lda #0
         sta frame
         jsr ui_frame
@@ -247,3 +280,10 @@ frame   !byte 0
 !source "gfx.inc"
 
 !if * > SPRITES { !error "program reaches the sprite area at $2000" }
+
+; The copy engine and the drive images run at $4000; start moves them there.
+reloc_src
+!pseudopc COPY_AT {
+!source "copy.asm"
+}
+RELOC_LEN = * - reloc_src
